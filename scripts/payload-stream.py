@@ -26,17 +26,26 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CHUNK = 32 << 20
 
 
-def fetch(url, start, end, tries=6):
+def fetch(url, start, end, tries=6, *, size=None):
     """Bytes start..end (inclusive) of url, retried with back-off."""
+    if not 0 <= start <= end or (size is not None and end >= size):
+        raise ValueError(f"invalid byte range: {start}-{end}")
+    length = end - start + 1
     for n in range(tries):
         try:
             req = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end}"})
             with urllib.request.urlopen(req, timeout=120) as r:
                 if r.status != 206:
                     raise IOError(f"HTTP {r.status} for a range request")
-                data = r.read()
-            if len(data) != end - start + 1:
-                raise IOError(f"short range: {len(data)} of {end - start + 1}")
+                reported = r.headers.get("Content-Range", "")
+                match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+|\*)", reported)
+                if (not match or tuple(map(int, match.groups()[:2])) != (start, end)
+                        or (size is not None and match[3] != str(size))):
+                    raise IOError(f"unexpected Content-Range: {reported!r}")
+                # Do not let a broken response allocate an unbounded buffer.
+                data = r.read(length + 1)
+            if len(data) != length:
+                raise IOError(f"range body has {len(data)} bytes, expected {length}")
             return data
         except Exception as e:  # network errors: retry
             if n == tries - 1:
@@ -60,8 +69,13 @@ class HttpFile:
         self.fetched = 0
 
     def seek(self, off, whence=0):
-        self.pos = off if whence == 0 else self.pos + off if whence == 1 else self.size + off
-        return self.pos
+        if whence not in (0, 1, 2):
+            raise ValueError(f"invalid seek origin: {whence}")
+        pos = (0, self.pos, self.size)[whence] + off
+        if pos < 0:
+            raise ValueError("negative seek position")
+        self.pos = pos
+        return pos
 
     def tell(self):
         return self.pos
@@ -70,19 +84,20 @@ class HttpFile:
         if n < 0:
             n = self.size - self.pos
         n = max(0, min(n, self.size - self.pos))
-        out = bytearray()
-        while n > 0:
-            if not (self.buf_start <= self.pos < self.buf_start + len(self.buf)):
-                end = min(self.size, self.pos + max(n, CHUNK)) - 1
-                self.buf = fetch(self.url, self.pos, end)
-                self.buf_start = self.pos
-                self.fetched += len(self.buf)
-            o = self.pos - self.buf_start
-            take = min(n, len(self.buf) - o)
-            out += self.buf[o:o + take]
-            self.pos += take
-            n -= take
-        return bytes(out)
+        if not n:
+            return b""
+        if not (self.buf_start <= self.pos < self.buf_start + len(self.buf)):
+            end = min(self.size, self.pos + max(n, CHUNK)) - 1
+            self.buf = fetch(self.url, self.pos, end, size=self.size)
+            self.buf_start = self.pos
+            self.fetched += len(self.buf)
+        offset = self.pos - self.buf_start
+        take = min(n, len(self.buf) - offset)
+        data = self.buf[offset:offset + take]
+        self.pos += take
+        # Cache hits and single-range reads return directly. Only a read
+        # straddling the buffer boundary needs to join two slices.
+        return data if take == n else data + self.read(n - take)
 
     def close(self):
         pass
@@ -96,7 +111,7 @@ class HttpFile:
 
 def payload_offset(url, size):
     """Where payload.bin's data starts in the zip (it must be stored, not deflated)."""
-    tail = fetch(url, max(0, size - (1 << 20)), size - 1)
+    tail = fetch(url, max(0, size - (1 << 20)), size - 1, size=size)
     base = size - len(tail)
     e = tail.rfind(b"PK\x05\x06")
     cd_size, cd_off = struct.unpack_from("<II", tail, e + 12)
@@ -130,7 +145,7 @@ def payload_offset(url, size):
         if name == "payload.bin":
             if comp != 0:
                 sys.exit("payload.bin is compressed in the zip: download the zip instead")
-            head = fetch(url, lho, lho + 29)
+            head = fetch(url, lho, lho + 29, size=size)
             hnl, hel = struct.unpack_from("<HH", head, 26)
             return lho + 30 + hnl + hel
         p += 46 + nl + el + cl
