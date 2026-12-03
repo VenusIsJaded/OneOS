@@ -116,6 +116,20 @@ def on_drive(folder=REMOTE_DIR):
     return {e["Name"]: (e["ID"], e["Size"]) for e in listing}
 
 
+def write_catalog(path, text):
+    """Replace a catalog only after the complete replacement has been written."""
+    directory = os.path.dirname(path)
+    fd, pending = tempfile.mkstemp(prefix=".catalog-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o644)
+            f.write(text)
+        os.replace(pending, path)
+    finally:
+        if os.path.exists(pending):
+            os.unlink(pending)
+
+
 def main():
     dry = "--dry-run" in sys.argv[1:]
     want = wanted()
@@ -169,15 +183,13 @@ def main():
         lines = [f"{s} {','.join(ids[s])}" for s in sorted(want)]
         head = "Drive ids"
     path = os.path.join(PACKAGES, "remote.txt")
-    with open(path, "w") as f:
-        f.write(f"# sha256 -> sources: {head} (OneOS/files, its copies in OneOS/files2..6), written by scripts/release-files.py\n")
-        f.write("\n".join(lines) + "\n")
+    header = f"# sha256 -> sources: {head} (OneOS/files, its copies in OneOS/files2..6), written by scripts/release-files.py\n"
+    write_catalog(path, header + "\n".join(lines) + "\n")
     print(f"wrote {path}: {len(lines)} files, {'GitHub and ' if GH_ENABLED else ''}{1 + len(MIRROR_DIRS)} Drive copies each")
     # packages/sizes.txt (pull request #37): the size of every set file, so the app builds
     # from remote.txt and these without the built set folders (contributors' checkouts).
     path = os.path.join(PACKAGES, "sizes.txt")
-    with open(path, "w") as f:
-        f.write("".join(f"{s} {sizes[s]}\n" for s in sorted(want)))
+    write_catalog(path, "".join(f"{s} {sizes[s]}\n" for s in sorted(want)))
     print(f"wrote {path}: {len(want)} sizes")
 
 
