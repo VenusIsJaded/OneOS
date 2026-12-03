@@ -119,9 +119,13 @@ def on_drive(folder=REMOTE_DIR):
 def main():
     dry = "--dry-run" in sys.argv[1:]
     want = wanted()
+    sizes = {sha: os.path.getsize(path) for sha, path in want.items()}
     have = on_drive()
+    wrong = sorted(s for s in want if s in have and have[s][1] != sizes[s])
+    if wrong:
+        sys.exit(f"{REMOTE_DIR}: {len(wrong)} assets of another size, e.g. {wrong[0]}: replace them before publishing")
     missing = sorted(s for s in want if s not in have)
-    size = sum(os.path.getsize(want[s]) for s in missing)
+    size = sum(sizes[s] for s in missing)
     print(f"{len(want)} set files, {len(missing)} not on Drive yet ({size / 1e9:.2f} GB)")
     if missing and not dry:
         with tempfile.TemporaryDirectory(dir=os.path.join(ROOT, "out")) as tmp:
@@ -131,13 +135,13 @@ def main():
         have = on_drive()
     if dry:
         return
-    lost = [s for s in want if s not in have]
+    lost = [s for s in want if s not in have or have[s][1] != sizes[s]]
     if lost:
-        sys.exit(f"{len(lost)} files still not on Drive after the upload, e.g. {lost[0]}")
+        sys.exit(f"{REMOTE_DIR}: {len(lost)} files missing or of another size after the upload, e.g. {lost[0]}")
     ids = {s: [have[s][0]] for s in want}
     for folder in MIRROR_DIRS:
         there = on_drive(folder) if folder_exists(folder) else {}
-        need = sorted(s for s in want if s not in there or there[s][1] != os.path.getsize(want[s]))
+        need = sorted(s for s in want if s not in there or there[s][1] != sizes[s])
         if need:
             print(f"{folder}: copying {len(need)} files on Drive")
             with tempfile.NamedTemporaryFile("w", dir=os.path.join(ROOT, "out"), suffix=".txt") as lst:
@@ -145,7 +149,7 @@ def main():
                 lst.flush()
                 rclone("copy", REMOTE_DIR, folder, "--files-from", lst.name, "--transfers", "8")
             there = on_drive(folder)
-        short = [s for s in want if s not in there or there[s][1] != os.path.getsize(want[s])]
+        short = [s for s in want if s not in there or there[s][1] != sizes[s]]
         if short:
             sys.exit(f"{folder}: {len(short)} files missing or of another size after the copy, e.g. {short[0]}")
         for s in want:
@@ -173,7 +177,7 @@ def main():
     # from remote.txt and these without the built set folders (contributors' checkouts).
     path = os.path.join(PACKAGES, "sizes.txt")
     with open(path, "w") as f:
-        f.write("".join(f"{s} {os.path.getsize(want[s])}\n" for s in sorted(want)))
+        f.write("".join(f"{s} {sizes[s]}\n" for s in sorted(want)))
     print(f"wrote {path}: {len(want)} sizes")
 
 
