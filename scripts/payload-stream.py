@@ -14,8 +14,11 @@ Writes <out dir>/<partition>.img and prints each partition's name and size.
 """
 import importlib
 import os
+from pathlib import Path
+import re
 import struct
 import sys
+import tempfile
 import time
 import urllib.request
 
@@ -134,6 +137,31 @@ def payload_offset(url, size):
     sys.exit("no payload.bin in the zip")
 
 
+def extract_images(payload, out_dir, parts, offset):
+    """Complete every requested extraction before replacing any existing image."""
+    if not parts or any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", p) for p in parts):
+        raise ValueError("invalid partition name")
+    dest = Path(out_dir).resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+    # Use the destination volume: images can be many GB, and os.replace must
+    # not fall back to a cross-filesystem copy that exposes partial outputs.
+    with tempfile.TemporaryDirectory(prefix=".payload-", dir=dest) as tmp:
+        done = payload.extract_payload("remote", tmp, parts, logger=lambda m: print(m, file=sys.stderr), offset=offset)
+        reported = {Path(p).resolve() for p in done}
+        ready = []
+        for partition in sorted(parts):
+            image = Path(tmp) / f"{partition}.img"
+            if image not in reported or image.is_symlink() or not image.is_file() or image.stat().st_size == 0:
+                raise ValueError(f"missing or incomplete partition: {partition}")
+            target = dest / image.name
+            if target.is_dir():
+                raise ValueError(f"output path is a directory: {target}")
+            ready.append((image, target))
+        for image, target in ready:
+            os.replace(image, target)
+    return [target for _, target in ready]
+
+
 def main():
     if len(sys.argv) != 4:
         sys.exit(__doc__)
@@ -154,13 +182,13 @@ def main():
         return http.read(4) == payload.PAYLOAD_MAGIC
     payload.is_payload = remote_is_payload
     t0 = time.time()
-    done = payload.extract_payload("remote", out_dir, parts, logger=lambda m: print(m, file=sys.stderr), offset=off)
-    for p in sorted(done):
-        print(p, os.path.getsize(p))
+    try:
+        done = extract_images(payload, out_dir, parts, off)
+    except (ValueError, OSError) as e:
+        sys.exit(str(e))
+    for p in done:
+        print(p, p.stat().st_size)
     print(f"downloaded {http.fetched / 1e9:.2f} GB in {time.time() - t0:.0f} s", file=sys.stderr)
-    missing = parts - {os.path.basename(p)[:-4] for p in done}
-    if missing:
-        sys.exit(f"not in the payload: {sorted(missing)}")
 
 
 if __name__ == "__main__":
