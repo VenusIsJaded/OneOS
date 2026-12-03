@@ -27,6 +27,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -36,6 +37,7 @@ import zipfile
 HOME = os.path.expanduser("~")
 DEFAULT_DEST = "/srv/projects/OneOS/out/reports"
 ID_OK = set("abcdefghijklmnopqrstuvwxyz0123456789-")
+PART_BYTES = 20 * 1024 * 1024  # Reports.PART_BYTES in the app protocol
 
 
 def read_secret(name):
@@ -56,6 +58,8 @@ class Service:
         url = f"{self.base}{path}" + ("?" + urllib.parse.urlencode(params) if params else "")
         req = urllib.request.Request(url, method=method, headers={"Authorization": f"Bearer {self.key}", "User-Agent": "oneos-reports-pull/1"})
         with urllib.request.urlopen(req, timeout=120) as r:
+            if method == "GET" and path == "/v1/get" and params.get("key", "").startswith("part:"):
+                return r.read(PART_BYTES + 1)
             return r.read()
 
     def keys(self, prefix):
@@ -78,7 +82,7 @@ def session_app(data):
     and never extract to disk.
     """
     try:
-        with zipfile.ZipFile(io.BytesIO(bytes(data))) as z:
+        with zipfile.ZipFile(io.BytesIO(data) if isinstance(data, (bytes, bytearray)) else data) as z:
             names = [n for n in z.namelist() if n.endswith("/report.json") or n == "report.json"]
             if len(names) != 1:
                 return None
@@ -140,7 +144,7 @@ def implausible(data, logs):
     accounts, each ~200 log files of random characters). Not the size: real full logs can be small (some
     were cut to under 1 MB), so only what is inside counts."""
     try:
-        with zipfile.ZipFile(io.BytesIO(bytes(data))) as z:
+        with zipfile.ZipFile(io.BytesIO(data) if isinstance(data, (bytes, bytearray)) else data) as z:
             infos = z.infolist()
             if len(infos) > MAX_ARCHIVE_ENTRIES:
                 return f"archive has {len(infos)} entries (limit {MAX_ARCHIVE_ENTRIES})"
@@ -180,23 +184,39 @@ def collect(svc, name, dest, keep, seen=None):
     parts = []
     if logs:
         zname = safe_zip_name(logs.get("name"), "logs.zip")
-        data = bytearray()
-        for i in range(int(logs["parts"])):
-            key = f"part:{rid}:{i}"
-            try:
-                data += svc.call("GET", "/v1/get", key=key)
-            except urllib.error.HTTPError as e:
-                return f"waiting {rid}: part {i} not there ({e.code})"
-            parts.append(key)
-        if len(data) != logs["bytes"] or hashlib.sha256(data).hexdigest() != logs["sha256"]:
-            return f"waiting {rid}: the parts do not match the record (size or SHA-256)"
-        why = implausible(data, logs)
-        if why:
-            record["suspect"] = why
-            folder = os.path.join(dest, "suspect", day, rid)
-        os.makedirs(folder, exist_ok=True)
-        with open(os.path.join(folder, zname), "wb") as f:
-            f.write(data)
+        os.makedirs(dest, exist_ok=True)
+        # Keep one part in memory and write the rest to disk. Do not publish
+        # until both size and digest match, including when retrying a report.
+        with tempfile.TemporaryDirectory(prefix=".pull-", dir=dest) as scratch:
+            pending = os.path.join(scratch, "archive")
+            digest = hashlib.sha256()
+            length = 0
+            with open(pending, "w+b") as archive:
+                for i in range(int(logs["parts"])):
+                    key = f"part:{rid}:{i}"
+                    try:
+                        block = svc.call("GET", "/v1/get", key=key)
+                    except urllib.error.HTTPError as e:
+                        return f"waiting {rid}: part {i} not there ({e.code})"
+                    length += len(block)
+                    if len(block) > PART_BYTES or length > logs["bytes"]:
+                        return f"waiting {rid}: the parts do not match the record (size or SHA-256)"
+                    digest.update(block)
+                    archive.write(block)
+                    del block
+                    parts.append(key)
+                if length != logs["bytes"] or digest.hexdigest() != logs["sha256"]:
+                    return f"waiting {rid}: the parts do not match the record (size or SHA-256)"
+                why = implausible(archive, logs)
+                if why:
+                    record["suspect"] = why
+                    folder = os.path.join(dest, "suspect", day, rid)
+                # The collecting build can differ from the one in the session log.
+                ran = session_app(archive)
+                if ran:
+                    record["sessionApp"] = ran
+            os.makedirs(folder, exist_ok=True)
+            os.replace(pending, os.path.join(folder, zname))
         # Findings: what the probe says about the phone, to Phone reports (reports/notify.py).
         # Never in the way of collecting: any failure is only logged.
         if logs.get("kind") == "probe" and box == "inbox" and not record.get("suspect"):
@@ -208,14 +228,6 @@ def collect(svc, name, dest, keep, seen=None):
                     print(f"note {rid}: the findings message was not accepted", flush=True)
             except Exception as e:  # noqa: BLE001 (the message is optional)
                 print(f"note {rid}: no findings message ({type(e).__name__})", flush=True)
-        # The version the SESSION ran on, which is not always the version that
-        # sent it: a Z Fold7 report of 2026-10-30 was sent from 0.4.31 and held a
-        # 0.4.19 ColorOS session the phone still had stored, so the compatibility
-        # table credited an old run to the new release. The log bundle records its
-        # own app in report.json; keep it beside the record under sessionApp.
-        ran = session_app(data)
-        if ran:
-            record["sessionApp"] = ran
     os.makedirs(folder, exist_ok=True)
     with open(os.path.join(folder, "report.json"), "w") as f:
         json.dump(record, f, indent=2)

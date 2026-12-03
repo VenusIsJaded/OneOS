@@ -74,6 +74,47 @@ class PullTest(unittest.TestCase):
             self.assertIn("bad report id", pull.collect(svc, name, d, keep=False))
 
 
+    def test_failed_retry_does_not_replace_archive_or_leave_scratch(self):
+        data = b"legacy archive"
+        rid = record()["reportId"]
+        name = f"report:t:{rid}"
+        key = f"part:{rid}:0"
+        logs = {"name": "a.zip", "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(), "parts": 1}
+        svc = FakeService({name: json.dumps(record(logs=logs)).encode(), key: data})
+        with tempfile.TemporaryDirectory() as d:
+            pull.collect(svc, name, d, keep=True)
+            archive = os.path.join(d, "inbox", "2026-10-30", rid, "a.zip")
+            svc.store[key] = b"longer invalid archive"
+            self.assertIn("do not match", pull.collect(svc, name, d, keep=False))
+            with open(archive, "rb") as f:
+                self.assertEqual(data, f.read())
+            self.assertEqual(svc.deleted, [])
+            self.assertEqual(sorted(os.listdir(d)), ["db", "inbox"])
+
+    def test_collect_keeps_only_one_part_in_memory(self):
+        import tracemalloc
+
+        class GeneratedParts(FakeService):
+            def call(self, method, path, **params):
+                if method == "GET" and params["key"].startswith("part:"):
+                    return b"x" * (1024 * 1024)
+                return super().call(method, path, **params)
+
+        rid = record()["reportId"]
+        name = f"report:t:{rid}"
+        size = 12 * 1024 * 1024
+        logs = {"bytes": size, "sha256": hashlib.sha256(b"x" * size).hexdigest(), "parts": 12}
+        svc = GeneratedParts({name: json.dumps(record(logs=logs)).encode()})
+        with tempfile.TemporaryDirectory() as d:
+            tracemalloc.start()
+            try:
+                self.assertTrue(pull.collect(svc, name, d, keep=True).startswith("new "))
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertLess(peak, 4 * 1024 * 1024)
+
+
 class UntrustedZipTest(unittest.TestCase):
     """The log bundle and the findings zip are a tester's upload: reading them must not inflate whole members."""
 
