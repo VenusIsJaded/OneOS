@@ -37,7 +37,12 @@ import zipfile
 HOME = os.path.expanduser("~")
 DEFAULT_DEST = "/srv/projects/OneOS/out/reports"
 ID_OK = set("abcdefghijklmnopqrstuvwxyz0123456789-")
-PART_BYTES = 20 * 1024 * 1024  # Reports.PART_BYTES in the app protocol
+# The upload protocol in the app's Reports.kt.
+PART_BYTES = 20 * 1024 * 1024
+MAX_ZIP_BYTES = 64 * 1024 * 1024
+MAX_PARTS = (MAX_ZIP_BYTES + PART_BYTES - 1) // PART_BYTES
+RECEIVED_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 def read_secret(name):
@@ -173,17 +178,31 @@ def load_seen_ids(db):
 
 def collect(svc, name, dest, keep, seen=None):
     record = json.loads(svc.call("GET", "/v1/get", key=name))
-    rid = record.get("reportId", "")
-    if not rid or set(rid) - ID_OK:
+    if not isinstance(record, dict):
+        return f"skipped {name}: bad report record"
+    rid = record.get("reportId")
+    if not isinstance(rid, str) or not 1 <= len(rid) <= 128 or set(rid) - ID_OK:
         return f"skipped {name}: bad report id"
-    day = (record.get("receivedAt") or "unknown")[:10]
+    received = record.get("receivedAt")
+    day = received[:10] if isinstance(received, str) else ""
+    if not RECEIVED_DAY.fullmatch(day):
+        day = "unknown"
     # Held (the account's first two days, reports/worker.js) and implausible reports go beside the inbox.
     box = "held" if record.get("held") else "inbox"
     folder = os.path.join(dest, box, day, rid)
     logs = record.get("logs")
     parts = []
-    if logs:
-        zname = safe_zip_name(logs.get("name"), "logs.zip")
+    if logs is not None:
+        if not isinstance(logs, dict):
+            return f"skipped {rid}: bad archive metadata"
+        count, size, sha = logs.get("parts"), logs.get("bytes"), logs.get("sha256")
+        if (type(size) is not int or not 1 <= size <= MAX_ZIP_BYTES
+                or type(count) is not int or not 1 <= count <= min(size, MAX_PARTS)
+                or size > count * PART_BYTES
+                or not isinstance(sha, str) or not SHA256.fullmatch(sha)):
+            return f"skipped {rid}: bad archive metadata"
+        raw_name = logs.get("name")
+        zname = safe_zip_name(raw_name if isinstance(raw_name, str) else None, "logs.zip")
         os.makedirs(dest, exist_ok=True)
         # Keep one part in memory and write the rest to disk. Do not publish
         # until both size and digest match, including when retrying a report.
@@ -192,20 +211,20 @@ def collect(svc, name, dest, keep, seen=None):
             digest = hashlib.sha256()
             length = 0
             with open(pending, "w+b") as archive:
-                for i in range(int(logs["parts"])):
+                for i in range(count):
                     key = f"part:{rid}:{i}"
                     try:
                         block = svc.call("GET", "/v1/get", key=key)
                     except urllib.error.HTTPError as e:
                         return f"waiting {rid}: part {i} not there ({e.code})"
                     length += len(block)
-                    if len(block) > PART_BYTES or length > logs["bytes"]:
+                    if not block or len(block) > PART_BYTES or length > size:
                         return f"waiting {rid}: the parts do not match the record (size or SHA-256)"
                     digest.update(block)
                     archive.write(block)
                     del block
                     parts.append(key)
-                if length != logs["bytes"] or digest.hexdigest() != logs["sha256"]:
+                if length != size or digest.hexdigest() != sha:
                     return f"waiting {rid}: the parts do not match the record (size or SHA-256)"
                 why = implausible(archive, logs)
                 if why:

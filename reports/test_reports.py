@@ -97,13 +97,13 @@ class PullTest(unittest.TestCase):
         class GeneratedParts(FakeService):
             def call(self, method, path, **params):
                 if method == "GET" and params["key"].startswith("part:"):
-                    return b"x" * (1024 * 1024)
+                    return b"x" * (3 * 1024 * 1024)
                 return super().call(method, path, **params)
 
         rid = record()["reportId"]
         name = f"report:t:{rid}"
         size = 12 * 1024 * 1024
-        logs = {"bytes": size, "sha256": hashlib.sha256(b"x" * size).hexdigest(), "parts": 12}
+        logs = {"bytes": size, "sha256": hashlib.sha256(b"x" * size).hexdigest(), "parts": 4}
         svc = GeneratedParts({name: json.dumps(record(logs=logs)).encode()})
         with tempfile.TemporaryDirectory() as d:
             tracemalloc.start()
@@ -112,7 +112,31 @@ class PullTest(unittest.TestCase):
                 _, peak = tracemalloc.get_traced_memory()
             finally:
                 tracemalloc.stop()
-            self.assertLess(peak, 4 * 1024 * 1024)
+            self.assertLess(peak, 5 * 1024 * 1024)
+
+
+    def test_rejects_bad_archive_metadata_before_requesting_parts(self):
+        rid = record()["reportId"]
+        name = f"report:t:{rid}"
+        good = {"bytes": 10, "sha256": hashlib.sha256(b"x" * 10).hexdigest(), "parts": 1}
+        for change in ({"parts": 0}, {"parts": True}, {"parts": pull.MAX_PARTS + 1},
+                       {"bytes": pull.MAX_ZIP_BYTES + 1}, {"bytes": "10"}, {"sha256": None},
+                       {"bytes": pull.PART_BYTES + 1}):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as d:
+                svc = FakeService({name: json.dumps(record(logs={**good, **change})).encode()})
+                self.assertIn("bad archive metadata", pull.collect(svc, name, d, keep=False))
+                self.assertEqual(svc.deleted, [])
+                self.assertEqual(os.listdir(d), [])
+
+    def test_unrecognized_received_date_uses_unknown_bucket(self):
+        rid = record()["reportId"]
+        name = f"report:t:{rid}"
+        with tempfile.TemporaryDirectory() as d:
+            for date in (None, 123, "not a date"):
+                with self.subTest(date=date):
+                    svc = FakeService({name: json.dumps(record(receivedAt=date)).encode()})
+                    self.assertTrue(pull.collect(svc, name, d, keep=True).startswith("new "))
+                    self.assertTrue(os.path.isfile(os.path.join(d, "inbox", "unknown", rid, "report.json")))
 
 
 class UntrustedZipTest(unittest.TestCase):
