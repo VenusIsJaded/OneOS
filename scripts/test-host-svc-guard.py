@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify stop_host_svcs in oneos_switch.sh queries targeted init.svc.* properties and stops resurrected host services."""
+"""Verify the fast and slow service guards in oneos_switch.sh queries targeted init.svc.* properties and stops resurrected host services."""
 from __future__ import annotations
 
 import os
@@ -15,7 +15,7 @@ SWITCH = REPO_ROOT / "switcher" / "assets" / "oneos_switch.sh"
 
 def extract_guard_func() -> str:
     text = SWITCH.read_text(encoding="utf-8")
-    start = text.index("    stop_host_svcs() {")
+    start = text.index("    stop_fast_svcs() {")
     end = text.index("    ticks=0; fast_until=600", start)
     return text[start:end]
 
@@ -38,6 +38,7 @@ class HostSvcGuardTest(unittest.TestCase):
                 f"if [ $# -eq 0 ]; then echo 'FULL_DUMP_FORBIDDEN' >> '{calls}'; exit 2; fi\n"
                 "case \"$1\" in\n"
                 "  init.svc.zygote|init.svc.surfaceflinger|init.svc.audioserver|init.svc.dumpstate) echo running ;;\n"
+                "  init.svc.zygote_secondary) echo restarting ;;\n"
                 "  *) echo stopped ;;\n"
                 "esac\n",
                 encoding="utf-8",
@@ -55,9 +56,9 @@ class HostSvcGuardTest(unittest.TestCase):
             (stage / "data" / "oneos_host_sf_frozen").write_text("2051\n", encoding="utf-8")
             run = Path(tmp) / "run.sh"
             run.write_text(
-                f"#!/bin/sh\nset -eu\nSTAGE='{stage}'\nPATH='{bin_dir}':\"$PATH\"\n"
+                f"#!/bin/sh\nset -u\nZS2=1\nSTAGE='{stage}'\nPATH='{bin_dir}':\"$PATH\"\n"
                 + snippet
-                + "\nstop_host_svcs\necho \"acted=$acted\"\n",
+                + "\nstop_fast_svcs\nstop_slow_svcs\necho \"acted=$acted\"\n",
                 encoding="utf-8",
             )
             run.chmod(0o755)
@@ -67,6 +68,7 @@ class HostSvcGuardTest(unittest.TestCase):
             logged1 = calls.read_text(encoding="utf-8").splitlines()
             self.assertNotIn("FULL_DUMP_FORBIDDEN", logged1)
             self.assertIn("ctl.stop=zygote", logged1)
+            self.assertIn("ctl.stop=zygote_secondary", logged1)
             self.assertIn("ctl.stop=dumpstate", logged1)
             self.assertNotIn("ctl.stop=surfaceflinger", logged1)
             self.assertNotIn("ctl.stop=audioserver", logged1)

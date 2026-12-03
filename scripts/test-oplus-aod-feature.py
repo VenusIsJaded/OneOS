@@ -9,7 +9,7 @@ import unittest
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = (ROOT / 'switcher/assets/guest_prepare.sh').read_text()
 START = '    AODF=oplus.software.display.aod_support\n'
-END = '    case "$FORM" in\n        fold) ADDED="$ADDED oplus.hardware.type.fold"'
+END = '    # Screen refresh rate menu in ColorOS Settings:'
 BLOCK = (START + SOURCE.split(START, 1)[1].split(END, 1)[0]).replace(
     '/system/etc/floating_feature.xml', '$HOST/floating_feature.xml').replace('/sys/class/lcd/panel/alpm', '$HOST/alpm')
 FEATURE = 'oplus.software.display.aod_support'
@@ -46,7 +46,7 @@ class OplusAod(unittest.TestCase):
                                           HOST=str(host), **(env or {})))
             self.assertEqual('', out.stderr)
             lines = out.stdout.splitlines()
-            return lines[:-1], lines[-1][len('ADDED='):].split()
+            return [line for line in lines[:-1] if line.startswith("ColorOS Always-On Display:")], lines[-1][len('ADDED='):].split()
 
     def test_the_installed_aod_app_on_a_phone_with_aod(self):
         for image in ('coloros17-findx9u-in', 'oxygenos16-cph2745'):
@@ -78,6 +78,14 @@ class OplusAod(unittest.TestCase):
                 lines, added = self.run_block(floating=floating)
                 self.assertEqual(['x.first'], added)
                 self.assertEqual(['ColorOS Always-On Display: left off (One UI has no AOD on this phone)'], lines)
+        # An LCD device (e.g. Galaxy Tab S9 FE) whose floating_feature.xml omits AOD_ITEM
+        # even though its panel_drv kernel driver exposes /sys/class/lcd/panel/alpm = 0.
+        # Only on the Tab S9 FE (TAB_S9_FE_HOST=1): every other phone keeps the panel's low-power node.
+        lines, added = self.run_block(floating='', alpm=True, env={'TAB_S9_FE_HOST': '1'})
+        self.assertEqual(['x.first'], added)
+        self.assertEqual(['ColorOS Always-On Display: left off (One UI has no AOD on this phone)'], lines)
+        lines, added = self.run_block(floating='', alpm=True)
+        self.assertIn(FEATURE, added)
 
     def test_an_image_without_the_aod_app_is_left_alone(self):
         lines, added = self.run_block(listed=False)
@@ -91,7 +99,7 @@ class OplusAod(unittest.TestCase):
         self.assertEqual((['ColorOS Always-On Display: left off (ONEOS_GUEST_AOD=0)'], ['x.first']), (lines, added))
 
     def test_the_find_n6_build_keeps_its_own_rules(self):
-        self.assertEqual(([], ['x.first']), self.run_block(image='coloros17-findn6'))
+        self.assertIn(FEATURE, self.run_block(image='coloros17-findn6')[1])
         # Already declared (the Z Fold8 sets): no second entry, no line.
         self.assertEqual(([], ['x.first', FEATURE]), self.run_block(added='x.first ' + FEATURE))
 

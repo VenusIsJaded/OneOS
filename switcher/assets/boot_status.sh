@@ -109,7 +109,10 @@ oneos_boot_hold_display() {
 oneos_boot_begin() {
     [ ! -L "$ONEOS_BOOT_DIR" ] || return 0
     mkdir -p "$ONEOS_BOOT_DIR" || return 0
-    rm -f "$ONEOS_BOOT_DIR/stop" "$ONEOS_BOOT_DIR/icon.png" "$ONEOS_BOOT_DIR/renderer.log" "$ONEOS_BOOT_DIR/events.log"
+    rm -f "$ONEOS_BOOT_DIR/stop" "$ONEOS_BOOT_DIR/icon.png" "$ONEOS_BOOT_DIR/renderer.log"
+    if [ "$1" != restart ] || [ -L "$ONEOS_BOOT_DIR/events.log" ]; then
+        rm -f "$ONEOS_BOOT_DIR/events.log"
+    fi
     touch "$ONEOS_BOOT_DIR/stop"
     # A generation also retires any old worker after the stop flag is cleared.
     oneos_boot_write generation "$(date +%s)-$$"
@@ -125,7 +128,7 @@ oneos_boot_begin() {
         case "$restart_verbose" in 1) ;; *) restart_verbose=0 ;; esac
         oneos_boot_write verbose "$restart_verbose"
         oneos_boot_image=$(sed -n 's/.*"image"[[:space:]]*:[[:space:]]*"\([a-z0-9-]*\)".*/\1/p' /data/local/tmp/oneos/.oneos_stage)
-        case "$oneos_boot_image" in pixel*) oneos_boot_name='Pixel';; hyper*) oneos_boot_name='HyperOS';; nothing*) oneos_boot_name='Nothing OS 5.0';; infinity*) oneos_boot_name='Infinity-X 4.1';; lineage*) oneos_boot_name='LineageOS 24';; oxygen*) oneos_boot_name='OxygenOS 16';; originos*) oneos_boot_name='OriginOS 7';; oneui*) oneos_boot_name='One UI 9.5';; *) oneos_boot_name='ColorOS 17';; esac
+        case "$oneos_boot_image" in pixel*) oneos_boot_name='Pixel';; evox*) oneos_boot_name='Evolution X';; hyper*) oneos_boot_name='HyperOS';; nothing*) oneos_boot_name='Nothing OS 5.0';; infinity*) oneos_boot_name='Infinity-X 4.1';; lineage*) oneos_boot_name='LineageOS 24';; oxygen*) oneos_boot_name='OxygenOS 16';; originos*) oneos_boot_name='OriginOS 7';; oneui*) oneos_boot_name='One UI 9.5';; *) oneos_boot_name='ColorOS 17';; esac
         oneos_boot_write system_name "$oneos_boot_name"
         if [ "$1" = restart ]; then oneos_boot_write title "Restarting $oneos_boot_name"
         else oneos_boot_write title "Launching into $oneos_boot_name"; fi

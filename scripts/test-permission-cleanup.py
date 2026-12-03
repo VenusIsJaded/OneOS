@@ -40,7 +40,7 @@ class PermissionCleanup(unittest.TestCase):
                 self.assertEqual([f'umount -l {perms / "split.xml"}'], log.read_text().splitlines())
 
     def test_fold8_overlay_is_installed_after_system_ext_overlay(self):
-        self.assertLess(SOURCE.index('"$GUEST_SYSTEM_EXT" && echo "Overlay on'), SOURCE.index('"$STAGE/fold8_coloros.sh" prepare'))
+        self.assertLess(SOURCE.index('echo "Overlay on $GUEST_SYSTEM_EXT for the apex mount point'), SOURCE.index('"$STAGE/fold8_coloros.sh" prepare'))
 
 if __name__ == '__main__':
     unittest.main()

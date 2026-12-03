@@ -5,7 +5,7 @@ import os,subprocess,tempfile,unittest
 ROOT=Path(__file__).resolve().parents[1]
 s=(ROOT/'switcher/assets/guest_runtime.sh').read_text()
 PRE=s[s.index('    selected=$(cat "$A/oneos/framework")',s.index('\npre)')):s.index('    "$A/oneos/bin/zygiskd"',s.index('\npre)'))]
-PREP=s[s.index('    for base in modules modules_update;',s.index('\nprepare)')):s.index('    mkdir -p "$A/oneos/framework-state',s.index('\nprepare)'))]
+PREP=s[s.index('    for base in modules modules_update;',s.index('\nprepare)')):s.index('    for p in "$A/oneos/framework-state',s.index('\nprepare)'))]
 class FrameworkSwitchTest(unittest.TestCase):
  def setUp(self):
   self.tmp=tempfile.TemporaryDirectory();self.a=Path(self.tmp.name)

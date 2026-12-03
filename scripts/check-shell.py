@@ -66,6 +66,10 @@ paths = sys.argv[1:] or sorted(__import__('glob').glob(os.path.join(os.path.dirn
     os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'app-android', 'app', 'src', 'full', 'assets', 'root', 'oneos_root.sh')]
 for p in paths:
     t=open(p).read()
+    for name, cmd in (('dash', ['dash', '-n', p]), ('busybox', ['busybox', 'sh', '-n', p])):
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode:
+            fails.append(f"{p} [{name}]: {r.stderr.strip()}")
     for q,b,pos in extract(t):
         line=t.count('\n',0,pos)+1
         if q=='!':
@@ -73,3 +77,5 @@ for p in paths:
         inner = dq_unescape(b) if q=='"' else b
         check(inner,f"{os.path.basename(p)}:{line}",1,fails,total)
 print(f"embedded scripts checked: {total[0]}"); print("\n".join(fails) if fails else "all parse in dash and busybox")
+
+sys.exit(bool(fails))

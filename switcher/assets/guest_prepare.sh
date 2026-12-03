@@ -119,6 +119,8 @@ GUARD_NEEDS="services_patched.jar $(awk '$2 == "oplus-services_patched.jar" || $
                                         $2 == "miui-services_patched.jar" || $2 == "apprecovery.proinstaller_patched.jar" ||
                                         $2 == "framework_patched.jar" || $2 == "miui-wifi-service_patched.jar" || $2 == "miui-telephony-common_patched.jar" ||
                                         $2 == "libcamera_client_patched.so" || $2 == "libcameracompatbilityinfo_patched.so" ||
+                                        $2 == "framework_patched_oneui95.jar" || $2 == "libcamera_client_patched_oneui95.so" ||
+                                        $2 == "framework_patched_oneui8.jar" || $2 == "framework_patched_oneui85.jar" ||
                                         $2 == "libsurfaceflinger_patched.so" || $2 == "telephony-common_patched.jar" ||
                                         $2 == "vivo-services_patched.jar" || $2 == "vivo-telephony-common-platform-ex_patched.jar" ||
                                         $2 == "oplus-framework_patched.jar" { print $2 }' "$STAGE/guards.txt")"
@@ -144,6 +146,25 @@ for gf in "$STAGE/.guard_chk"/fail.*; do
 done
 rm -rf "$STAGE/.guard_chk"
 echo "Guarded overlays verified: $(grep -v '^#' "$STAGE/guards.txt" | awk '{print $2}' | tr '\n' ' ')"
+# One UI's charging values saved by an earlier session that never returned in place (guest_start.sh saves them afresh).
+rm -f "$STAGE/data/oneos_charge_orig"
+# 0.5.37, a One UI 9.5 phone (LineageOS on the S26 Ultra 3e83bb78: system_server died at once in
+# ICameraService.removeListener): One UI 9.5's ICameraService has injectSessionParamsN at 9 and every later
+# method one higher, its listener has onStatusChangedBatched at 9, and its CameraCompatibilityInfo has the
+# sixth field. A set built for it carries framework_patched_oneui95.jar and libcamera_client_patched_oneui95.so
+# (the same patches against switcher/patches/host_camera_oneui95.txt, the image's CameraCompatibilityInfo kept);
+# they are bound in place of the One UI 9.0 ones, and the image's own libcameracompatbilityinfo.so stays.
+CAM_FW=framework_patched.jar; CAM_CL=libcamera_client_patched.so; CAM_CI=libcameracompatbilityinfo_patched.so
+CAM_OUI=$(getprop ro.build.version.oneui)
+case "$CAM_OUI" in ''|*[!0-9]*) CAM_OUI=0 ;; esac
+if [ "$CAM_OUI" -ge 90500 ]; then
+    if [ -f "$STAGE/framework_patched_oneui95.jar" ]; then
+        CAM_FW=framework_patched_oneui95.jar; CAM_CL=libcamera_client_patched_oneui95.so; CAM_CI=""
+        echo "Camera: One UI $CAM_OUI on this phone, its camera codes (framework_patched_oneui95.jar)"
+    elif [ -f "$STAGE/framework_patched.jar" ]; then
+        echo "!!! Camera: One UI $CAM_OUI on this phone but this set has only One UI 9.0's camera codes; the guest's camera calls reach the wrong methods"
+    fi
+fi
 # Google Play services in a Pixel guest (docs/pixel-guest.md, "Google services"):
 # GmsCore from the image's own gmssystem APEX payload (make-overlays.sh stages
 # gmssystem_payload.img), presented in section 8 and after the hidden folders
@@ -626,6 +647,73 @@ GUEST_SYSTEM_EXT="$ROOTFS/system_ext"
 # UI's /product (see host_part_mounts at the top).
 GUEST_PRODUCT="$ROOTFS/system/product"
 [ -L "$GUEST_PRODUCT" ] && GUEST_PRODUCT="$ROOTFS/product"
+ONEUI95_IMAGE=0
+if grep -qx 'ro.build.PDA=S948BXXU6ZZKN' "$ROOTFS/system/build.prop" 2>/dev/null; then
+    ONEUI95_IMAGE=1
+fi
+ONEUI95_FOLD8=0
+if [ "$ONEUI95_IMAGE" = 1 ] && [ "${ONEOS_PROFILE:-}" = f8 ] && [ "${ONEOS_GUEST_FORM:-fold}" = fold ]; then
+    ONEUI95_FOLD8=1
+fi
+# Experimental tester builds only (0.5.35-oneui8test1; root starts this pair only with ONEOS_A17_ON_A16=1):
+# a One UI image of Android 17 (SDK 37, One UI 9.5) on a phone still on One UI 8.0/8.5 (SDK 36). Read here,
+# before guest_props.sh add gives the session the image's Android version. The set's camera ABI patches carry
+# One UI 9.0's camera transaction codes, and One UI 8's cameraserver numbers ICameraService its own way: a
+# call would land on another method. So the camera is off in such a session (below: the image's Samsung
+# Camera hidden, the A series' camera not bound, the native camera client patches not bound; guest_props.sh
+# sets config.disable_cameraservice so the guest's CameraManager never connects to One UI's cameraserver).
+A17_ON_A16=0
+A16_CAMERA=0
+rm -f "$STAGE/a16_camera_on"
+# 0.5.51 (owner: ColorOS 17 for the S22s too): also another Android 17 image whose set brings the image's own
+# Android 17 modules for a One UI 8 phone (x9u-in-1105-a16: uprobestats_payload.img and the rest, the
+# connectivity library, One UI 8's camera codes). Other Android 17 images on Android 16 phones (OxygenOS 17 Pad
+# on the tablets) keep their own way, unchanged.
+if [ "$(getprop ro.build.version.sdk)" = 36 ] &&
+   { grep -q '^ro.build.version.oneui=' "$ROOTFS/system/build.prop" 2>/dev/null || [ -f "$STAGE/uprobestats_payload.img" ]; } &&
+   [ "$(sed -n 's/^ro.build.version.sdk=//p' "$ROOTFS/system/build.prop" 2>/dev/null | tail -n 1)" = 37 ]; then
+    A17_ON_A16=1
+    # 0.5.39: a set with framework_patched_oneui8.jar (patches/a16_camera.py: the same jar with One UI 8's
+    # camera codes, switcher/patches/host_camera_oneui8.txt, read on the S22 Ultra) turns the camera on:
+    # bound in place of framework_patched.jar, the image's Samsung Camera kept, config.disable_cameraservice
+    # not set (guest_props.sh reads $STAGE/a16_camera_on). ONEOS_A16_CAMERA=0 keeps it off.
+    # 0.5.45: One UI 8.5 (S23 FE 8a093c12, A35 5434447d) is Android 16 QPR2: its cameraserver takes One UI 9.0's
+    # CameraCompatibilityInfo where One UI 8 has the int, so the One UI 8 jar's calls failed there (a
+    # NullPointerException on every getCameraCharacteristics; Samsung's video call engine restarted ~2,000 times).
+    # framework_patched_oneui85.jar (host_camera_oneui85.txt) on such a phone; without it the camera stays off.
+    A16_OUI=$(getprop ro.build.version.oneui); case "$A16_OUI" in ''|*[!0-9]*) A16_OUI=0 ;; esac
+    A16_JAR=framework_patched_oneui8.jar; A16_NAME="One UI 8"
+    [ "$A16_OUI" -ge 80500 ] && A16_JAR=framework_patched_oneui85.jar && A16_NAME="One UI 8.5"
+    if [ -f "$STAGE/$A16_JAR" ] && [ "${ONEOS_A16_CAMERA:-1}" = 1 ] &&
+       awk -v j="$A16_JAR" '$2 == j { f = 1 } END { exit !f }' "$STAGE/guards.txt"; then
+        A16_CAMERA=1
+        CAM_FW=$A16_JAR
+        : > "$STAGE/a16_camera_on"
+        echo "Experimental One UI 9.5 on One UI 8 (SDK 36, One UI $A16_OUI): camera on, $A16_NAME's camera codes ($A16_JAR)"
+    else
+        echo "Experimental One UI 9.5 on One UI 8 (SDK 36, One UI $A16_OUI): camera off (no $A16_JAR in this set)"
+    fi
+fi
+# The boot splash (OneOSBootStatus) runs on One UI 8's runtime while the session's SDK prop says 37: it
+# draws the icon only when this marker is there (oneui8test13; its font map load aborts on Android 16).
+rm -f "$STAGE/data/oneos_a17_on_a16"
+[ "$A17_ON_A16" = 1 ] && mkdir -p "$STAGE/data" && : > "$STAGE/data/oneos_a17_on_a16"
+# The Galaxy Tab S9 FE (pull request #371): hardware-specific support (LCD brightness,
+# Exynos camera compat, Himax TDDI) runs only for TAB_S9_FE_HOST / ONEUI95_TAB_S9_FE.
+# Generic Galaxy Tab One UI 9.5 identity (device_category_tablet, tablet floating
+# features, HoneyBoard category reset) runs for every Galaxy Tab (TAB_HOST / ONEUI95_TAB).
+TAB_S9_FE_HOST=0
+case "${ONEOS_PROFILE:-}:$(getprop ro.product.model)" in
+    tab-s9-fe:*|tab-s9-fe-5g:*|*:SM-X51*) TAB_S9_FE_HOST=1 ;;
+esac
+ONEUI95_TAB_S9_FE=0
+[ "$ONEUI95_IMAGE" = 1 ] && [ "$TAB_S9_FE_HOST" = 1 ] && ONEUI95_TAB_S9_FE=1
+TAB_HOST=0
+case "${ONEOS_PROFILE:-}:$(getprop ro.product.model)" in
+    tab-*:*|*:SM-X*) TAB_HOST=1 ;;
+esac
+ONEUI95_TAB=0
+[ "$ONEUI95_IMAGE" = 1 ] && [ "$TAB_HOST" = 1 ] && ONEUI95_TAB=1
 for d in "$GUEST_SYSTEM_EXT" "$GUEST_PRODUCT"; do
     if [ -L "$d" ] || [ ! -d "$d" ]; then
         echo "ERROR: ${d#$ROOTFS/} in the guest image is a link or missing (system_ext and product: one real folder each); not starting the guest"
@@ -905,6 +993,12 @@ if [ "${ONEOS_GUEST_SEC_IMS:-0}" = 1 ]; then
     # 260 crashes in 10 minutes with a dump each, three cores busy, the phone throttling).
     elif grep -q '^ro.build.version.oneui=' "$ROOTFS/system/build.prop" 2>/dev/null; then
         sec_ims_off "this system is a One UI image with its own Samsung IMS"
+    # A Wi-Fi-only Galaxy (Tab S9 FE SM-X510: ro.radio.noril=yes, ro.carrier=wifi-only, no rild or
+    # libsec-ril.so) has no modem for IMS to reach; the guest's com.sec.imsservice still bound and died in
+    # a loop (NoSuchFieldError Build$VERSION.SEM_INT under OxygenOS 16, about one crash a second).
+    elif [ "$(getprop ro.radio.noril)" = yes ] || [ "$(getprop ro.radio.noril)" = true ] || [ "$(getprop ro.radio.noril)" = 1 ] || \
+         [ "$(getprop ro.carrier)" = wifi-only ]; then
+        sec_ims_off "this device is Wi-Fi only (ro.radio.noril=$(getprop ro.radio.noril), ro.carrier=$(getprop ro.carrier)): no modem for IMS"
     elif [ -L "$SECIMS" ]; then echo "ERROR: $SECIMS is a symlink; not starting the guest"; exit 3
     # Only the sets whose services.jar carries the carve-out can keep the
     # Samsung-signed package in android.uid.system; on the others the guest's
@@ -967,7 +1061,7 @@ fi
 # A36's One UI 9) where the set has one: the flagship's camera on an A phone's sensors needed the crop,
 # mode and resolution fixes (fix_a_series_*.py) and still failed in 7 of 14 A36 ColorOS reports.
 case "$(getprop ro.product.model)" in
-    SM-A*|SM-M*)
+    SM-A*|SM-M*|SM-X51*)
         if [ -f "$STAGE/samcam_a.tar" ] && [ ! -L "$STAGE/samcam_a.tar" ]; then SAMCAM_TAR="$STAGE/samcam_a.tar"; fi ;;
 esac
 SAMCAM_IMAGE=0
@@ -1043,20 +1137,54 @@ samcam_jni_here() { # <lib>: One UI has it, libs.txt does not name it, the image
     ! grep -q "^$1 " "$SAMCAM_SRC/libs.txt" && [ -e "/system/lib64/$1" ] &&
         [ ! -s "$ROOTFS/system/lib64/$1" ] && [ ! -L "$ROOTFS/system/lib64/$1" ]
 }
-samcam_jni_candidates() {
-    "$BB" awk -v jni="$SAMCAM_JNI" '
-        NR == FNR { listed[$1] = 1; next }
-        END {
-            n = split(jni, a, " ")
-            for (i = 1; i <= n; i++) if (a[i] != "" && !(a[i] in listed)) print a[i]
-        }
-    ' "$SAMCAM_SRC/libs.txt"
+# Extra S24 FE / Exynos / device Samsung Camera libraries from host public.libraries-*.txt and /system/lib64:
+# One UI ships 60+ camera/PPP/ArcSoft/MultiFrame/SwIsp/HDR/EDEN libraries not present in the
+# reference Fold8/S26 Ultra samcam.tar libs.txt; binding every host copy missing from the guest's
+# /system/lib64 lets SamsungCamera's PostProcessThread load nodes such as ai_clear_zoom/MultiFrame cleanly.
+samcam_extra_libs() {
+    {
+        for lib in $SAMCAM_JNI; do echo "$lib"; done
+        for f in /system/etc/public.libraries-camera.samsung.txt \
+                 /system/etc/public.libraries-arcsoft.txt \
+                 /system/etc/public.libraries-media.samsung.txt \
+                 /system/etc/public.libraries-snap.samsung.txt \
+                 /system/etc/public.libraries-quram.txt \
+                 /system/etc/public.libraries-spenocr.samsung.txt \
+                 /system/etc/public.libraries-vexfwk.samsung.txt \
+                 /system/etc/public.libraries-edensdk.samsung.txt; do
+            [ -f "$f" ] && awk '{ sub(/#.*/, ""); if ($1 != "") print $1 }' "$f"
+        done
+        for p in /system/lib64/*.camera.samsung.so \
+                 /system/lib64/*.arcsoft.so \
+                 /system/lib64/*.media.samsung.so \
+                 /system/lib64/*.snap.samsung.so \
+                 /system/lib64/*.edensdk.samsung.so \
+                 /system/lib64/*.vexfwk.samsung.so \
+                 /system/lib64/*.quram.so \
+                 /system/lib64/*.spenocr.samsung.so \
+                 /system/lib64/*.enhanceX.samsung.so \
+                 /system/lib64/libarcsoft_*.so \
+                 /system/lib64/libdualcam_portraitlighting*.so \
+                 /system/lib64/libseccameracore2.so \
+                 /system/lib64/libhigh_dynamic_range_bokeh.so \
+                 /system/lib64/libtensorflowLite2_11_0_dynamic_camera.so \
+                 /system/lib64/libjxl.so \
+                 /system/lib64/libSlowShutter-core.so \
+                 /system/lib64/libppvdis_wrapper.so \
+                 /system/lib64/libsemimagecrop.so \
+                 /system/lib64/libOpenMAXAL.so \
+                 /system/lib64/vendor.samsung_slsi.hardware.eden_runtime_aidl-V1-ndk.so; do
+            [ -e "$p" ] && echo "${p##*/}"
+        done
+    } | sort -u | while read -r lib; do
+        samcam_jni_here "$lib" && echo "$lib"
+    done
 }
 samcam_libs() {
-    awk '{ print $1 }' "$SAMCAM_SRC/libs.txt"
-    for lib in $(samcam_jni_candidates); do
-        [ -e "/system/lib64/$lib" ] && [ ! -s "$ROOTFS/system/lib64/$lib" ] && [ ! -L "$ROOTFS/system/lib64/$lib" ] && echo "$lib"
-    done
+    {
+        awk '{ print $1 }' "$SAMCAM_SRC/libs.txt"
+        samcam_extra_libs
+    } | sort -u
 }
 samcam_files() {
     # "<sys|sysext> <path under the guest's /system or system_ext> <source>".
@@ -1075,10 +1203,19 @@ samcam_files() {
     # observes One UI's at start and stopped without it (run 16: "Failed to
     # find provider com.samsung.android.provider.filterprovider").
     if [ -f "$SAMCAM_SRC/OneOSSamFilterStub.apk" ]; then echo "sysext app/OneOSSamFilterStub/OneOSSamFilterStub.apk $SAMCAM_SRC/OneOSSamFilterStub.apk"; fi
+    # Gallery stand-in (scripts/samsung-camera/gallery_stub): provides com.sec.android.gallery3d.provider2
+    # so PostSavingModuleNotifyingComplete completes cleanly (without DRAFT->RECOVERY keeping draft images)
+    # and routes quick-view / empty gallery clicks to ColorOS Gallery (com.coloros.gallery3d).
+    if [ -f "$STAGE/OneOSGalleryStub.apk" ] && [ ! -d "$ROOTFS/system/priv-app/SecGallery2015" ] && [ ! -d "$ROOTFS/system/app/SecGallery2015" ]; then
+        echo "sysext app/OneOSGalleryStub/OneOSGalleryStub.apk $STAGE/OneOSGalleryStub.apk"
+    fi
+    if [ -f "$SAMCAM_SRC/oneos-samcam-gallery-perms.xml" ]; then
+        echo "sysext etc/default-permissions/oneos-samcam-gallery-perms.xml $SAMCAM_SRC/oneos-samcam-gallery-perms.xml"
+    fi
     for j in semextendedformat.jar secimaging.jar oneos-camera-compat.jar; do
         echo "sysext framework/$j $SAMCAM_SRC/$j"
     done
-    echo "sysext etc/floating_feature.xml /system/etc/floating_feature.xml"
+    echo "sysext etc/floating_feature.xml ${SAMCAM_FF:-/system/etc/floating_feature.xml}"
     echo "sysext etc/permissions/privapp-permissions-com.sec.android.app.camera.xml /system/etc/permissions/privapp-permissions-com.sec.android.app.camera.xml"
     for x in semextendedformat secimaging worker_wrapper_compat; do
         echo "sysext etc/permissions/oneos-samcam-$x.xml $SAMCAM_SRC/oneos-samcam-$x.xml"
@@ -1100,10 +1237,10 @@ samcam_files() {
             *) [ -e "/system/lib64/$lib" ] && echo "sys lib64/$lib /system/lib64/$lib" ;;
         esac
     done < "$SAMCAM_SRC/libs.txt"
-    for lib in $(samcam_jni_candidates); do
-        [ -e "/system/lib64/$lib" ] && [ ! -s "$ROOTFS/system/lib64/$lib" ] && [ ! -L "$ROOTFS/system/lib64/$lib" ] && echo "sys lib64/$lib /system/lib64/$lib"
+    samcam_extra_libs | while read -r lib; do
+        echo "sys lib64/$lib /system/lib64/$lib"
     done
-    echo "sys etc/floating_feature.xml /system/etc/floating_feature.xml"
+    echo "sys etc/floating_feature.xml ${SAMCAM_FF:-/system/etc/floating_feature.xml}"
     for f in "$SAMCAM_SRC"/public.libraries-*.txt; do
         [ -f "$f" ] && echo "sys etc/${f##*/} $f"
     done
@@ -1130,6 +1267,14 @@ samcam_prepare() {
         > "$SAMCAM_SRC/oneos-samcam-secimaging.xml" || return 1
     printf '<?xml version="1.0" encoding="utf-8"?>\n<permissions>\n    <library name="worker_wrapper_compat" file="/system_ext/framework/oneos-camera-compat.jar"/>\n</permissions>\n' \
         > "$SAMCAM_SRC/oneos-samcam-worker_wrapper_compat.xml" || return 1
+    if [ -f "$STAGE/OneOSGalleryStub.apk" ] && [ ! -d "$ROOTFS/system/priv-app/SecGallery2015" ] && [ ! -d "$ROOTFS/system/app/SecGallery2015" ]; then
+        chmod 644 "$STAGE/OneOSGalleryStub.apk"
+        $BB chcon u:object_r:system_file:s0 "$STAGE/OneOSGalleryStub.apk" 2>/dev/null || true
+        printf '<?xml version="1.0" encoding="utf-8"?>\n<exceptions>\n    <exception package="com.sec.android.gallery3d">\n        <permission name="android.permission.READ_MEDIA_IMAGES" fixed="false"/>\n        <permission name="android.permission.READ_MEDIA_VIDEO" fixed="false"/>\n    </exception>\n</exceptions>\n' \
+            > "$SAMCAM_SRC/oneos-samcam-gallery-perms.xml" || true
+    else
+        rm -f "$SAMCAM_SRC/oneos-samcam-gallery-perms.xml"
+    fi
     printf '<?xml version="1.0" encoding="utf-8"?>\n<config>\n    <hidden-api-whitelisted-app package="com.sec.android.app.camera"/>\n</config>\n' \
         > "$SAMCAM_SRC/oneos-samcam-hiddenapi.xml" || return 1
     # The native libraries the camera's manifest requires (uses-native-library:
@@ -1149,7 +1294,59 @@ samcam_prepare() {
         [ -s "$SAMCAM_SRC/${f##*/}" ] || rm -f "$SAMCAM_SRC/${f##*/}"
     done
     rm -f "$STAGE/samcam_libs.txt"
+    # Node features the camera cannot load on this phone (0.5.34, S24 FE report 8d036182: every zoomed photo
+    # closed the camera). The camera picks its processing nodes from One UI's
+    # SEC_FLOATING_FEATURE_CAMERA_CONFIG_VENDOR_LIB_INFO; the S24 FE's says ai_clear_zoom.arcsoft.v2, and the S26
+    # Ultra camera's v2 node then dlopen()s libdtsr_wrapper_v1.camera.samsung.so, which this One UI does not have
+    # ("load nativeNode(id: 4900200) fail", FATAL in the post-processing thread). Without the entry the camera
+    # takes its own dummy node for that feature, as on a phone without it. "feature:library" pairs; an entry is
+    # dropped only where its library is in neither One UI's /system/lib64 nor the staged camera.
+    # ONEOS_GUEST_SAMCAM_NODE_FILTER=0 binds One UI's list as it is.
+    SAMCAM_FF=/system/etc/floating_feature.xml
+    rm -f "$SAMCAM_SRC/oneos-samcam-floating_feature.xml"
+    ff_drop=""
+    for pair in ai_clear_zoom:libdtsr_wrapper_v1.camera.samsung.so; do
+        [ -e "/system/lib64/${pair#*:}" ] || [ -e "$SAMCAM_SRC/${pair#*:}" ] || ff_drop="$ff_drop ${pair%%:*}"
+    done
+    # 0.5.51 (S22 Ultra Exynos One UI 8 e24e6495): One UI 8 lists image_codec.samsung.v1; the S26 Ultra camera
+    # knows only image_codec.samsung.v2, calls v1 an invalid node feature name, and then ImageCodecDummyNode
+    # threw "need to check nodeFeature(image_codec) in VENDOR_LIB_INFO" at every start (the camera closed). The
+    # entry is renamed for the guest's copy ("old=new" pairs).
+    ff_ren=""
+    grep -q 'image_codec\.samsung\.v1' "$SAMCAM_FF" 2>/dev/null && ff_ren="image_codec.samsung.v1=image_codec.samsung.v2"
+    if [ "${ONEOS_GUEST_SAMCAM_NODE_FILTER:-1}" = 1 ] && [ -n "$ff_drop$ff_ren" ] &&
+       grep -q '<SEC_FLOATING_FEATURE_CAMERA_CONFIG_VENDOR_LIB_INFO>' "$SAMCAM_FF" 2>/dev/null; then
+        if awk -v drop="$ff_drop" -v ren="$ff_ren" '
+            BEGIN { n = split(drop, d, " "); for (i = 1; i <= n; i++) if (d[i] != "") gone[d[i]] = 1
+                    n = split(ren, r, " "); for (i = 1; i <= n; i++) { split(r[i], kv, "="); if (kv[1] != "") to[kv[1]] = kv[2] } }
+            {
+                k = "<SEC_FLOATING_FEATURE_CAMERA_CONFIG_VENDOR_LIB_INFO>"
+                if ((s = index($0, k)) > 0 && (e = index($0, "</SEC_FLOATING_FEATURE_CAMERA_CONFIG_VENDOR_LIB_INFO>")) > s) {
+                    v = substr($0, s + length(k), e - s - length(k)); m = split(v, a, ","); out = ""; cut = ""
+                    for (i = 1; i <= m; i++) {
+                        x = a[i]; gsub(/^[ \t]+|[ \t]+$/, "", x); f = x; sub(/\..*/, "", f)
+                        if (x == "") continue
+                        if (f in gone) { cut = cut (cut == "" ? "" : ",") x; continue }
+                        if (x in to) { cut = cut (cut == "" ? "" : ",") x "->" to[x]; x = to[x] }
+                        out = out (out == "" ? "" : ",") x
+                    }
+                    print substr($0, 1, s + length(k) - 1) out substr($0, e)
+                    if (cut != "") printf "%s\n", cut > "/dev/stderr"
+                    next
+                }
+                print
+            }' "$SAMCAM_FF" > "$SAMCAM_SRC/oneos-samcam-floating_feature.xml" 2> "$STAGE/samcam_ff_cut.txt" &&
+           grep -q '</SecFloatingFeatureSet>' "$SAMCAM_SRC/oneos-samcam-floating_feature.xml" &&
+           [ -s "$STAGE/samcam_ff_cut.txt" ]; then
+            SAMCAM_FF="$SAMCAM_SRC/oneos-samcam-floating_feature.xml"
+            echo "Samsung Camera: node features left out (no library on this phone) or renamed for this camera: $(cat "$STAGE/samcam_ff_cut.txt")"
+        else
+            rm -f "$SAMCAM_SRC/oneos-samcam-floating_feature.xml"
+        fi
+        rm -f "$STAGE/samcam_ff_cut.txt"
+    fi
     chmod 755 "$SAMCAM_SRC"; chmod 644 "$SAMCAM_SRC"/*
+    [ "$SAMCAM_FF" = /system/etc/floating_feature.xml ] || $BB chcon u:object_r:system_file:s0 "$SAMCAM_FF" 2>/dev/null || true
     if [ ! -f "$SAMCAM_SRC/.selinux" ] ||
        [ "$(cat "$SAMCAM_SRC/.selinux" 2>/dev/null)" != "$(cat "$SAMCAM_SRC/.from_tar" 2>/dev/null)" ]; then
         if $BB chcon -R u:object_r:system_file:s0 "$SAMCAM_SRC" 2>/dev/null; then
@@ -1249,6 +1446,82 @@ samcam_bind() {
     echo "Samsung Camera in the guest: $n files and folders bound onto $2 $(date +%T)"
     return 0
 }
+# farm_dir <target> <work dir> <entry>...: <target>'s top level as a tmpfs copy
+# with the image's entries bound back and empty mount points <entry> added (a
+# name ending in / is a folder, others empty files). Echoes nothing; status 0
+# when every entry is in place, else everything it made is taken back.
+farm_dir() {
+    fd_t=$1; fd_w=$2; shift 2
+    fd_f="$fd_w/farm"; fd_o="$fd_w/orig"
+    $BB umount -l "$fd_f" 2>/dev/null; $BB umount -l "$fd_o" 2>/dev/null
+    mkdir -p "$fd_f" "$fd_o" && $BB mount -t tmpfs -o size=256k,mode=755 tmpfs "$fd_f" || return 1
+    for fd_e in "$fd_t"/* "$fd_t"/.[!.]*; do
+        [ -e "$fd_e" ] || [ -L "$fd_e" ] || continue
+        fd_n=${fd_e##*/}
+        if [ -L "$fd_e" ]; then cp -P "$fd_e" "$fd_f/$fd_n"
+        elif [ -d "$fd_e" ]; then mkdir "$fd_f/$fd_n"
+        else : > "$fd_f/$fd_n"; fi || { $BB umount -l "$fd_f"; return 1; }
+    done
+    for fd_e in "$@"; do
+        case "$fd_e" in */) mkdir -p "$fd_f/${fd_e%/}" ;; *) : > "$fd_f/$fd_e" ;; esac || { $BB umount -l "$fd_f"; return 1; }
+    done
+    chmod 755 "$fd_f"; $BB chcon -R u:object_r:system_file:s0 "$fd_f" 2>/dev/null
+    # 0.5.51: the copy's own folder labelled as the image's (system/lib64 is system_lib_file).
+    fd_c=$(ls -Zd "$fd_t" 2>/dev/null | awk '{print $1}')
+    case "$fd_c" in u:object_r:*) $BB chcon "$fd_c" "$fd_f" 2>/dev/null ;; esac
+    # Recursive (oneui8test9): what is already mounted inside an entry comes along with it.
+    $BB mount --rbind "$fd_t" "$fd_o" || { $BB umount -l "$fd_f"; return 1; }
+    # Private before the farm goes over the target: a shared bind would show the farm here too.
+    $BB mount --make-rprivate "$fd_o" || { $BB umount -l "$fd_o"; $BB umount -l "$fd_f"; return 1; }
+    $BB mount --bind "$fd_f" "$fd_t" || { $BB umount -l "$fd_o"; $BB umount -l "$fd_f"; return 1; }
+    for fd_e in "$fd_o"/* "$fd_o"/.[!.]*; do
+        [ -e "$fd_e" ] && [ ! -L "$fd_e" ] || continue
+        $BB mount --rbind "$fd_e" "$fd_t/${fd_e##*/}" || {
+            awk -v r="$fd_t/" 'index($2, r) == 1 {print $2}' /proc/mounts | sort -r | while read -r m; do $BB umount -l "$m"; done
+            $BB umount -l "$fd_t"; $BB umount -l "$fd_o"; $BB umount -l "$fd_f"; return 1
+        }
+    done
+    $BB mount -o remount,ro "$fd_f" 2>/dev/null
+    return 0
+}
+# merge_up <layer> <target> <work dir>: what a read-only overlay "lowerdir=<layer>:<target>" would show, for the
+# android12-5.10 kernels (S22 series, S23 FE, A25, A33, A53) that refuse overlayfs on the guest's /system and
+# system_ext ("Operation not supported on transport endpoint"). Every entry of <layer> that <target> lacks gets
+# its mount point: the deepest folder of <target> that exists is made a farm (farm_dir) with the missing names in
+# it, shallow folders first. Files of <layer> with content (feature lists) are then bound onto theirs; empty ones
+# are mount points for later binds (Samsung Camera). Status 1 when anything failed; the caller takes back what
+# is mounted under <target>. 0.5.51 (owner: Samsung Camera for ColorOS on the S22s; abhera's S22 Ultra:
+# "Samsung Camera in the guest: off (overlay on .../system refused)").
+merge_up() {
+    mu_u=$1 mu_t=$2 mu_w=$3
+    $BB mkdir -p "$mu_w" || return 1
+    ( cd "$mu_u" && find . -mindepth 1 \( -type f -o -type d \) ) | sed 's|^\./||' > "$mu_w/layer" || return 1
+    : > "$mu_w/groups"; : > "$mu_w/made"
+    while read -r mu_r; do
+        [ -n "$mu_r" ] || continue
+        [ -e "$mu_t/$mu_r" ] && continue
+        case "$mu_r" in */*) mu_d=${mu_r%/*} ;; *) mu_d=. ;; esac
+        while [ "$mu_d" != . ] && [ ! -d "$mu_t/$mu_d" ]; do
+            case "$mu_d" in */*) mu_d=${mu_d%/*} ;; *) mu_d=. ;; esac
+        done
+        if [ "$mu_d" = . ]; then mu_n=$mu_r; else mu_n=${mu_r#"$mu_d"/}; fi
+        if [ -d "$mu_u/$mu_r" ]; then mu_n="$mu_n/"; else echo "$mu_r" >> "$mu_w/made"; fi
+        echo "$mu_d $mu_n" >> "$mu_w/groups"
+    done < "$mu_w/layer"
+    mu_i=0
+    for mu_d in $(awk '{ n = gsub("/", "/", $1); if ($1 == ".") n = -1; if (!s[$1]++) print n, $1 }' "$mu_w/groups" | sort -n -s -k1,1 | awk '{print $2}'); do
+        mu_i=$((mu_i + 1))
+        if [ "$mu_d" = . ]; then mu_p=$mu_t; else mu_p=$mu_t/$mu_d; fi
+        # shellcheck disable=SC2046
+        farm_dir "$mu_p" "$mu_w/f$mu_i" $(awk -v d="$mu_d" '$1 == d {print $2}' "$mu_w/groups") || return 1
+    done
+    while read -r mu_r; do
+        [ -s "$mu_u/$mu_r" ] || continue
+        $BB mount --bind "$mu_u/$mu_r" "$mu_t/$mu_r" || return 1
+    done < "$mu_w/made"
+    echo "$mu_i"
+    return 0
+}
 # Add the missing guest su mount point to an overlay before its read-only
 # system view is mounted. Modern guest images need not ship /system/xbin.
 guest_root_mountpoint() {
@@ -1286,7 +1559,7 @@ elif [ -d "$SAMCAM_SRC" ] && [ "${ONEOS_GUEST_SAMSUNG_CAMERA:-1}" = 1 ]; then
         # top of it as usual.
         SOV="$STAGE/system_ov"
         mkdir -p "$SOV"
-        mount | grep -q " $SOV " || $BB mount -t tmpfs -o size=1m,mode=755 tmpfs "$SOV"
+        mount | grep -q " $SOV " || $BB mount -t tmpfs -o size=4m,mode=755 tmpfs "$SOV"
         rm -rf "$SOV/up" && mkdir -p "$SOV/up" && bio_features_into "$SOV/up"
         echo "Samsung Camera: overlay $(date +%T)"
         if samcam_mountpoints "$SOV/up" sys && guest_root_mountpoint "$SOV/up" &&
@@ -1297,8 +1570,19 @@ elif [ -d "$SAMCAM_SRC" ] && [ "${ONEOS_GUEST_SAMSUNG_CAMERA:-1}" = 1 ]; then
                 awk -v r="$ROOTFS/system/" 'index($2, r) == 1 {print $2}' /proc/mounts | sort -r | while read -r m; do $BB umount -l "$m"; done
                 $BB umount -l "$ROOTFS/system" 2>/dev/null || true
             fi
+        # coloros22test10: off unless ONEOS_MERGE_UP=1. On test 9 ColorOS no longer started on the S22s (S22 Ultra
+        # tomindabuilding 23ad5f08, abhera, Exynos S22 Homak: black screen): the guest's surfaceflinger, bootanimation
+        # and vold stopped at "CANNOT LINK ... library not found" (vendor.qti.hardware.display.composer@3.0.so,
+        # libimmlistservice.so, libcommon_dcs_service.so) with these bound copies in place. Cause not found yet.
+        elif [ "${ONEOS_MERGE_UP:-0}" = 1 ] && SMN=$(merge_up "$SOV/up" "$ROOTFS/system" "$STAGE/samcam_merge") && samcam_bind sys "$ROOTFS/system"; then
+            # android12-5.10 kernels (the S22 series on One UI 8): no overlayfs here, so the same mount points
+            # (and the layer's feature files and xbin) in bound copies of the folders that lack them.
+            SAMCAM=1
+            echo "Samsung Camera: no overlayfs on this kernel; its mount points in bound copies of $SMN folder(s) of $ROOTFS/system"
         else
-            echo "Samsung Camera in the guest: off (overlay on $ROOTFS/system refused)"
+            awk -v r="$ROOTFS/system/" 'index($2, r) == 1 {print $2}' /proc/mounts | sort -r | while read -r m; do $BB umount -l "$m"; done
+            grep -q " $ROOTFS/system tmpfs " /proc/mounts && $BB umount -l "$ROOTFS/system"
+            echo "Samsung Camera in the guest: off (overlay on $ROOTFS/system refused, and the bound copies failed)"
         fi
     else echo "Samsung Camera in the guest: off (staged files or One UI's camera files missing)"
     fi
@@ -1371,12 +1655,83 @@ if [ "$BIO_FEATURES" = 1 ] && [ ! -e "$ROOTFS/system/etc/permissions/android.har
         if rm -rf "$BFO/up" && mkdir -p "$BFO/up" && bio_features_into "$BFO/up" &&
            $BB mount -t overlay overlay -o "ro,lowerdir=$BFO/up:$ROOTFS/system" "$ROOTFS/system"; then
             echo "Biometric features: fingerprint and face declared in a private /system layer"
+        elif [ "${ONEOS_MERGE_UP:-0}" = 1 ] && [ -d "$BFO/up/etc/permissions" ] && BFN=$(merge_up "$BFO/up" "$ROOTFS/system" "$STAGE/bio_features_merge"); then
+            # 0.5.51: android12-5.10 kernels (the S22 series on One UI 8) refuse that overlay; the two feature
+            # files bound into a copy of etc/permissions instead.
+            echo "Biometric features: fingerprint and face declared in a bound copy of $BFN folder(s) (no overlayfs on this kernel)"
         else
+            # A failed farm_dir takes back its own mounts; copies made before it only mirror the image.
             echo "Biometric features: the private /system layer was refused; no fingerprint or face settings"
         fi
     fi
 elif [ "$BIO_FEATURES" = 1 ]; then
     echo "Biometric features: fingerprint and face declared"
+fi
+# 1) One UI images on HIDL VaultKeeper hosts (e.g. Tab S9 FE, vendor API 33): the host only runs
+#    HIDL vendor.samsung.hardware.security.vaultkeeper@2.0::ISehVaultKeeper/default, whereas One UI
+#    9.5's libvkmanager.so blocks forever in AServiceManager_waitForService on AIDL
+#    vendor.samsung.hardware.security.vaultkeeper.ISehVaultKeeper/default — deadlocking
+#    com.android.bluetooth in BLE_TURNING_ON.
+# 2) One UI images whose SoundBooster engine (e.g. v2090) rejects the host's SoundBoosterParam.txt
+#    format (v1.13: "SoundBooster_v20 Param mismatch" -> bypass): supply the host's matching
+#    libsamsungSoundbooster_plus_legacy.so + lib_SoundBooster_ver*.so, and whiteout guest-only
+#    libsoundboostereq_legacy.so when absent on the host so speaker DSP runs cleanly.
+# Supply via a single private read-only overlay on $ROOTFS/system/lib64 before any later lib64 submounts.
+VK_HIDL_OV=0
+NEED_VK=0
+NEED_SB=0
+SB_HIDE_EQ=0
+HSB_VER=""
+if [ "$TAB_S9_FE_HOST" = 1 ] && grep -q '^ro.build.version.oneui=' "$ROOTFS/system/build.prop" 2>/dev/null; then
+    if [ "${ONEOS_ONEUI_HOST_VKMANAGER:-1}" = 1 ] &&
+       [ -f "$ROOTFS/system/lib64/libvkmanager.so" ] && [ -f /system/lib64/libvkmanager.so ] &&
+       [ -f /system/lib64/vendor.samsung.hardware.security.vaultkeeper@2.0.so ] &&
+       grep -q 'ISehVaultKeeper/default' "$ROOTFS/system/lib64/libvkmanager.so" 2>/dev/null &&
+       grep -q 'vaultkeeper@2\.0' /system/lib64/libvkmanager.so 2>/dev/null; then
+        NEED_VK=1
+    fi
+    if [ "${ONEOS_ONEUI_HOST_SOUNDBOOSTER:-1}" = 1 ] &&
+       [ -f "$ROOTFS/system/lib64/libsamsungSoundbooster_plus_legacy.so" ] &&
+       [ -f /system/lib64/libsamsungSoundbooster_plus_legacy.so ]; then
+        for f in /system/lib64/lib_SoundBooster_ver*.so; do
+            [ -f "$f" ] && { HSB_VER="$f"; break; }
+        done
+        GSB_VER=""
+        for f in "$ROOTFS"/system/lib64/lib_SoundBooster_ver*.so; do
+            [ -f "$f" ] && { GSB_VER="$f"; break; }
+        done
+        if [ -n "$HSB_VER" ] && [ "${HSB_VER##*/}" != "${GSB_VER##*/}" ]; then
+            NEED_SB=1
+            if [ ! -e /system/lib64/libsoundboostereq_legacy.so ] && [ -e "$ROOTFS/system/lib64/libsoundboostereq_legacy.so" ]; then
+                SB_HIDE_EQ=1
+            fi
+        fi
+    fi
+fi
+if [ "$NEED_VK" = 1 ] || [ "$NEED_SB" = 1 ]; then
+    VKO="$STAGE/vk_lib64_ov"
+    if [ ! -L "$VKO" ]; then
+        mkdir -p "$VKO"
+        mount | grep -q " $VKO " || { $BB mount -t tmpfs -o size=4m,mode=755 tmpfs "$VKO" && $BB mount --make-private "$VKO" 2>/dev/null; }
+        if rm -rf "$VKO/up" && mkdir -p "$VKO/up" &&
+           { [ "$NEED_VK" = 0 ] || cp /system/lib64/libvkmanager.so /system/lib64/vendor.samsung.hardware.security.vaultkeeper@2.0.so "$VKO/up/"; } &&
+           { [ "$NEED_SB" = 0 ] || cp /system/lib64/libsamsungSoundbooster_plus_legacy.so "$HSB_VER" "$VKO/up/"; } &&
+           chown 0:0 "$VKO/up/"*.so && chmod 644 "$VKO/up/"*.so; then
+            $BB chcon -R u:object_r:system_lib_file:s0 "$VKO/up" 2>/dev/null || true
+            if [ "$SB_HIDE_EQ" = 1 ]; then
+                $BB mknod "$VKO/up/libsoundboostereq_legacy.so" c 0 0 2>/dev/null || true
+                $BB chcon u:object_r:system_lib_file:s0 "$VKO/up/libsoundboostereq_legacy.so" 2>/dev/null || true
+            fi
+            if $BB mount -t overlay overlay -o "ro,lowerdir=$VKO/up:$ROOTFS/system/lib64" "$ROOTFS/system/lib64"; then
+                [ "$NEED_VK" = 1 ] && VK_HIDL_OV=1 &&
+                    echo "VaultKeeper: supplied One UI's HIDL libvkmanager.so + vaultkeeper@2.0.so in /system/lib64 (avoids Bluetooth AIDL deadlock)"
+                [ "$NEED_SB" = 1 ] &&
+                    echo "Audio: supplied One UI's libsamsungSoundbooster_plus_legacy.so + ${HSB_VER##*/} in /system/lib64$([ "$SB_HIDE_EQ" = 1 ] && echo ' (hid guest libsoundboostereq_legacy.so)')"
+            else
+                echo "!!! /system/lib64 overlay refused; keeping guest libraries"
+            fi
+        fi
+    fi
 fi
 # One UI's product APEXes: host apexd reports Google's Play system module as
 # /product/apex/com.google.android.gmssystem.prodvic.apex, and the guest's package
@@ -1392,40 +1747,6 @@ fi
 # Made after the whole-system overlays above (they need nothing mounted under
 # system) and before anything else is mounted under product. An image with its
 # own product/apex keeps it. ONEOS_GUEST_PRODUCT_APEX=0 leaves it out.
-# farm_dir <target> <work dir> <entry>...: <target>'s top level as a tmpfs copy
-# with the image's entries bound back and empty mount points <entry> added (a
-# name ending in / is a folder, others empty files). Echoes nothing; status 0
-# when every entry is in place, else everything it made is taken back.
-farm_dir() {
-    fd_t=$1; fd_w=$2; shift 2
-    fd_f="$fd_w/farm"; fd_o="$fd_w/orig"
-    $BB umount -l "$fd_f" 2>/dev/null; $BB umount -l "$fd_o" 2>/dev/null
-    mkdir -p "$fd_f" "$fd_o" && $BB mount -t tmpfs -o size=256k,mode=755 tmpfs "$fd_f" || return 1
-    for fd_e in "$fd_t"/* "$fd_t"/.[!.]*; do
-        [ -e "$fd_e" ] || [ -L "$fd_e" ] || continue
-        fd_n=${fd_e##*/}
-        if [ -L "$fd_e" ]; then cp -P "$fd_e" "$fd_f/$fd_n"
-        elif [ -d "$fd_e" ]; then mkdir "$fd_f/$fd_n"
-        else : > "$fd_f/$fd_n"; fi || { $BB umount -l "$fd_f"; return 1; }
-    done
-    for fd_e in "$@"; do
-        case "$fd_e" in */) mkdir -p "$fd_f/${fd_e%/}" ;; *) : > "$fd_f/$fd_e" ;; esac || { $BB umount -l "$fd_f"; return 1; }
-    done
-    chmod 755 "$fd_f"; $BB chcon -R u:object_r:system_file:s0 "$fd_f" 2>/dev/null
-    $BB mount --bind "$fd_t" "$fd_o" || { $BB umount -l "$fd_f"; return 1; }
-    # Private before the farm goes over the target: a shared bind would show the farm here too.
-    $BB mount --make-private "$fd_o" || { $BB umount -l "$fd_o"; $BB umount -l "$fd_f"; return 1; }
-    $BB mount --bind "$fd_f" "$fd_t" || { $BB umount -l "$fd_o"; $BB umount -l "$fd_f"; return 1; }
-    for fd_e in "$fd_o"/* "$fd_o"/.[!.]*; do
-        [ -e "$fd_e" ] && [ ! -L "$fd_e" ] || continue
-        $BB mount --bind "$fd_e" "$fd_t/${fd_e##*/}" || {
-            awk -v r="$fd_t/" 'index($2, r) == 1 {print $2}' /proc/mounts | sort -r | while read -r m; do $BB umount -l "$m"; done
-            $BB umount -l "$fd_t"; $BB umount -l "$fd_o"; $BB umount -l "$fd_f"; return 1
-        }
-    done
-    $BB mount -o remount,ro "$fd_f" 2>/dev/null
-    return 0
-}
 if [ "${ONEOS_GUEST_PRODUCT_APEX:-1}" = 1 ] && [ -d /product/apex ] && [ ! -e "$GUEST_PRODUCT/apex" ] && [ ! -L "$GUEST_PRODUCT/apex" ]; then
     if farm_dir "$GUEST_PRODUCT" "$STAGE/product_farm" apex/ && [ -d "$GUEST_PRODUCT/apex" ] &&
        $BB mount --bind /product/apex "$GUEST_PRODUCT/apex"; then
@@ -1620,6 +1941,28 @@ if { [ -d /system_ext/apex ] && [ -d "$GUEST_SYSTEM_EXT" ]; } || [ $INJ = 1 ] ||
                 find "$OV/up/$d" -type d -exec chmod 755 {} + 2>/dev/null
                 $BB chcon -R u:object_r:system_file:s0 "$OV/up/$d" 2>/dev/null || true
             done
+            # 0.5.35: One UI 9.5 installs a system package for a user only when its user-type allow list names it
+            # (A17 0d249e83, 0.5.34: "PackageManager: Package is not in allowed list : com.fahadali.oneos.guest", the
+            # OneOS app missing although bound in /system_ext/app/OneOSGuest). Its entry, beside it in system_ext.
+            # 0.5.38: that message is not the user-type list. One UI 9.5's InstallPackageHelper.processParseResult
+            # (PMRune.PM_ALLOWED_SYSTEM_PRELOAD_APPS) drops every system package SystemConfig's
+            # <allowed-system-preload package=.../> entries do not name (the image's list:
+            # /system/etc/sysconfig/allowed-system-preload-apps.xml, 1065 packages); 0.5.36 sessions still logged it with
+            # the user-type entry in place (A57 2ba7dba7, One UI 9 -> 9.5). The OneOS app and the /oem overlays get
+            # that entry too.
+            if grep -q '^ro.build.version.oneui=' "$ROOTFS/system/build.prop" 2>/dev/null && [ -d "$OV/up/app/OneOSGuest" ]; then
+                mkdir -p "$OV/up/etc/sysconfig" &&
+                    printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>' '<config>' \
+                        '    <allowed-system-preload package="com.fahadali.oneos.guest" />' \
+                        '    <allowed-system-preload package="oneos.overlay.pixel.statusbar" />' \
+                        '    <allowed-system-preload package="oneos.overlay.phone.injection" />' \
+                        '    <install-in-user-type package="com.fahadali.oneos.guest">' \
+                        '        <install-in user-type="FULL" />' '        <install-in user-type="SYSTEM" />' \
+                        '    </install-in-user-type>' '</config>' > "$OV/up/etc/sysconfig/oneos-guest-user-types.xml" &&
+                    chmod 755 "$OV/up/etc" "$OV/up/etc/sysconfig" && chmod 644 "$OV/up/etc/sysconfig/oneos-guest-user-types.xml" &&
+                    $BB chcon -R u:object_r:system_file:s0 "$OV/up/etc" 2>/dev/null &&
+                    echo "OneOS app: in One UI 9.5's allowed system preloads and user-type allow list (system_ext/etc/sysconfig)"
+            fi
         fi
         # Features my_product declares (0.4.38): the container does not load
         # /my_product/etc/permissions, so the Find N6 global build had no Circle to
@@ -1635,6 +1978,17 @@ if { [ -d /system_ext/apex ] && [ -d "$GUEST_SYSTEM_EXT" ]; } || [ $INJ = 1 ] ||
             grep -l -s "<feature name=\"$x\"" "$ROOTFS"/my_product/etc/permissions/*.xml >/dev/null || continue
             MPF="$MPF $x"
         done
+        # Wireless charging & reverse wireless charging (PowerShare) in ColorOS Settings -> Battery -> Charging settings
+        # (com.oplus.battery checks PackageManager.hasSystemFeature for oplus.power.onwirelesscharger.support
+        # and oplus.power.wirelesschgwhenwired.support). Declared when the host Galaxy exposes Samsung's
+        # wireless TX/RX sysfs nodes; guest_start.sh also registers the AppFeatureProvider keys (including
+        # com.oplus.fullscene_plc_charge.support when pass_through exists) and bridges UI settings to sysfs.
+        # ONEOS_GUEST_REVERSE_WIRELESS=0 leaves them out.
+        if [ "${ONEOS_GUEST_REVERSE_WIRELESS:-1}" = 1 ] &&
+           { [ -w /sys/class/power_supply/battery/wc_tx_en ] || [ -w /sys/class/power_supply/battery/batt_hv_wireless_pad_ctrl ] || [ -e /sys/class/power_supply/battery/wc_enable ]; } &&
+           { [ -e "$ROOTFS/system/framework/oplus-services.jar" ] || [ -L "$ROOTFS/system/framework/oplus-services.jar" ]; }; then
+            MPF="$MPF oplus.power.onwirelesscharger.support oplus.power.wirelesschgwhenwired.support"
+        fi
         if [ -n "$MPF" ]; then
             mkdir -p "$OV/up/etc/permissions" &&
                 { echo '<?xml version="1.0" encoding="utf-8"?>'; echo '<permissions>'
@@ -1653,6 +2007,20 @@ if { [ -d /system_ext/apex ] && [ -d "$GUEST_SYSTEM_EXT" ]; } || [ $INJ = 1 ] ||
                 chmod 755 "$OV/up/bin" "$OV/up/bin/hwservicemanager" || HWSM=0
             $BB chcon u:object_r:system_file:s0 "$OV/up/bin" 2>/dev/null || true
             $BB chcon u:object_r:hwservicemanager_exec:s0 "$OV/up/bin/hwservicemanager" 2>/dev/null || true
+        fi
+        TAB_CAM_COMPAT=0
+        if [ "$ONEUI95_TAB_S9_FE" = 1 ] && [ "${ONEOS_ONEUI_HOST_CAMERA:-1}" = 1 ] &&
+           [ -f "$STAGE/OneOSTabS9FeCamCompat.jar" ] && [ ! -L "$STAGE/OneOSTabS9FeCamCompat.jar" ] &&
+           [ -f /system/priv-app/SamsungCamera/SamsungCamera.apk ] &&
+           grep -aq 'Lc5/m;' /system/priv-app/SamsungCamera/SamsungCamera.apk 2>/dev/null; then
+            if mkdir -p "$OV/up/framework" &&
+               cp "$STAGE/OneOSTabS9FeCamCompat.jar" "$OV/up/framework/OneOSTabS9FeCamCompat.jar" &&
+               chmod 755 "$OV/up" "$OV/up/framework" &&
+               chmod 644 "$OV/up/framework/OneOSTabS9FeCamCompat.jar"; then
+                $BB chcon u:object_r:system_file:s0 "$OV/up/framework" "$OV/up/framework/OneOSTabS9FeCamCompat.jar" 2>/dev/null || true
+                TAB_CAM_COMPAT=1
+                echo "Camera: staged OneOSTabS9FeCamCompat.jar in $GUEST_SYSTEM_EXT/framework (OneUiVersion 90500 shim)"
+            fi
         fi
         if [ $INJ = 1 ]; then
             mkdir -p "$OV/up/framework" && cp "$STAGE/oneos-telephony.jar" "$OV/up/framework/" &&
@@ -1674,11 +2042,11 @@ if { [ -d /system_ext/apex ] && [ -d "$GUEST_SYSTEM_EXT" ]; } || [ $INJ = 1 ] ||
             else
                 # The apex mount point matters more: today's rw form then.
                 INJ=0
-                rm -rf "$OV/up/framework"
+                rm -f "$OV/up/framework/oneos-telephony.jar"
                 echo "Signal poll: off (read-only overlay on $GUEST_SYSTEM_EXT refused)"
             fi
         fi
-        if [ $INJ = 0 ] && { [ ! -d "$GUEST_SYSTEM_EXT/apex" ] || [ $HWSM = 1 ] || [ $SEC_IMS = 1 ] || [ $SAMCAM = 1 ]; }; then
+        if [ $INJ = 0 ] && { [ ! -d "$GUEST_SYSTEM_EXT/apex" ] || [ $HWSM = 1 ] || [ $SEC_IMS = 1 ] || [ $SAMCAM = 1 ] || [ $TAB_CAM_COMPAT = 1 ]; }; then
             mkdir -p "$OV/work"
             if $BB mount -t overlay overlay \
                 -o "lowerdir=$GUEST_SYSTEM_EXT,upperdir=$OV/up,workdir=$OV/work" \
@@ -1741,6 +2109,50 @@ if { [ -d /system_ext/apex ] && [ -d "$GUEST_SYSTEM_EXT" ]; } || [ $INJ = 1 ] ||
             fi
             if [ $fok = 1 ] && [ -d "$GUEST_SYSTEM_EXT/apex" ]; then
                 echo "system_ext without overlayfs: $fn entries of the image bound into a copy of its top level, with the apex mount point"
+                # oneui8test13: the folders made in the overlay's layer above for the /oem step (One UI 9.5's
+                # app/OneOSGuest) and the OneOS app's user-type entry were only in that layer, so on these
+                # kernels the OneOS app was never installed (S22 / S22 Ultra on One UI 8, test11 e7d51e44,
+                # 8ba80911: "OneOSGuest.apk not placed in /system_ext/app/OneOSGuest", "Package is not in
+                # allowed list : com.fahadali.oneos.guest"). Each one gets its mount point in a bound copy of
+                # its parent folder, and the entry file is bound into etc/sysconfig the same way.
+                for d in $VIVO_SE; do
+                    case "$d" in */*) ;; *) continue ;; esac
+                    sp=${d%/*}; sn=${d##*/}
+                    [ -d "$GUEST_SYSTEM_EXT/$sp" ] && [ ! -e "$GUEST_SYSTEM_EXT/$d" ] || continue
+                    if farm_dir "$GUEST_SYSTEM_EXT/$sp" "$STAGE/sysext_${sp}_farm" "$sn/" && [ -d "$GUEST_SYSTEM_EXT/$d" ]; then
+                        echo "system_ext without overlayfs: mount point $d added (a bound copy of $sp)"
+                    else
+                        echo "!!! system_ext without overlayfs: no mount point for $d; what goes there is left out"
+                    fi
+                done
+                UTX="$OV/up/etc/sysconfig/oneos-guest-user-types.xml"
+                if [ -f "$UTX" ] && [ -d "$GUEST_SYSTEM_EXT/etc" ]; then
+                    utok=0
+                    if [ -d "$GUEST_SYSTEM_EXT/etc/sysconfig" ]; then
+                        farm_dir "$GUEST_SYSTEM_EXT/etc/sysconfig" "$STAGE/sysext_sysconfig_farm" oneos-guest-user-types.xml &&
+                            $BB mount --bind "$UTX" "$GUEST_SYSTEM_EXT/etc/sysconfig/oneos-guest-user-types.xml" && utok=1
+                    else
+                        farm_dir "$GUEST_SYSTEM_EXT/etc" "$STAGE/sysext_etc_farm" sysconfig/ &&
+                            $BB mount --bind "$OV/up/etc/sysconfig" "$GUEST_SYSTEM_EXT/etc/sysconfig" && utok=1
+                    fi
+                    [ $utok = 1 ] && echo "OneOS app: user-type entry bound into system_ext/etc/sysconfig (no overlayfs)" ||
+                        echo "!!! OneOS app: could not bind its user-type entry; One UI's package manager may leave it out"
+                fi
+                # 0.5.51: Samsung Camera's system_ext entries (priv-app/SamsungCamera, its jars and permission
+                # files) the same way, from a layer of their own: only the camera's mount points, nothing else of
+                # the overlay's layer, so a session without the camera stays as before.
+                if [ $SAMCAM = 1 ] && [ "${ONEOS_MERGE_UP:-0}" = 1 ]; then
+                    SEUP="$STAGE/samcam_se_up"
+                    $BB umount -l "$SEUP" 2>/dev/null; mkdir -p "$SEUP"
+                    if $BB mount -t tmpfs -o size=1m,mode=755 tmpfs "$SEUP" && $BB mount --make-private "$SEUP" &&
+                       samcam_mountpoints "$SEUP" sysext && SEM=$(merge_up "$SEUP" "$GUEST_SYSTEM_EXT" "$STAGE/samcam_se_merge") &&
+                       samcam_bind sysext "$GUEST_SYSTEM_EXT"; then
+                        SAMCAM_BOUND=1
+                        echo "Samsung Camera: system_ext without overlayfs; its mount points in bound copies of $SEM folder(s)"
+                    else
+                        SAMCAM=0; echo "Samsung Camera in the guest: off (system_ext without overlayfs: its bound copies failed)"
+                    fi
+                fi
             else
                 awk -v r="$GUEST_SYSTEM_EXT/" 'index($2, r) == 1 {print $2}' /proc/mounts | sort -r | while read -r m; do $BB umount -l "$m"; done
                 grep -q " $GUEST_SYSTEM_EXT tmpfs " /proc/mounts && $BB umount -l "$GUEST_SYSTEM_EXT"
@@ -1753,7 +2165,7 @@ if { [ -d /system_ext/apex ] && [ -d "$GUEST_SYSTEM_EXT" ]; } || [ $INJ = 1 ] ||
         [ $SEC_IMS = 1 ] && [ $SECIMS_BOUND = 0 ] && { SEC_IMS=0; rm -f "$STAGE/data/oneos_sec_ims"; echo "Samsung IMS in the guest: off (no writable overlay to bind onto)"; }
         # Samsung Camera's mount points are in the overlay's own layer, so the
         # read-only form takes it as well.
-        if [ $SAMCAM = 1 ]; then
+        if [ $SAMCAM = 1 ] && [ "${SAMCAM_BOUND:-0}" != 1 ]; then
             if mount | grep -q " $GUEST_SYSTEM_EXT type overlay" && samcam_bind sysext "$GUEST_SYSTEM_EXT"; then SAMCAM_BOUND=1; else
                 SAMCAM=0; echo "Samsung Camera in the guest: off (bind-mount onto $GUEST_SYSTEM_EXT failed)"
             fi
@@ -1847,9 +2259,10 @@ ddc_xml() {
 <displayConfiguration>
     <screenBrightnessMap>
 DDCEOF
-    awk -v wide="$1" -v m="${2:-}" 'BEGIN {
+    # Only the Tab S9 FE's LCD (brightnessMaximum 1.176) scales from 1.0; every other phone from 1.5.
+    awk -v wide="$1" -v m="${2:-}" -v lo="$([ "${TAB_S9_FE_HOST:-0}" = 1 ] && echo 1.0 || echo 1.5)" 'BEGIN {
         ref = 5.2980394; k = 1
-        if (m + 0 >= 1.5 && m + 0 <= 8) k = ref / m
+        if (m + 0 >= lo + 0 && m + 0 <= 8) k = ref / m
         n = split("0.0026:2.21 0.00333:3.0 0.005015:5.0 0.00694:7.5 0.008891:10.4 0.012079:15.0 0.015279:20.0 0.021151:30.0 0.026566:40.0 0.03701:60.0 0.045723:80.0 0.054391:100.0 0.068653:135.0 0.082069:170.0 0.093062:200.0 0.110574:250.0 0.127287:300.0 0.158918:400.0 0.188764:500.0 0.196299:520.0", pt, " ")
         if (wide == "wide") printf "        <point><value>0.0</value><nits>0.05</nits></point>\n        <point><value>0.000366255</value><nits>0.3</nits></point>\n"
         for (i = 1; i <= n; i++) {
@@ -1862,6 +2275,11 @@ DDCEOF
     }'
     cat <<'DDCEOF'
     </screenBrightnessMap>
+DDCEOF
+    if [ -n "${3:-}" ] && [ -n "${4:-}" ] && [ -n "${5:-}" ]; then
+        printf '    <densityMapping><density><width>%s</width><height>%s</height><density>%s</density></density></densityMapping>\n' "$3" "$4" "$5"
+    fi
+    cat <<'DDCEOF'
     <proxSensor>
         <type>com.samsung.sensor.physical_proximity</type>
     </proxSensor>
@@ -1933,8 +2351,19 @@ else
         m=$(grep 'DisplayDeviceInfo{' "$STAGE/display_modes_host.log" 2>/dev/null | grep -E "port=$port[},]" |
             sed -n 's/.*brightnessMaximum \([0-9.]*\).*/\1/p' | head -n 1)
         DDC_MAX="$DDC_MAX $port:${m:-?}"
-        if [ $DDC_PROX = 1 ]; then ddc_xml $DDC_RANGE "$m"
-        else ddc_xml $DDC_RANGE "$m" | sed '/<proxSensor>/,/<\/proxSensor>/d'
+        set --
+        if [ "$ONEUI95_FOLD8" = 1 ]; then
+            # DDC sets the physical density before SystemUI and Launcher read it.
+            set -- $(sed -nE '/DisplayDeviceInfo\{/ { /port='"$port"'[},]/ s/.*uniqueId="local:[0-9]+", ([0-9]+) x ([0-9]+), .* density ([0-9]+),.*/\1 \2 \3/p; }' \
+                "$STAGE/display_modes_host.log" 2>/dev/null | head -n 1)
+            case "$*" in '2448 1848 420'|'1248 1972 420') ;; *) set -- ;; esac
+            [ "$#" != 3 ] || echo "One UI 9.5: port $port stock panel $1 x $2 at $3 dpi"
+        elif [ "$ONEUI95_TAB_S9_FE" = 1 ]; then
+            set -- 1440 2304 280
+            echo "One UI 9.5: port $port Tab S9 FE stock panel $1 x $2 at $3 dpi"
+        fi
+        if [ $DDC_PROX = 1 ]; then ddc_xml $DDC_RANGE "$m" "$@"
+        else ddc_xml $DDC_RANGE "$m" "$@" | sed '/<proxSensor>/,/<\/proxSensor>/d'
         fi > "$DOV/up/displayconfig/display_port_$port.xml"
     done
     chmod 755 "$DOV/up" "$DOV/up/displayconfig" && chmod 644 "$DOV/up/displayconfig/"*.xml
@@ -1943,6 +2372,178 @@ else
         echo "Display config: product/etc/displayconfig/display_port_ for ports ${DDC_PORTS:-none} (One UI's nits curve, brightnessMaximum${DDC_MAX:- none}$([ $DDC_PROX = 1 ] && echo ", Samsung's IR proximity"))"
     else
         echo "Display config: read-only overlay on product/etc refused, left out"
+    fi
+fi
+# Replace one media-chip model return with the existing null result.
+# Offsets and CRCs are generated by scripts/oneui95-media-chip-patch.py.
+oneui95_hide_media_chip() ( # <pinned SystemUI.apk> <temporary APK>
+    case "$($BB sha256sum "$1" | cut -d' ' -f1)" in
+        fd1e6fb5daa5785d172d05c5c9ce8904e7fa2858661abd4664a0bddaef98b928)
+            cp "$1" "$2" &&
+            printf '\321\301\026\173' | $BB dd of="$2" bs=1 seek=14664 conv=notrunc 2>/dev/null &&
+            printf '\007\333\214\132\320\055\251\267\360\367\000\105\006\206\011\354\272\044\361\321\016\055\232\234' | $BB dd of="$2" bs=1 seek=24938740 conv=notrunc 2>/dev/null &&
+            printf '\002' | $BB dd of="$2" bs=1 seek=29559229 conv=notrunc 2>/dev/null &&
+            printf '\321\301\026\173' | $BB dd of="$2" bs=1 seek=88814398 conv=notrunc 2>/dev/null || return 1
+            expected=dc42d20eb10acc7bfc9e58254659b72f2f87c4c946a69cad4f3881f2ea205360
+            ;;
+        e553e3a094bcbab84279ca6d17741204ebfe9853bee60e52016c96cecfdc9b33)
+            cp "$1" "$2" &&
+            printf '\337\063\047\307' | $BB dd of="$2" bs=1 seek=88797198 conv=notrunc 2>/dev/null &&
+            printf '\206\214\147\325\252\205\072\070\123\070\256\322\150\161\174\340\137\361\302\337\125\343\372\070' | $BB dd of="$2" bs=1 seek=113723616 conv=notrunc 2>/dev/null &&
+            printf '\002' | $BB dd of="$2" bs=1 seek=118344105 conv=notrunc 2>/dev/null &&
+            printf '\337\063\047\307' | $BB dd of="$2" bs=1 seek=142476094 conv=notrunc 2>/dev/null || return 1
+            expected=4953db136ec59ad16a8cc0b05aefa610af85634ff02297344e3f786d3acac377
+            ;;
+        *) return 1 ;;
+    esac
+    [ "$($BB sha256sum "$2" | cut -d' ' -f1)" = "$expected" ]
+)
+
+oneui95_bind_systemui() {
+    chmod 644 "$1" &&
+        $BB chcon u:object_r:system_file:s0 "$1" &&
+        $BB mount --bind "$1" "$2" || return 1
+    $BB mount -o remount,bind,ro "$1" "$2" 2>/dev/null || true
+}
+
+# Samsung's renderer matches the canvases of the main and sub QMGs to its
+# physical displays. The donor has a phone-sized pair and no cover resources.
+# Use the running Fold8 firmware's four assets in the guest only.
+fold8_boot_media() (
+    host_media=/proc/1/root/system/media
+    guest_media="$ROOTFS/system/media"
+    boot_media="$STAGE/oneui95-boot-media"
+    [ -d "$guest_media" ] && [ ! -L "$guest_media" ] && [ ! -L "$ROOTFS/system" ] &&
+        [ ! -L "$boot_media" ] || return 1
+    for name in bootsamsung.qmg bootsamsungloop.qmg sub_bootsamsung.qmg sub_bootsamsungloop.qmg; do
+        asset="$host_media/$name"
+        [ -f "$asset" ] && [ ! -L "$asset" ] && [ -r "$asset" ] || return 1
+        set -- $(od -An -tu2 -j6 -N4 "$asset")
+        case "$name:$*" in
+            bootsamsung*.qmg:2448\ 1848|sub_bootsamsung*.qmg:1248\ 1972) ;;
+            *) return 1 ;;
+        esac
+    done
+    mkdir -p "$boot_media" &&
+        $BB mount -t tmpfs -o size=2m,mode=755 tmpfs "$boot_media" &&
+        $BB mount --make-private "$boot_media" &&
+        cp "$host_media/bootsamsung.qmg" "$host_media/bootsamsungloop.qmg" \
+            "$host_media/sub_bootsamsung.qmg" "$host_media/sub_bootsamsungloop.qmg" "$boot_media/" &&
+        chmod 644 "$boot_media/"*.qmg &&
+        $BB chcon -R u:object_r:system_file:s0 "$boot_media" &&
+        $BB mount -t overlay overlay -o "ro,lowerdir=$boot_media:$guest_media" "$guest_media"
+)
+if [ "$ONEUI95_FOLD8" = 1 ]; then
+    if fold8_boot_media; then
+        echo "One UI 9.5: mounted native Fold8 inner and cover boot animations"
+    else
+        echo "!!! One UI 9.5: Fold8 boot animation assets unavailable, using donor resources"
+    fi
+fi
+
+# Fold8 framework resources are applied by an immutable RRO before zygote.
+# The S26 Ultra product overlay remains available for all unrelated resources.
+if [ "$ONEUI95_FOLD8" = 1 ]; then
+    product_overlay="$GUEST_PRODUCT/overlay"
+    fold8_rro="$STAGE/Fold8OneUI95Framework.apk"
+    fold8_overlay="$STAGE/oneui95-product-overlay"
+    if [ -s "$fold8_rro" ] && [ -d "$product_overlay" ] && [ ! -L "$product_overlay" ] &&
+       [ ! -e "$product_overlay/config/config.xml" ]; then
+        # A casefold-capable /data filesystem cannot be an overlayfs lower.
+        # Keep this small resource APK on a private tmpfs, like the panel DDC.
+        if mkdir -p "$fold8_overlay" &&
+           $BB mount -t tmpfs -o size=64k,mode=755 tmpfs "$fold8_overlay" &&
+           $BB mount --make-private "$fold8_overlay" &&
+           cp "$fold8_rro" "$fold8_overlay/Fold8OneUI95Framework.apk" &&
+           chmod 755 "$fold8_overlay" && chmod 644 "$fold8_overlay/Fold8OneUI95Framework.apk" &&
+           $BB chcon -R u:object_r:system_file:s0 "$fold8_overlay" &&
+           $BB mount -t overlay overlay -o "ro,lowerdir=$fold8_overlay:$product_overlay" "$product_overlay"; then
+            echo "One UI 9.5: mounted stock Fold8 cutout, status-bar and posture resources"
+        else
+            echo "!!! One UI 9.5: Fold8 framework RRO could not be mounted"
+        fi
+    fi
+fi
+# Tab S9 FE (SM-X510) One UI 9.5 LCD brightness floor: applied via an immutable product RRO
+# before zygote (matching Fold8's product/overlay pattern), overriding only the 5 scalar limits
+# (min=8 / 0.03137255, dim=8, extendedMax=300) while leaving S26 Ultra's nits/privacy arrays intact.
+if [ "$ONEUI95_TAB_S9_FE" = 1 ] && [ "${ONEOS_GUEST_TAB_S9_FE_BRIGHTNESS:-1}" = 1 ]; then
+    product_overlay="$GUEST_PRODUCT/overlay"
+    t9_rro="$STAGE/OneOSTabS9FeBrightness.apk"
+    t9_overlay="$STAGE/oneui95-tabs9fe-product-overlay"
+    if [ -s "$t9_rro" ] && [ ! -L "$t9_rro" ] && [ -d "$product_overlay" ] && [ ! -L "$product_overlay" ] &&
+       [ ! -e "$product_overlay/config/config.xml" ]; then
+        if mkdir -p "$t9_overlay" &&
+           $BB mount -t tmpfs -o size=64k,mode=755 tmpfs "$t9_overlay" &&
+           $BB mount --make-private "$t9_overlay" &&
+           cp "$t9_rro" "$t9_overlay/OneOSTabS9FeBrightness.apk" &&
+           chmod 755 "$t9_overlay" && chmod 644 "$t9_overlay/OneOSTabS9FeBrightness.apk" &&
+           $BB chcon -R u:object_r:system_file:s0 "$t9_overlay" &&
+           $BB mount -t overlay overlay -o "ro,lowerdir=$t9_overlay:$product_overlay" "$product_overlay"; then
+            echo "One UI 9.5: mounted Tab S9 FE LCD brightness RRO in product/overlay (OneOSTabS9FeBrightness.apk)"
+        else
+            echo "!!! One UI 9.5: Tab S9 FE LCD brightness RRO could not be mounted"
+        fi
+    fi
+fi
+if [ "$ONEUI95_FOLD8" = 1 ]; then
+    fold8_settings="$STAGE/Fold8OneUI95Settings.apk"
+    donor_settings="$ROOTFS/system/priv-app/SecSettings/SecSettings.apk"
+    if [ -s "$fold8_settings" ] && [ -f "$donor_settings" ] && [ ! -L "$donor_settings" ] &&
+       [ "$($BB sha256sum "$donor_settings" | cut -d' ' -f1)" = "6043280d0a9c8dbca308c8be39ddac2a1fd2d921363ada55312efdcf0712b457" ]; then
+        if chmod 644 "$fold8_settings" &&
+           $BB chcon u:object_r:system_file:s0 "$fold8_settings" &&
+           $BB mount --bind "$fold8_settings" "$donor_settings"; then
+            $BB mount -o remount,bind,ro "$fold8_settings" "$donor_settings" 2>/dev/null || true
+            echo "One UI 9.5: mounted Settings with the Fold8 Continue apps on cover screen page"
+        else
+            echo "!!! One UI 9.5: Fold8 Settings could not be mounted"
+        fi
+    fi
+    fold8_home="$STAGE/Fold8OneUI95Home.apk"
+    donor_home="$ROOTFS/system/priv-app/TouchWizHome_2017/TouchWizHome_2017.apk"
+    if [ -s "$fold8_home" ] && [ -f "$donor_home" ] && [ ! -L "$donor_home" ] &&
+       [ "$($BB sha256sum "$donor_home" | cut -d' ' -f1)" = "97d54eff5d79c5cca53d7c01a7bee20c99b3c74554df1466b91268ee5d9e58da" ]; then
+        if chmod 644 "$fold8_home" &&
+           $BB chcon u:object_r:system_file:s0 "$fold8_home" &&
+           $BB mount --bind "$fold8_home" "$donor_home"; then
+            $BB mount -o remount,bind,ro "$fold8_home" "$donor_home" 2>/dev/null || true
+            echo "One UI 9.5: mounted One UI Home with Fold8 cover taskbar teardown"
+        else
+            echo "!!! One UI 9.5: Fold8 One UI Home could not be mounted"
+        fi
+    fi
+fi
+
+# Use the Fold8 replacement where available, and otherwise patch the donor.
+if [ "$ONEUI95_IMAGE" = 1 ]; then
+    oneui_systemui="$GUEST_SYSTEM_EXT/priv-app/SystemUI/SystemUI.apk"
+    systemui_source="$oneui_systemui"
+    if [ -f "$oneui_systemui" ] && [ ! -L "$oneui_systemui" ]; then
+        fold8_systemui="$STAGE/Fold8OneUI95SystemUI.apk"
+        if [ "$ONEUI95_FOLD8" = 1 ] && [ -s "$fold8_systemui" ] &&
+           [ "$($BB sha256sum "$oneui_systemui" | cut -d' ' -f1)" = "fd1e6fb5daa5785d172d05c5c9ce8904e7fa2858661abd4664a0bddaef98b928" ]; then
+            systemui_source="$fold8_systemui"
+        fi
+        media_bound=0
+        if [ "${ONEOS_ONEUI95_MEDIA_CHIP:-1}" = 0 ]; then
+            media_apk=$($BB mktemp "$STAGE/.oneui95-media.XXXXXX")
+            if [ -n "$media_apk" ] && oneui95_hide_media_chip "$systemui_source" "$media_apk" &&
+               oneui95_bind_systemui "$media_apk" "$oneui_systemui"; then
+                media_bound=1
+                echo "One UI 9.5: Dynamic Island player off"
+            else
+                echo "!!! One UI 9.5: could not turn off the Dynamic Island player"
+            fi
+            [ -z "$media_apk" ] || rm -f "$media_apk"
+        fi
+        if [ "$systemui_source" != "$oneui_systemui" ]; then
+            if [ "$media_bound" = 1 ] || oneui95_bind_systemui "$systemui_source" "$oneui_systemui"; then
+                echo "One UI 9.5: restored stock Fold8 landscape navigation and Quick Settings modes"
+            else
+                echo "!!! One UI 9.5: Fold8 SystemUI could not be mounted"
+            fi
+        fi
     fi
 fi
 # The guest's /mnt is a tmpfs of its own (0.4.63), with One UI's folders bound in
@@ -2009,13 +2610,25 @@ elif $BB mount --rbind /mnt "$ROOTFS/mnt"; then
     $BB mount --make-rslave "$ROOTFS/mnt" 2>/dev/null || true
     echo "Guest /mnt: One UI's, a recursive bind (ONEOS_GUEST_OWN_MNT=${ONEOS_GUEST_OWN_MNT:-1})"
 fi
-if [ -f "$STAGE/services_patched.jar" ]; then
+guarded_services="$STAGE/services_patched.jar"
+fold8_services="$STAGE/Fold8OneUI95Services.jar"
+# Josh's Fold8 jar is the set's services_patched.jar plus the Fold8 paths (the
+# S26 Ultra build's fold wallpaper routing is R8-stripped to `throw null`).
+# 0.5.42-0.5.44 checked only r1's hash: set r2 changed services_patched.jar (screen
+# lock) and the Fold8 got the plain jar, system_server NPE in
+# setWallpaperPhysicalDisplayId at the first wallpaper (F971U 486f3ee7).
+case "$($BB sha256sum "$guarded_services" 2>/dev/null | cut -d' ' -f1)" in
+    ce59d491204e82af0e8d40fc1da07867ace9fbe116ecef2b296c261983eb80f2|90ab78f0a3fbb175c4607883f7359ed7ab305257e816ae27dabf3af527a88d6a)
+        [ "$ONEUI95_FOLD8" = 1 ] && [ -s "$fold8_services" ] && guarded_services="$fold8_services" ;;
+    *) [ "$ONEUI95_FOLD8" = 1 ] && echo "!!! Fold8 services.jar: services_patched.jar is not one the Fold8 jar was built on; the plain one" ;;
+esac
+if [ -f "$guarded_services" ]; then
     $BB umount -l "$ROOTFS/system/framework/services.jar" 2>/dev/null || true
-    $BB mount --bind "$STAGE/services_patched.jar" "$ROOTFS/system/framework/services.jar"
-    echo "Bound services_patched.jar -> $ROOTFS/system/framework/services.jar"
+    $BB mount --bind "$guarded_services" "$ROOTFS/system/framework/services.jar"
+    echo "Bound ${guarded_services#"$STAGE/"} -> $ROOTFS/system/framework/services.jar"
 fi
 # The guarded jar is what keeps the guest away from One UI's data.
-if [ "$(stat -c %d:%i "$ROOTFS/system/framework/services.jar")" != "$(stat -c %d:%i "$STAGE/services_patched.jar")" ]; then
+if [ "$(stat -c %d:%i "$ROOTFS/system/framework/services.jar")" != "$(stat -c %d:%i "$guarded_services")" ]; then
     echo "ERROR: the guarded services.jar is not in place; not starting the guest"
     exit 3
 fi
@@ -2198,6 +2811,29 @@ if [ -f "$STAGE/BBKLauncher2_patched.apk" ] && [ -f "$VLA" ] && [ ! -L "$VLA" ] 
         fi
     fi
 fi
+# OplusGestureUI_patched.apk (ColorOS, 0.5.32; switcher/patches/coloros_lift_wake.py): raise to wake from the
+# Galaxy's pick-up gesture sensor. ColorOS's gesture service took every Galaxy tilt for "put down" (OPPO's sensor
+# sends 0 for a lift, Samsung's 1.0 for any tilt), so the screen never woke (S24 FE, report 44afc238). Only over
+# the very APK it was made from (OplusGestureUI_patched.apk.src_sha256, written by make-overlays.sh).
+OGU="$ROOTFS/system/system_ext/app/OplusGestureUI/OplusGestureUI.apk"
+if [ -f "$STAGE/OplusGestureUI_patched.apk" ] && [ -f "$OGU" ] && [ ! -L "$OGU" ] && [ "${ONEOS_GUEST_LIFT_WAKE:-1}" = 1 ]; then
+    $BB umount -l "$OGU" 2>/dev/null || true
+    OGU_SUM=$(sha256sum "$OGU" 2>/dev/null | cut -d' ' -f1)
+    OGU_SRC=$(cat "$STAGE/OplusGestureUI_patched.apk.src_sha256" 2>/dev/null)
+    if [ -z "$OGU_SUM" ] || [ "$OGU_SRC" != "$OGU_SUM" ]; then
+        echo "ColorOS raise to wake: the staged OplusGestureUI_patched.apk was made from another OplusGestureUI.apk (${OGU_SRC:-no .src_sha256}); the image's own stays"
+    else
+        chmod 644 "$STAGE/OplusGestureUI_patched.apk"
+        $BB chcon u:object_r:system_file:s0 "$STAGE/OplusGestureUI_patched.apk" 2>/dev/null || true
+        $BB mount --bind "$STAGE/OplusGestureUI_patched.apk" "$OGU" &&
+            $BB mount -o remount,bind,ro "$STAGE/OplusGestureUI_patched.apk" "$OGU" 2>/dev/null
+        if [ "$(stat -c %d:%i "$OGU" 2>/dev/null)" = "$(stat -c %d:%i "$STAGE/OplusGestureUI_patched.apk")" ]; then
+            echo "Bound OplusGestureUI_patched.apk -> $OGU (raise to wake from the pick-up sensor)"
+        else
+            echo "!!! WARNING: OplusGestureUI_patched.apk is not in place; raise to wake stays off on this phone"
+        fi
+    fi
+fi
 if [ -f "$STAGE/oplus-services_patched.jar" ] && [ -f "$ROOTFS/system/framework/oplus-services.jar" ]; then
     $BB umount -l "$ROOTFS/system/framework/oplus-services.jar" 2>/dev/null || true
     $BB mount --bind "$STAGE/oplus-services_patched.jar" "$ROOTFS/system/framework/oplus-services.jar"
@@ -2254,10 +2890,16 @@ fi
 #     ("has NO port state observer") and every start failed ("Rx device start
 #     failed with status -38", ColorOS reports 7eeafc87 and 5528e31a; Pixel
 #     e353ca45 played on the speaker), while One UI on the same phone plays
-#     through a software A2DP session and this module. The S24 (SM8650) plays
-#     on the primary module (Nothing OS 32b35f59, ColorOS and Pixel reports),
-#     so it keeps that way. guest_props.sh then turns A2DP offload off in the
-#     guest (the marker $STAGE/guest_bt_sw), so it opens the software session.
+#     through a software A2DP session and this module. The S24 and S24+
+#     (SM8650) play on the primary module (Nothing OS 32b35f59, ColorOS and
+#     Pixel reports), so they keep that way. The S24 Ultra (SM-S928*) with the
+#     Pixel, PixelOS, LineageOS and Infinity-X images takes the module (pull
+#     request #358, ankaserdev: on the primary module those played on the
+#     speaker), and where the vendor lacks it gets no A2DP outputs rather than
+#     the primary module's; the Bluetooth audio bridge then watches for the
+#     name being taken (oneos_switch.sh, --watch-replacements). guest_props.sh
+#     then turns A2DP offload off in the guest (the marker $STAGE/guest_bt_sw),
+#     so it opens the software session.
 #   - Otherwise, where One UI's _sec or _base file has an A2DP output, three
 #     A2DP devices in the primary module as that file has them (16-bit PCM,
 #     48 kHz stereo), fed by the speaker's own mix ports except the mmap ones
@@ -2321,6 +2963,13 @@ apm_include() {
     return 1
 }
 
+# apm_s24u_module: a Galaxy S24 Ultra (SM-S928*, SM8650) with one of the
+# images that play A2DP only through the vendor's Bluetooth module (see above).
+apm_s24u_module() {
+    case "$(getprop ro.product.model):$(getprop ro.soc.model)" in SM-S928*:SM8650) ;; *) return 1 ;; esac
+    $BB grep -qs -E '^  "image": "(pixel9proxl-komodo|pixelos17-onyx|lineage24-infiniti|infinityx41-findx9u|evox17-garnet)",$' "$STAGE/.oneos_stage"
+}
+
 # apm_a2dp <vendor file> <copy>: the Bluetooth A2DP outputs, see above.
 apm_a2dp() {
     if [ "${ONEOS_GUEST_APM_A2DP:-1}" != 1 ]; then
@@ -2330,11 +2979,13 @@ apm_a2dp() {
     if $BB grep -qs 'AUDIO_DEVICE_OUT_BLUETOOTH_A2DP' "$2" $apm_inc; then
         APM_NOTE="it has A2DP outputs of its own"; return 0
     fi
+    apm_s24u=0
     case "${ONEOS_GUEST_APM_BT_MODULE:-auto}" in
         0) apm_mod=0 ;;
         1) apm_mod=1 ;;
         *) apm_mod=1
-           if [ "$(getprop ro.soc.manufacturer)" = QTI ] && [ "$(getprop ro.soc.model)" != SM8550 ]; then apm_mod=0; fi ;;
+           if [ "$(getprop ro.soc.manufacturer)" = QTI ] && [ "$(getprop ro.soc.model)" != SM8550 ]; then apm_mod=0; fi
+           if apm_s24u_module; then apm_mod=1; apm_s24u=1; fi ;;
     esac
     if [ "$apm_mod" = 1 ]; then
         apm_bt=/vendor/etc/bluetooth_audio_policy_configuration.xml
@@ -2347,6 +2998,9 @@ apm_a2dp() {
             APM_NOTE="Bluetooth A2DP outputs added with the vendor's Bluetooth module (${apm_bt##*/})"
             APM_ADDED=1
             return 0
+        fi
+        if [ "$apm_s24u" = 1 ]; then
+            APM_NOTE="no A2DP outputs added (S24 Ultra: the vendor's Bluetooth module is missing, and the primary module's play on the speaker)"; return 0
         fi
     fi
     if ! $BB grep -qs 'AUDIO_DEVICE_OUT_BLUETOOTH_A2DP"' /vendor/etc/audio_policy_configuration_sec.xml /vendor/etc/audio_policy_configuration_base.xml; then
@@ -2419,30 +3073,226 @@ apm_a2dp() {
 }
 
 # apm_usb <copy>: the USB outputs, see above.
+# 0.5.33 (Galaxy A35, LineageOS: USB-C headphones silent; a tester's module fixed it with a policy file that has
+# them in the primary module): "a USB output" means a USB device or headset. The A35's
+# usb_audio_policy_configuration.xml names only AUDIO_DEVICE_OUT_USB_ACCESSORY ("USB Host Out"), which the old
+# check took for USB headphones, so it logged "USB outputs added" and the guest had none (A35 OxygenOS 5a57891c:
+# the usb module held the accessory port alone). That file is still included where it names any USB output (the
+# accessory stays as it was). Where no file names a USB device or headset after that, and One UI's own policy
+# file (_sec or _base) has them, Samsung's primary HAL plays USB audio, as on One UI: the primary module gets
+# the tester's layout - USB device and headset ports both ways (no profiles: the HAL reports them when they are
+# plugged), the hifi_playback and hifi_input mix ports, the outputs fed by every output mix port of the module
+# and hifi_playback, the inputs added to the module's capture route and to hifi_input.
 apm_usb() {
     [ "${ONEOS_GUEST_APM_USB:-1}" = 1 ] || return 0
+    apm_dev='AUDIO_DEVICE_OUT_USB_(DEVICE|HEADSET)"'
     apm_inc=$($BB grep -o 'href="/[^" ]*"' "$1" | $BB sed -e 's/^href="//' -e 's/"$//')
-    if $BB grep -qs 'AUDIO_DEVICE_OUT_USB_' "$1" $apm_inc; then return 0; fi
+    if $BB grep -qs -E "$apm_dev" "$1" $apm_inc; then return 0; fi
     apm_uf=/vendor/etc/usb_audio_policy_configuration.xml
-    if $BB grep -qs 'AUDIO_DEVICE_OUT_USB_' "$apm_uf" && apm_hw_lib usb \
+    if ! $BB grep -qs 'AUDIO_DEVICE_OUT_USB_' "$1" $apm_inc && $BB grep -qs 'AUDIO_DEVICE_OUT_USB_' "$apm_uf" && apm_hw_lib usb \
        && apm_include "$1" "$apm_uf" "USB headphones through the vendor's own usb audio module"; then
         APM_USB="USB outputs added with the vendor's usb module (${apm_uf##*/})"
         APM_ADDED=1
+        $BB grep -qs -E "$apm_dev" "$apm_uf" && return 0
+        APM_USB="the vendor's usb module (${apm_uf##*/}) included, but it has no USB device or headset"
     fi
+    $BB grep -qs -E "$apm_dev" /vendor/etc/audio_policy_configuration_sec.xml /vendor/etc/audio_policy_configuration_base.xml || return 0
+    rm -f "$1.usb"
+    if awk '
+        function blank(n,  s) { s = ""; while (n-- > 0) s = s " "; return s }
+        function attr(tag, name,  v, q) {
+            if (!match(tag, "[ \t\n]" name "[ \t\n]*=[ \t\n]*\"[^\"]*\"")) return ""
+            v = substr(tag, RSTART, RLENGTH); q = index(v, "\"")
+            return substr(v, q + 1, length(v) - q - 1)
+        }
+        { doc = doc $0 "\n" }
+        END {
+            w = doc
+            while ((i = index(w, "<!--")) > 0) {
+                j = index(substr(w, i), "-->"); if (!j) exit 1
+                w = substr(w, 1, i - 1) blank(j + 2) substr(w, i + j + 2)
+            }
+            if (index(w, "OneOS USB")) exit 1
+            if (!match(w, "<module[^>]*[ \t\n]name[ \t\n]*=[ \t\n]*\"primary\"[^>]*>")) exit 1
+            ms = RSTART; me = index(substr(w, ms), "</module>"); if (!me) exit 1
+            m = substr(w, ms, me - 1)
+            # Output and input mix ports of the module, in their order.
+            outs = ""; cap = ""; p = m
+            while ((i = index(p, "<mixPort")) > 0) {
+                p = substr(p, i); j = index(p, ">"); if (!j) exit 1
+                tag = substr(p, 1, j); n = attr(tag, "name"); r = attr(tag, "role")
+                if (n == "hifi_playback" || n == "hifi_input") exit 1
+                if (r == "source" && n != "") outs = outs (outs == "" ? "" : ",") n
+                if (r == "sink" && n != "" && cap == "") cap = n
+                p = substr(p, j + 1)
+            }
+            if (outs == "" || cap == "") exit 1
+            # The capture route: <route ... sink="<first input mix port>" ...>, its sources attribute.
+            p = m; cr = 0
+            while ((i = index(p, "<route")) > 0) {
+                j = index(substr(p, i), ">"); if (!j) exit 1
+                tag = substr(p, i, j)
+                if (attr(tag, "sink") == cap) { cr = (length(m) - length(p)) + i; crl = j; break }
+                p = substr(p, i + j)
+            }
+            if (!cr) exit 1
+            ctag = substr(m, cr, crl)
+            if (!match(ctag, "[ \t\n]sources[ \t\n]*=[ \t\n]*\"[^\"]*\"")) exit 1
+            sq = RSTART + RLENGTH - 1                       # the closing quote of sources, in ctag
+            mp = index(m, "</mixPorts>"); dp = index(m, "</devicePorts>"); rt = index(m, "</routes>")
+            if (!mp || !dp || !rt || !(mp < dp && dp < rt && cr < rt)) exit 1
+            ind = "            "
+            mixes = "<!-- OneOS USB: USB audio through the primary module, as in the policy file One UI itself loads -->\n" ind \
+                "<mixPort name=\"hifi_playback\" role=\"source\"/>\n" ind "<mixPort name=\"hifi_input\" role=\"sink\"/>\n" ind
+            ports = "<!-- OneOS USB devices -->\n" ind \
+                "<devicePort tagName=\"OneOS USB Device Out\" type=\"AUDIO_DEVICE_OUT_USB_DEVICE\" role=\"sink\"/>\n" ind \
+                "<devicePort tagName=\"OneOS USB Headset Out\" type=\"AUDIO_DEVICE_OUT_USB_HEADSET\" role=\"sink\"/>\n" ind \
+                "<devicePort tagName=\"OneOS USB Device In\" type=\"AUDIO_DEVICE_IN_USB_DEVICE\" role=\"source\"/>\n" ind \
+                "<devicePort tagName=\"OneOS USB Headset In\" type=\"AUDIO_DEVICE_IN_USB_HEADSET\" role=\"source\"/>\n" ind
+            src = outs ",hifi_playback"
+            routes = "<!-- OneOS USB routes -->\n" ind \
+                "<route type=\"mix\" sink=\"OneOS USB Device Out\" sources=\"" src "\"/>\n" ind \
+                "<route type=\"mix\" sink=\"OneOS USB Headset Out\" sources=\"" src "\"/>\n" ind \
+                "<route type=\"mix\" sink=\"hifi_input\" sources=\"OneOS USB Device In,OneOS USB Headset In\"/>\n" ind
+            # Absolute positions in doc (comments were blanked in place, so positions agree).
+            MP = ms + mp - 1; DP = ms + dp - 1; RT = ms + rt - 1; SQ = ms + cr - 1 + sq - 1
+            printf "%s", substr(doc, 1, MP - 1) mixes substr(doc, MP, DP - MP) ports substr(doc, DP, SQ - DP) \
+                ",OneOS USB Device In,OneOS USB Headset In" substr(doc, SQ, RT - SQ) routes substr(doc, RT)
+        }' "$1" > "$1.usb" && [ "$($BB grep -c 'tagName="OneOS USB ' "$1.usb")" = 4 ]; then
+        cat "$1.usb" > "$1"
+        APM_USB="USB outputs added on the primary module (${APM_USB:+$APM_USB; }as in One UI's own policy file)"
+        APM_ADDED=1
+    else
+        APM_USB="${APM_USB:+$APM_USB; }no USB outputs added on the primary module (its layout is not one this knows)"
+    fi
+    rm -f "$1.usb"
+    return 0
+}
+
+# apm_speaker_deep_buffer <copy>: route 24-bit deep-buffer output to Speaker when One UI's own policy
+# (_sec) declares AUDIO_OUTPUT_FLAG_DEEP_BUFFER + AUDIO_FORMAT_PCM_8_24_BIT on Speaker, while the plain
+# /vendor/etc/audio_policy_configuration.xml left Speaker at 16-bit primary/fast (S24 FE ColorOS: without
+# this, YouTube Music played on 16-bit fast_out with XRUNs/underruns and bypassed the 24-bit deep-buffer chain).
+apm_speaker_deep_buffer() {
+    # ColorOS/OxygenOS guests only, where it was tested (0.5.37 review of pull request #355);
+    # ONEOS_GUEST_APM_DEEP_BUFFER=1 forces it for another image, 0 turns it off.
+    apm_dd=0; { [ -d "$ROOTFS/my_product" ] || [ -e "$ROOTFS/system/framework/oplus-services.jar" ]; } && apm_dd=1
+    [ "${ONEOS_GUEST_APM_DEEP_BUFFER:-$apm_dd}" = 1 ] || return 0
+    apm_sec=${APM_SEC_XML:-/vendor/etc/audio_policy_configuration_sec.xml}
+    [ -f "$apm_sec" ] || return 0
+    $BB grep -qs 'AUDIO_OUTPUT_FLAG_DEEP_BUFFER' "$apm_sec" || return 0
+    $BB grep -qs 'AUDIO_FORMAT_PCM_8_24_BIT' "$apm_sec" || return 0
+    rm -f "$1.deep"
+    awk '
+        function blank(n,  s) { s = ""; while (n-- > 0) s = s " "; return s }
+        function attr(tag, name,  v, q) {
+            if (!match(tag, "[ \t\n]" name "[ \t\n]*=[ \t\n]*\"[^\"]*\"")) return ""
+            v = substr(tag, RSTART, RLENGTH); q = index(v, "\"")
+            return substr(v, q + 1, length(v) - q - 1)
+        }
+        { doc = doc $0 "\n" }
+        END {
+            w = doc
+            while ((i = index(w, "<!--")) > 0) {
+                j = index(substr(w, i), "-->"); if (!j) exit 1
+                w = substr(w, 1, i - 1) blank(j + 2) substr(w, i + j + 2)
+            }
+            if (!match(w, "<module[^>]*[ \t\n]name[ \t\n]*=[ \t\n]*\"primary\"[^>]*>")) exit 1
+            ms = RSTART; me = index(substr(w, ms), "</module>"); if (!me) exit 1
+            m = substr(w, ms, me - 1)
+
+            # Find deep-buffer source mixPort with 24-bit PCM profile.
+            deep = ""; p = m
+            while ((i = index(p, "<mixPort")) > 0) {
+                p = substr(p, i); j = index(p, ">"); if (!j) exit 1
+                tag = substr(p, 1, j)
+                if (substr(tag, length(tag) - 1, 2) != "/>" &&
+                    attr(tag, "role") == "source" &&
+                    index(attr(tag, "flags"), "AUDIO_OUTPUT_FLAG_DEEP_BUFFER") > 0) {
+                    mc = index(p, "</mixPort>"); if (!mc) exit 1
+                    blk = substr(p, 1, mc)
+                    if (index(blk, "AUDIO_FORMAT_PCM_8_24_BIT") > 0) {
+                        deep = attr(tag, "name")
+                        break
+                    }
+                }
+                p = substr(p, j + 1)
+            }
+            if (deep == "") exit 1
+
+            # Find Speaker devicePort (AUDIO_DEVICE_OUT_SPEAKER).
+            spk = ""; spkEndAbs = 0; needProf = 0; p = m; off = 0
+            while ((i = index(p, "<devicePort")) > 0) {
+                off += i - 1; p = substr(p, i); j = index(p, ">"); if (!j) exit 1
+                tag = substr(p, 1, j)
+                if (attr(tag, "type") == "AUDIO_DEVICE_OUT_SPEAKER") {
+                    spk = attr(tag, "tagName")
+                    if (substr(tag, length(tag) - 1, 2) == "/>") exit 1
+                    dc = index(p, "</devicePort>"); if (!dc) exit 1
+                    blk = substr(p, 1, dc)
+                    needProf = (index(blk, "AUDIO_FORMAT_PCM_8_24_BIT") == 0)
+                    spkEndAbs = ms + off + dc - 1
+                    break
+                }
+                off += j; p = substr(p, j + 1)
+            }
+            if (spk == "" || !spkEndAbs) exit 1
+
+            # Find <route type="mix" sink="<Speaker>" sources="..."/>.
+            rtSqAbs = 0; needRoute = 0; p = m; off = 0
+            while ((i = index(p, "<route")) > 0) {
+                off += i - 1; p = substr(p, i); j = index(p, ">"); if (!j) exit 1
+                tag = substr(p, 1, j)
+                if (attr(tag, "sink") == spk) {
+                    src = attr(tag, "sources")
+                    n = split(src, a, /[, \t\n]+/); found = 0
+                    for (k = 1; k <= n; k++) if (a[k] == deep) found = 1
+                    needRoute = !found
+                    if (!match(tag, "[ \t\n]sources[ \t\n]*=[ \t\n]*\"[^\"]*\"")) exit 1
+                    rtSqAbs = ms + off + RSTART + RLENGTH - 2
+                    break
+                }
+                off += j; p = substr(p, j + 1)
+            }
+            if (!rtSqAbs) exit 1
+            if (!needProf && !needRoute) exit 2
+
+            # Emit updated doc cleanly (devicePorts always precede routes; guard if reversed).
+            if (needProf && needRoute && spkEndAbs >= rtSqAbs) exit 1
+            profIns = needProf ? "    <profile name=\"\" format=\"AUDIO_FORMAT_PCM_8_24_BIT\" samplingRates=\"48000\" channelMasks=\"AUDIO_CHANNEL_OUT_STEREO\" />\n                " : ""
+            if (needProf && needRoute) {
+                printf "%s", substr(doc, 1, spkEndAbs - 1) profIns substr(doc, spkEndAbs, rtSqAbs - spkEndAbs) "," deep substr(doc, rtSqAbs)
+            } else if (needProf) {
+                printf "%s", substr(doc, 1, spkEndAbs - 1) profIns substr(doc, spkEndAbs)
+            } else {
+                printf "%s", substr(doc, 1, rtSqAbs - 1) "," deep substr(doc, rtSqAbs)
+            }
+        }' "$1" > "$1.deep"
+    rc=$?
+    if [ "$rc" = 0 ] && [ -s "$1.deep" ] && $BB grep -qs 'AUDIO_FORMAT_PCM_8_24_BIT' "$1.deep"; then
+        cat "$1.deep" > "$1"
+        APM_DEEP="Speaker 24-bit deep-buffer route added"
+        APM_ADDED=1
+    elif [ "$rc" = 2 ]; then
+        APM_DEEP=""
+    fi
+    rm -f "$1.deep"
     return 0
 }
 
 apm_copy() {
     APM_NOTE=""
     APM_USB=""
+    APM_DEEP=""
     APM_ADDED=0
-    rm -f "$2" "$2.a2dp" "$2.inc"
+    rm -f "$2" "$2.a2dp" "$2.inc" "$2.deep"
     [ -f "$1" ] || return 1
     $BB sed -e "s#href=\"\([^/\"][^\"]*\)\"#href=\"${1%/*}/\1\"#g" "$1" > "$2" || return 1
     [ -s "$2" ] || return 1
     [ "$3" = 1 ] || return 0
     apm_a2dp "$1" "$2"
     apm_usb "$2"
+    apm_speaker_deep_buffer "$2"
     [ -s "$2" ]
 }
 
@@ -2505,17 +3355,17 @@ if [ -e "$MIUI_FW/miui-services.jar" ] || [ -L "$MIUI_FW/miui-services.jar" ]; t
     # Xiaomi's two extra fields made every status from One UI's cameraserver
     # after the first null, and system_server died in BiometricService.
     HFW="$ROOTFS/system/framework/framework.jar"
-    if [ -f "$STAGE/framework_patched.jar" ] && [ -f "$HFW" ] && [ ! -L "$HFW" ] && [ ! -L "$ROOTFS/system/framework" ]; then
+    if [ -f "$STAGE/$CAM_FW" ] && [ -f "$HFW" ] && [ ! -L "$HFW" ] && [ ! -L "$ROOTFS/system/framework" ]; then
         $BB umount -l "$HFW" 2>/dev/null || true
-        $BB mount --bind "$STAGE/framework_patched.jar" "$HFW"
+        $BB mount --bind "$STAGE/$CAM_FW" "$HFW"
     fi
     MJ=$(stat -c %d:%i "$HFW" 2>/dev/null)
-    if [ -z "$MJ" ] || [ "$MJ" != "$(stat -c %d:%i "$STAGE/framework_patched.jar" 2>/dev/null)" ] ||
-        ! awk '$2 == "framework_patched.jar" { f = 1 } END { exit !f }' "$STAGE/guards.txt"; then
+    if [ -z "$MJ" ] || [ "$MJ" != "$(stat -c %d:%i "$STAGE/$CAM_FW" 2>/dev/null)" ] ||
+        ! awk -v n="$CAM_FW" '$2 == n { f = 1 } END { exit !f }' "$STAGE/guards.txt"; then
         echo "ERROR: HyperOS's framework.jar with One UI's camera status format is not in place; not starting the guest"
         exit 3
     fi
-    echo "Bound framework_patched.jar -> $HFW"
+    echo "Bound $CAM_FW -> $HFW"
     # (from vdcoolok's feat/guest-local-pin, ported 11-19)
     # miui-framework.jar: DisplayFeatureManager's no-op instance when the
     # "displayfeature" service is absent (patches/hyperos_displayfeature_stub.py).
@@ -2667,7 +3517,7 @@ if [ -e "$MIUI_FW/miui-services.jar" ] || [ -L "$MIUI_FW/miui-services.jar" ]; t
             $BB chcon -R u:object_r:vendor_configs_file:s0 "$APM_OV/up" 2>/dev/null || true
             if [ -s "$APM_OV/up/audio_policy_configuration_mi.xml" ] &&
                $BB mount -t overlay overlay -o "ro,lowerdir=$APM_OV/up:$ROOTFS$APM_D" "$ROOTFS$APM_D"; then
-                echo "HyperOS audio policy: $APM_X as $APM_D/audio_policy_configuration_mi.xml (no AIDL audio HAL)${APM_NOTE:+; $APM_NOTE}${APM_USB:+; $APM_USB}"
+                echo "HyperOS audio policy: $APM_X as $APM_D/audio_policy_configuration_mi.xml (no AIDL audio HAL)${APM_NOTE:+; $APM_NOTE}${APM_USB:+; $APM_USB}${APM_DEEP:+; $APM_DEEP}"
                 apm_variants "$APM_OV/up/audio_policy_configuration_mi.xml"
             else
                 echo "!!! WARNING: HyperOS audio policy: the overlay on $APM_D was refused; HyperOS keeps its default (speaker only, no Bluetooth audio)"
@@ -2682,12 +3532,12 @@ fi
 # add to it (see there: Exynos, HIDL audio HAL), the copy is bound over it in
 # the guest's vendor, from a small tmpfs as above; One UI's /vendor is not
 # touched and a file apm_copy adds nothing to is left alone.
-# ONEOS_GUEST_APM_A2DP=0 and ONEOS_GUEST_APM_USB=0 together leave the vendor's
-# file; each alone leaves out its own outputs.
+# Disable A2DP, USB and deep-buffer adjustments together to leave the vendor's
+# file alone; each switch disables only its own adjustment.
 GAPM=/vendor/etc/audio_policy_configuration.xml
 rm -f "$STAGE/guest_bt_sw"
 if [ ! -e "$MIUI_FW/miui-services.jar" ] && [ ! -L "$MIUI_FW/miui-services.jar" ] \
-   && { [ "${ONEOS_GUEST_APM_A2DP:-1}" = 1 ] || [ "${ONEOS_GUEST_APM_USB:-1}" = 1 ]; } \
+   && { [ "${ONEOS_GUEST_APM_A2DP:-1}" = 1 ] || [ "${ONEOS_GUEST_APM_USB:-1}" = 1 ] || [ "${ONEOS_GUEST_APM_DEEP_BUFFER:-1}" = 1 ]; } \
    && [ -f "$GAPM" ] && [ -f "$ROOTFS$GAPM" ] && [ ! -L "$ROOTFS$GAPM" ] \
    && ! "$BB" grep -rqs 'android.hardware.audio.core' /vendor/etc/vintf/; then
     SKU=$(getprop ro.boot.product.vendor.sku)
@@ -2706,14 +3556,24 @@ if [ ! -e "$MIUI_FW/miui-services.jar" ] && [ ! -L "$MIUI_FW/miui-services.jar" 
         if mount | grep -q " $GAPM_OV " && apm_copy "$GAPM" "$GAPM_OV/audio_policy_configuration.xml" 1; then
             if [ "$APM_ADDED" = 1 ]; then
                 # What the copy has more, Bluetooth first, and what a refused bind costs.
+                GAPM_SAID=""
+                GAPM_LOST=""
                 case "$APM_NOTE" in
                     "Bluetooth A2DP outputs added"*)
-                        GAPM_SAID="$APM_NOTE${APM_USB:+; $APM_USB}"
-                        GAPM_LOST="no Bluetooth audio${APM_USB:+, no USB audio}" ;;
-                    *)
-                        GAPM_SAID="$APM_USB${APM_NOTE:+; $APM_NOTE}"
-                        GAPM_LOST="no USB audio" ;;
+                        GAPM_SAID="$APM_NOTE"
+                        GAPM_LOST="no Bluetooth audio" ;;
                 esac
+                case "$APM_USB" in
+                    "USB outputs added"*|"the vendor's usb module"*)
+                        GAPM_SAID="${GAPM_SAID:+$GAPM_SAID; }$APM_USB"
+                        GAPM_LOST="${GAPM_LOST:+$GAPM_LOST, }no USB audio" ;;
+                esac
+                if [ -n "$APM_DEEP" ]; then
+                    GAPM_SAID="${GAPM_SAID:+$GAPM_SAID; }$APM_DEEP"
+                    GAPM_LOST="${GAPM_LOST:+$GAPM_LOST, }Speaker stays 16-bit primary/fast"
+                fi
+                [ -n "$GAPM_SAID" ] || GAPM_SAID="${APM_NOTE}${APM_USB:+; $APM_USB}"
+                [ -n "$GAPM_LOST" ] || GAPM_LOST="custom audio routing"
                 chown 0:0 "$GAPM_OV/audio_policy_configuration.xml" && chmod 644 "$GAPM_OV/audio_policy_configuration.xml"
                 $BB chcon u:object_r:vendor_configs_file:s0 "$GAPM_OV/audio_policy_configuration.xml" 2>/dev/null || true
                 if $BB mount --bind "$GAPM_OV/audio_policy_configuration.xml" "$ROOTFS$GAPM"; then
@@ -2829,6 +3689,31 @@ if [ -f "$STAGE/SystemUI_patched.apk" ] && [ -f "$QS_APK" ]; then
         fi
     else
         echo "Quick settings density patch left out (ONEOS_GUEST_QS_DENSITY=0)"
+    fi
+fi
+# Infinity-X's lock screen draws nothing over the in-display sensor: its SystemUI builds the UDFPS overlay with a
+# null animation controller, so the sensor unlocks with no ring to press (vdcoolok's pull request #152, owner
+# 11-28: his fix for Infinity-X). SystemUI_glyph.apk is the image's SystemUI (sha256 6a99684e...) with classes2.dex
+# replaced (switcher/patches/systemui-guest-glyph): NotificationShadeWindowView adds OneOSGlyphView, a ring placed
+# from ro.oneos.fp_glyph (guest_props.sh, this phone's sensor) and shown while the keyguard is locked. Only for an
+# Infinity-X image whose SystemUI is that build; ONEOS_GUEST_GLYPH=0 leaves the image's own.
+if grep -q '^ro\.infinity\.' "$ROOTFS/system/build.prop" 2>/dev/null && [ -f "$STAGE/SystemUI_glyph.apk" ] && [ -f "$QS_APK" ] &&
+   [ ! -f "$STAGE/SystemUI_patched.apk" ]; then
+    if [ "${ONEOS_GUEST_GLYPH:-1}" != 1 ]; then
+        echo "Infinity-X fingerprint ring left out (ONEOS_GUEST_GLYPH=0)"
+    elif [ "$(sha256sum "$QS_APK" 2>/dev/null | cut -c1-64)" != 6a99684e831f9635738189d39667debe0f8b798012fa4eb622a7cb87ad9b1ddf ]; then
+        echo "Infinity-X fingerprint ring left out (this image's SystemUI is not the build SystemUI_glyph.apk was made from)"
+    else
+        chmod 644 "$STAGE/SystemUI_glyph.apk"
+        $BB chcon u:object_r:system_file:s0 "$STAGE/SystemUI_glyph.apk" 2>/dev/null || true
+        $BB umount -l "$QS_APK" 2>/dev/null || true
+        $BB mount --bind "$STAGE/SystemUI_glyph.apk" "$QS_APK" &&
+            $BB mount -o remount,bind,ro "$STAGE/SystemUI_glyph.apk" "$QS_APK" 2>/dev/null
+        if [ "$(stat -c %d:%i "$QS_APK" 2>/dev/null)" = "$(stat -c %d:%i "$STAGE/SystemUI_glyph.apk")" ]; then
+            echo "Bound SystemUI_glyph.apk -> $QS_APK (Infinity-X lock screen fingerprint ring)"
+        else
+            echo "!!! WARNING: SystemUI_glyph.apk is not in place; the Infinity-X lock screen shows no fingerprint ring"
+        fi
     fi
 fi
 
@@ -3132,7 +4017,7 @@ if [ -f "$FEAT" ]; then
             HAOD=""
             if grep -q '<SEC_FLOATING_FEATURE_FRAMEWORK_CONFIG_AOD_ITEM>[^<]' /system/etc/floating_feature.xml 2>/dev/null; then
                 HAOD="One UI has AOD here"
-            elif [ -e /sys/class/lcd/panel/alpm ]; then
+            elif { [ "$TAB_S9_FE_HOST" != 1 ] || [ ! -f /system/etc/floating_feature.xml ]; } && [ -e /sys/class/lcd/panel/alpm ]; then
                 HAOD="the panel has a low-power mode"
             fi
             AODAPP=""
@@ -3246,6 +4131,51 @@ PANO
             fi ;;
         esac
     fi
+    # Screen refresh rate menu in ColorOS Settings: ColorOS checks
+    # oplus.software.display.dynamic_fps_switch (declared in my_product, which the
+    # container does not load). Declare it only when One UI exposes >=2 distinct
+    # refresh rates on this panel and the guest image itself declares the feature.
+    # ONEOS_GUEST_REFRESH_MENU=0 leaves it out.
+    RRF=oplus.software.display.dynamic_fps_switch
+    case " $ADDED " in *" $RRF "*) ;; *)
+        if [ "${ONEOS_GUEST_REFRESH_MENU:-1}" != 1 ]; then
+            echo "ColorOS refresh-rate menu: left off (ONEOS_GUEST_REFRESH_MENU=${ONEOS_GUEST_REFRESH_MENU:-})"
+        # An optical in-display sensor needs a steady rate (A36, test 10; oneos_switch.sh GUEST_ORR_DYN): no
+        # variable-rate menu there, except on the Galaxy S24 FE it was tested on (pull request #355).
+        elif grep -q '<SEC_FLOATING_FEATURE_BIOAUTH_CONFIG_FINGERPRINT_FEATURES>[^<]*optical' /system/etc/floating_feature.xml 2>/dev/null &&
+             case "$(getprop ro.product.model)" in SM-S721*) false ;; *) true ;; esac; then
+            echo "ColorOS refresh-rate menu: left off (optical in-display fingerprint: the rate stays pinned)"
+        elif grep -q "name=\"$RRF\"" "$FEAT" 2>/dev/null; then
+            echo "ColorOS refresh-rate menu: already declared in $FEAT"
+        else
+            RR_CNT=$(awk -F'fps=' '{ for (i = 2; i <= NF; i++) { v = int($i + 0.5); if (v >= 30 && v <= 120) r[v] = 1 } } END { c = 0; for (k in r) c++; print c }' "$STAGE/display_host.txt" 2>/dev/null)
+            RR_DECL=""
+            for f in "$ROOTFS"/my_*/etc/extension/*.xml "$ROOTFS"/my_*/etc/permissions/*.xml; do
+                [ -f "$f" ] && [ ! -L "$f" ] && grep -q "name=\"$RRF\"" "$f" || continue
+                RR_DECL="${f#"$ROOTFS"}"; break
+            done
+            if [ "${RR_CNT:-0}" -ge 2 ] && [ -n "$RR_DECL" ]; then
+                ADDED="$ADDED $RRF"
+                echo "ColorOS refresh-rate menu: on (${RR_CNT} panel refresh rates in One UI; declared in $RR_DECL)"
+            else
+                echo "ColorOS refresh-rate menu: left off (panel rates=${RR_CNT:-0}, image decl=${RR_DECL:-none})"
+            fi
+        fi ;;
+    esac
+    OPLUS_HW_RC=0
+    if [ "${ONEOS_GUEST_HW_ROUNDCORNER:-1}" = 1 ] && [ "$FORM" != fold ] && [ "$FORM" != tablet ] &&
+        [ -f "$STAGE/OneOSRcdCorners.apk" ] && grep -q 'DISPLAY_DECORATION' "$STAGE/display_sf_host.txt" 2>/dev/null; then
+        case "$(getprop ro.product.device 2>/dev/null):$(getprop ro.product.model 2>/dev/null)" in
+            r12s:*|*:SM-S721*)
+                OPLUS_HW_RC=1
+                for rcf in oplus.software.display.origin_roundcorner_support oplus.software.display.enable_hardware_roundcorner; do
+                    case " $ADDED " in *" $rcf "*) ;; *)
+                        grep -q "name=\"$rcf\"" "$FEAT" 2>/dev/null || ADDED="$ADDED $rcf" ;;
+                    esac
+                done
+                echo "ColorOS hardware RCD corners: on (S24 FE 128x128 OneOSRcdCorners.apk + Exynos DISPLAY_DECORATION)" ;;
+        esac
+    fi
     case "$FORM" in
         fold) ADDED="$ADDED oplus.hardware.type.fold"
             if [ "${ONEOS_GUEST_UNFOLD_PORTRAIT:-1}" = 1 ]; then
@@ -3339,6 +4269,37 @@ PANO
         rm -f "$STAGE/data/oplus/os/config/sys_global_uni_render_list.xml" 2>/dev/null
         echo "ColorOS UniRender: off on this $(getprop ro.soc.manufacturer) phone (${UR:+bound over$UR}${UR:-no switch list in the image})"
     fi
+    # ColorOS About device Exynos processor entries: DeviceProcessorConfig reads
+    # /my_stock/etc/extension/config_processor_com.android.settings.xml and matches
+    # ro.product.oplus.cpuinfo (set by guest_props.sh). Without an entry for Samsung Exynos
+    # SoCs, Settings logs "getCpuInfo: info from parser: null" and falls back to reading
+    # only /sys/devices/system/cpu/ present cores incorrectly ("1 core"). Bind-mount a copy
+    # adding Samsung Exynos SoC names and core counts. ONEOS_GUEST_OPLUS_CPU=0 leaves it as is.
+    if [ "${ONEOS_GUEST_OPLUS_CPU:-1}" = 1 ]; then
+        PCFG="$ROOTFS/my_stock/etc/extension/config_processor_com.android.settings.xml"
+        if [ -f "$PCFG" ] && [ ! -L "$PCFG" ]; then
+            $BB umount -l "$PCFG" 2>/dev/null || true
+            {
+                grep -v '</settings_device_processor_config>' "$PCFG"
+                cat <<'EXCPU'
+    <processor model_name="s5e9945e" name_cn="三星 Exynos 2400e 十核" name_en="Samsung Exynos 2400e Deca-core"/>
+    <processor model_name="s5e9945" name_cn="三星 Exynos 2400 十核" name_en="Samsung Exynos 2400 Deca-core"/>
+    <processor model_name="s5e9955" name_cn="三星 Exynos 2500 十核" name_en="Samsung Exynos 2500 Deca-core"/>
+    <processor model_name="s5e9965" name_cn="三星 Exynos 2600 十核" name_en="Samsung Exynos 2600 Deca-core"/>
+    <processor model_name="s5e8855" name_cn="三星 Exynos 1580 八核" name_en="Samsung Exynos 1580 Octa-core"/>
+    <processor model_name="s5e8845" name_cn="三星 Exynos 1480 八核" name_en="Samsung Exynos 1480 Octa-core"/>
+    <processor model_name="s5e8835" name_cn="三星 Exynos 1380 八核" name_en="Samsung Exynos 1380 Octa-core"/>
+    <processor model_name="s5e8825" name_cn="三星 Exynos 1280 八核" name_en="Samsung Exynos 1280 Octa-core"/>
+    <processor model_name="s5e9925" name_cn="三星 Exynos 2200 八核" name_en="Samsung Exynos 2200 Octa-core"/>
+</settings_device_processor_config>
+EXCPU
+            } > "$STAGE/oneos_config_processor.xml" &&
+                chmod 644 "$STAGE/oneos_config_processor.xml" &&
+                { $BB chcon u:object_r:system_file:s0 "$STAGE/oneos_config_processor.xml" 2>/dev/null || true; } &&
+                $BB mount --bind "$STAGE/oneos_config_processor.xml" "$PCFG" &&
+                echo "ColorOS About device processor config: Exynos entries bound -> ${PCFG#"$ROOTFS"}"
+        fi
+    fi
 fi
 # The guest's /oem, built in $STAGE/oem and bound over the image's. /oem is
 # empty in the images (ColorOS and Pixel) and scanned by the guest's
@@ -3383,10 +4344,17 @@ if [ "$FORM" = fold ] && [ "${ONEOS_GUEST_WALLPAPER_GRID:-1}" = 1 ] && [ -f "$ST
         chmod 755 "$STAGE/oem" "$STAGE/oem/overlay" && chmod 644 "$STAGE/oem/overlay/OneOSWallpapersFoldGrid.apk" &&
         OEM_FILES="$OEM_FILES overlay/OneOSWallpapersFoldGrid.apk"
 fi
+if [ "${OPLUS_HW_RC:-0}" = 1 ] && [ -f "$STAGE/OneOSRcdCorners.apk" ]; then
+    mkdir -p "$STAGE/oem/overlay" &&
+        cp "$STAGE/OneOSRcdCorners.apk" "$STAGE/oem/overlay/" &&
+        chmod 755 "$STAGE/oem" "$STAGE/oem/overlay" && chmod 644 "$STAGE/oem/overlay/OneOSRcdCorners.apk" &&
+        OEM_FILES="$OEM_FILES overlay/OneOSRcdCorners.apk" &&
+        echo "Staged /oem/overlay/OneOSRcdCorners.apk (S24 FE hardware RCD corners)"
+fi
 # Infinity-X's AOSP SystemUI takes it too (0.4.33); never ColorOS's (it has
 # oplus-telephony-common.jar, and make-overlays.sh builds the RRO for its sets
 # only from SystemUIGoogle or an AOSP SystemUI).
-if [ -f "$STAGE/OneOSPixelStatusBar.apk" ] && { [ -f "$GUEST_SYSTEM_EXT/priv-app/SystemUIGoogle/SystemUIGoogle.apk" ] ||
+if [ "$ONEUI95_FOLD8" != 1 ] && [ "$ONEUI95_TAB" != 1 ] && [ -f "$STAGE/OneOSPixelStatusBar.apk" ] && { [ -f "$GUEST_SYSTEM_EXT/priv-app/SystemUIGoogle/SystemUIGoogle.apk" ] ||
      { [ -f "$GUEST_SYSTEM_EXT/priv-app/SystemUI/SystemUI.apk" ] && [ ! -f "$GUEST_SYSTEM_EXT/framework/oplus-telephony-common.jar" ]; }; }; then
     if [ "${ONEOS_GUEST_STATUSBAR_PADDING:-1}" = 1 ]; then
         mkdir -p "$STAGE/oem/overlay" &&
@@ -3413,6 +4381,53 @@ if [ -f "$STAGE/OneOSPixelDoze.apk" ] && { [ -f "$GUEST_SYSTEM_EXT/priv-app/Syst
             OEM_FILES="$OEM_FILES overlay/OneOSPixelDoze.apk"
     else
         echo "Pixel AOD overlay left out (ONEOS_GUEST_DOZE=0)"
+    fi
+fi
+# The framework's default refresh rate at 120 Hz (0.5.56, switcher/overlays/default_refresh) for AOSP-based images:
+# Evolution X carries 60 from the phone it was built for, so with the panel's modes left to DisplayManager
+# (oneos_switch.sh oneos_dm_refresh) normal rendering stayed at 60 Hz (owner, A36: scrolling "sluggish"). Not for
+# ColorOS, HyperOS or One UI (their own refresh logic). ONEOS_GUEST_DM_REFRESH=0 leaves it out.
+rm -f "$STAGE/oem/overlay/OneOSDefaultRefresh.apk"
+if [ -f "$STAGE/OneOSDefaultRefresh.apk" ] && [ ! -L "$STAGE/OneOSDefaultRefresh.apk" ] && [ "${ONEOS_GUEST_DM_REFRESH:-1}" = 1 ] &&
+   [ ! -e "$ROOTFS/system/framework/oplus-services.jar" ] && [ ! -e "$ROOTFS/system/framework/miui-services.jar" ] &&
+   ! grep -q '^ro.build.version.oneui=' "$ROOTFS/system/build.prop" 2>/dev/null; then
+    mkdir -p "$STAGE/oem/overlay" &&
+        cp "$STAGE/OneOSDefaultRefresh.apk" "$STAGE/oem/overlay/" &&
+        chmod 755 "$STAGE/oem" "$STAGE/oem/overlay" && chmod 644 "$STAGE/oem/overlay/OneOSDefaultRefresh.apk" &&
+        OEM_FILES="$OEM_FILES overlay/OneOSDefaultRefresh.apk" &&
+        echo "Refresh rate: framework default 120 Hz (OneOSDefaultRefresh.apk)"
+fi
+# PixelOS's screen corners at this phone's radius (0.5.36, switcher/overlays/pixel_corners): its
+# SystemUI's corner images are AOSP's 8 dp, so apps rounding to the display's radius (One UI's,
+# 118 px on the A36) left grey corners the panel did not hide (owner, A36: "that grey area is coming
+# on my screen"; live with 118 px corners: "its correct now, even the app open roundedness is
+# correct now no more double rounds"). The overlay references the PixelOS framework's own resource
+# IDs, so only on the framework-res.apk it was linked against. guest_props.sh keeps the screen
+# decorations on (A/M phones) when it is in. ONEOS_GUEST_PIXEL_CORNERS=0 leaves it out.
+# 0.5.56: Evolution X 12.4 (garnet) the same, built from the same sources against its framework-res.apk
+# (OneOSEvoxCorners.apk, staged under the same name, so guest_props.sh keeps its screen decorations on):
+# without them its A36 corners showed the panel's colour fringes (owner: "weird rainbow colors on the corners").
+PIXEL_CORNERS_FWR=e109f04ce984cf39f398669551ef9af3e9dadf953e65bb03a21ebefc931b1aab
+EVOX_CORNERS_FWR=1874664e79948591cad3747ca85a279579ee9321f88243382439c09c03b29cfb
+CORNERS_FWR_NOW=""
+[ -f "$ROOTFS/system/framework/framework-res.apk" ] &&
+    CORNERS_FWR_NOW=$($BB sha256sum "$ROOTFS/system/framework/framework-res.apk" 2>/dev/null | cut -d' ' -f1)
+case "$CORNERS_FWR_NOW" in
+    "$PIXEL_CORNERS_FWR") CORNERS_APK=OneOSPixelCorners.apk ;;
+    "$EVOX_CORNERS_FWR") CORNERS_APK=OneOSEvoxCorners.apk ;;
+    *) CORNERS_APK="" ;;
+esac
+# Evolution X ships Pixel's SystemUIGoogle (same package, com.android.systemui), not SystemUI/SystemUI.apk.
+if [ -n "$CORNERS_APK" ] && [ -f "$STAGE/$CORNERS_APK" ] && [ ! -L "$STAGE/$CORNERS_APK" ] &&
+   { [ -f "$GUEST_SYSTEM_EXT/priv-app/SystemUI/SystemUI.apk" ] || [ -f "$GUEST_SYSTEM_EXT/priv-app/SystemUIGoogle/SystemUIGoogle.apk" ]; }; then
+    if [ "${ONEOS_GUEST_PIXEL_CORNERS:-1}" != 1 ]; then
+        echo "PixelOS corner overlay left out (ONEOS_GUEST_PIXEL_CORNERS=0)"
+    else
+        mkdir -p "$STAGE/oem/overlay" &&
+            cp "$STAGE/$CORNERS_APK" "$STAGE/oem/overlay/OneOSPixelCorners.apk" &&
+            chmod 755 "$STAGE/oem" "$STAGE/oem/overlay" && chmod 644 "$STAGE/oem/overlay/OneOSPixelCorners.apk" &&
+            OEM_FILES="$OEM_FILES overlay/OneOSPixelCorners.apk" &&
+            echo "Screen corners at this phone's radius ($CORNERS_APK)"
     fi
 fi
 # Quick settings on a tablet-width panel: the split (two column) shade in
@@ -3460,10 +4475,41 @@ fi
 # the same points scaled to its panel (the Fold's put the slider's top at two thirds of its normal maximum).
 BR_APK=OneOSBrightnessRange.apk
 BR_BM=$(grep 'DisplayDeviceInfo{' "$STAGE/display_modes_host.log" 2>/dev/null | sed -n 's/.*brightnessMaximum \([0-9.]*\).*/\1/p' | head -n 1)
-if [ -f "$STAGE/OneOSBrightnessRange34.apk" ] && awk -v m="$BR_BM" 'BEGIN { exit !(m + 0 >= 1.5 && m + 0 < 4.2) }'; then
+if [ "$TAB_S9_FE_HOST" = 1 ] && awk -v m="$BR_BM" 'BEGIN { exit !(m + 0 > 0 && m + 0 < 1.5) }'; then
+    # LCD panels (e.g. Galaxy Tab S9 FE: brightnessMaximum 1.176, max 300) map 0..1 across
+    # their full range already; the OLED range overlays would cap them to 19-30% brightness.
+    BR_APK=""
+elif [ -f "$STAGE/OneOSBrightnessRange34.apk" ] && awk -v m="$BR_BM" 'BEGIN { exit !(m + 0 >= 1.5 && m + 0 < 4.2) }'; then
     BR_APK=OneOSBrightnessRange34.apk
 fi
-if [ -f "$STAGE/$BR_APK" ] && [ -f "$GUEST_SYSTEM_EXT/framework/nt-telephony-common.jar" ] &&
+# 0.5.57: Evolution X's About > Model card shows this phone's own picture (SamDecryptor's, oneos_devpics.tar, the row
+# of oneos_devices.tsv guest_props takes the market name from) instead of the Xiaomi one it downloads for its build's
+# codename. Put in the guest's /data/local/tmp for the UI activator, which lays it over Settings (fabricated overlay).
+rm -f "$STAGE/data/local/tmp/oneos_devpic.png" "$STAGE/data/local/tmp/oneos_devpic.webp"
+if [ "${ONEOS_GUEST_MODEL_CARD:-1}" = 1 ] && grep -q '^ro.evolution.version=' "$GUEST_PRODUCT/etc/build.prop" 2>/dev/null &&
+   [ -f "$STAGE/oneos_devpics.tar" ] && [ -f "$STAGE/oneos_devices.tsv" ] && [ -d "$STAGE/data/local/tmp" ]; then
+    DPM=$(getprop ro.product.model | tr 'A-Z' 'a-z' | sed 's/^sm-//; s/-//g')
+    DPF=$("$BB" awk -F'\t' -v m="$DPM" '$1 != "" && index(m, $1) == 1 && length($1) > l { l = length($1); r = $3 } END { print r }' "$STAGE/oneos_devices.tsv")
+    case "$DPF" in
+        dev_[a-z0-9]*.png|dev_[a-z0-9]*.webp)
+            DPO="$STAGE/data/local/tmp/oneos_devpic.${DPF##*.}"
+            if "$BB" tar -xOf "$STAGE/oneos_devpics.tar" "$DPF" > "$DPO" 2>/dev/null && [ -s "$DPO" ]; then
+                chmod 644 "$DPO"
+                echo "Model card: picture $DPF for $DPM"
+            else
+                rm -f "$DPO"
+                echo "!!! Model card: $DPF not read from oneos_devpics.tar"
+            fi ;;
+        *) echo "Model card: no picture for $DPM" ;;
+    esac
+fi
+# 0.5.35, PixelOS too (owner, A36, 11-21: "Lowest brightness is still not very low"): it sets no float range, so the
+# framework took the old integer minimum 10/255 = 0.0354, about 33 nits on the A36 where One UI goes to 2.
+BR_PIXELOS=0
+grep -q '^ro.custom.version=PixelOS_' "$GUEST_PRODUCT/etc/build.prop" 2>/dev/null && BR_PIXELOS=1
+# 0.5.56: Evolution X the same (owner, A36: "lowest brightness isnt actually lowest ... just like PixelOS didnt").
+grep -q '^ro.evolution.version=' "$GUEST_PRODUCT/etc/build.prop" 2>/dev/null && BR_PIXELOS=1
+if [ -n "$BR_APK" ] && [ -f "$STAGE/$BR_APK" ] && { [ -f "$GUEST_SYSTEM_EXT/framework/nt-telephony-common.jar" ] || [ $BR_PIXELOS = 1 ]; } &&
    [ "${ONEOS_GUEST_BRIGHTNESS_RANGE:-1}" = 1 ]; then
     rm -f "$STAGE/oem/overlay/OneOSBrightnessRange.apk" "$STAGE/oem/overlay/OneOSBrightnessRange34.apk"
     mkdir -p "$STAGE/oem/overlay" &&
@@ -3560,7 +4606,12 @@ if [ "${ONEOS_GUEST_APP:-1}" = 1 ]; then
     cp "$STAGE/boot_status.sh" "$STAGE/data/oneos_bootui/boot_status.sh"
     chmod 644 "$STAGE/data/oneos_bootui/boot_status.sh"
     GUEST_APP_APK="$STAGE/OneOSGuest.apk"
-    [ ! -f "$STAGE/guest_manager.apk" ] || GUEST_APP_APK="$STAGE/guest_manager.apk"
+    # The 9.5 set's manager omits the OxygenOS-only Knox provider stub:
+    # Samsung's android package already owns that provider authority.
+    if ! grep -qx 'ro.build.PDA=S948BXXU6ZZKN' "$ROOTFS/system/build.prop" 2>/dev/null &&
+       [ -f "$STAGE/guest_manager.apk" ]; then
+        GUEST_APP_APK="$STAGE/guest_manager.apk"
+    fi
     # One integrated OneOS app in every guest, including when guest root is off.
     rm -f "$STAGE/oem/app/OneOSGuestRoot/GuestRoot.apk"
     if [ -f "$GUEST_APP_APK" ]; then
@@ -3619,6 +4670,14 @@ done
 # host) is left alone. The host's types come from its CIL files, so this
 # follows whatever policy the phone has. ONEOS_GUEST_SEAPP=0 keeps ColorOS's files.
 SEAPP_FILES="$GUEST_SYSTEM_EXT/etc/selinux/system_ext_seapp_contexts $GUEST_PRODUCT/etc/selinux/product_seapp_contexts"
+# One UI 9.5 on One UI 8 (oneui8test8 S22 cb7ed806): Android 17's plat_seapp_contexts puts apps that target
+# SDK 36 in new domains, platform_app_36 and priv_app_36 (minTargetSdkVersion=37 keeps platform_app and
+# priv_app). One UI 8's Android 16 policy has neither: every SDK 36 system app (live wallpaper, Samsung's
+# services, Google's verifier and partner setup, 93 aborts in 8 minutes) died in zygote's
+# selinux_android_setcontext ("Invalid argument") and setup could not go on. So with A17_ON_A16 the plat
+# file is rewritten too, and in every file a missing <type>_<number> becomes <type> when the policy has
+# that (commenting the rule out would drop those apps to the untrusted_app rules below it).
+[ "$A17_ON_A16" = 1 ] && SEAPP_FILES="$ROOTFS/system/etc/selinux/plat_seapp_contexts $SEAPP_FILES"
 for f in $SEAPP_FILES; do $BB umount -l "$f" 2>/dev/null; done
 if [ "${ONEOS_GUEST_SEAPP:-1}" = 1 ]; then
     HOST_TYPES="$STAGE/host_sepolicy_types.txt"
@@ -3646,20 +4705,26 @@ if [ "${ONEOS_GUEST_SEAPP:-1}" = 1 ]; then
                 BEGIN { while ((getline t < types) > 0) known[t] = 1 }
                 /^[ \t]*#/ || NF == 0 { print; next }
                 {
-                    bad = ""
-                    for (i = 1; i <= NF; i++)
+                    bad = ""; mapped = ""; line = ""
+                    for (i = 1; i <= NF; i++) {
                         if ($i ~ /^(domain|type)=/) {
-                            v = $i; sub(/^[a-z]*=/, "", v)
-                            if (!(v in known)) bad = bad " " v
+                            k = $i; sub(/=.*$/, "", k); v = $i; sub(/^[a-z]*=/, "", v)
+                            if (!(v in known)) {
+                                b = v; sub(/_[0-9]+$/, "", b)
+                                if (b != v && (b in known)) { $i = k "=" b; mapped = mapped " " v "->" b }
+                                else bad = bad " " v
+                            }
                         }
+                    }
                     if (bad != "") print "# OneOS: host policy lacks" bad ": " $0
+                    else if (mapped != "") { print "# OneOS: mapped" mapped; print }
                     else print
                 }' "$f" > "$out" || { echo "WARNING: could not rewrite $f; left as is"; continue; }
             chmod 644 "$out"
             $BB chcon u:object_r:seapp_contexts_file:s0 "$out" 2>/dev/null ||
                 $BB chcon u:object_r:system_file:s0 "$out" 2>/dev/null || true
             $BB mount --bind "$out" "$f" &&
-                echo "Bound $(basename "$f"): $(grep -c '^# OneOS: host policy lacks' "$out") rule(s) with types the host policy lacks commented out"
+                echo "Bound $(basename "$f"): $(grep -c '^# OneOS: host policy lacks' "$out") rule(s) with types the host policy lacks commented out, $(grep -c '^# OneOS: mapped' "$out") mapped to their base type"
             echo "    types missing: $(grep '^# OneOS: host policy lacks' "$out" | cut -d: -f2 | sed 's/^ host policy lacks //' | tr ' ' '\n' | sort -u | tr '\n' ' ')"
         done
     fi
@@ -3668,10 +4733,15 @@ fi
 # transaction codes (patches/pixel_camera_abi.py). Listed in guards.txt and
 # checked above, so a stage that has the jar binds the one the set was built
 # with or does not start.
-if [ -f "$STAGE/framework_patched.jar" ]; then
+if [ -f "$STAGE/$CAM_FW" ]; then
     $BB umount -l "$ROOTFS/system/framework/framework.jar" 2>/dev/null || true
-    $BB mount --bind "$STAGE/framework_patched.jar" "$ROOTFS/system/framework/framework.jar"
-    echo "Bound framework_patched.jar -> $ROOTFS/system/framework/framework.jar"
+    $BB mount --bind "$STAGE/$CAM_FW" "$ROOTFS/system/framework/framework.jar"
+    echo "Bound $CAM_FW -> $ROOTFS/system/framework/framework.jar"
+    # Experimental One UI 9.5 on One UI 8: the jar stays for its other patches (guest vold name gvld, Privacy
+    # Display and engmode off, guards.txt); its camera codes are One UI 9.0's, and nothing opens the camera
+    # with them in this session: the camera app is hidden below and guest_props.sh turns the guest's
+    # camera service off (config.disable_cameraservice).
+    [ "$A17_ON_A16" = 1 ] && [ "$A16_CAMERA" = 0 ] && echo "Experimental One UI 9.5 on One UI 8: framework_patched.jar bound for its vold, Privacy Display and engmode patches; its One UI 9.0 camera codes stay unused (camera off)"
 fi
 # telephony-common_patched.jar: the SMS service centre as an international
 # number (patches/guest_smsc_international.py; Samsung's radio answers it in
@@ -3688,14 +4758,39 @@ fi
 # (patches/pixel_camera_native.py); guards.txt lists them, checked above.
 # libsensorservice_patched.so (vivo OriginOS): One UI's light and hinge events as
 # scalars (make-overlays.sh; system_server aborted on the first one).
-for pair in libcamera_client_patched.so:libcamera_client.so libcameracompatbilityinfo_patched.so:libcameracompatbilityinfo.so \
+for pair in $CAM_CL:libcamera_client.so ${CAM_CI:+$CAM_CI:libcameracompatbilityinfo.so} \
             libsensorservice_patched.so:libsensorservice.so; do
+    # Experimental One UI 9.5 on One UI 8: these carry One UI 9.0's camera codes, never sent to One UI 8's cameraserver
+    # while the camera is off. 0.5.42: with the camera on (A16_CAMERA, framework_patched_oneui8.jar) they are bound:
+    # the native client's getCameraVendorTagDescriptor (11) and getCameraVendorTagCache (12) are One UI 8's numbers
+    # as well, and without them Samsung's CameraServiceWorker took system_server down at boot phase 600 ("Failure
+    # to set up global vendor tags", S22 Ultra a00336a3, 0.5.40: the image's library sent 9.5's 12 and 13).
+    if [ "$A17_ON_A16" = 1 ] && [ "$A16_CAMERA" = 0 ]; then
+        case "${pair%%:*}" in libcamera*)
+            [ -f "$STAGE/${pair%%:*}" ] && echo "Experimental One UI 9.5 on One UI 8: ${pair%%:*} not bound (One UI 9.0's camera codes; the camera is off)"
+            continue ;;
+        esac
+    fi
     if [ -f "$STAGE/${pair%%:*}" ]; then
         $BB umount -l "$ROOTFS/system/lib64/${pair#*:}" 2>/dev/null || true
         $BB mount --bind "$STAGE/${pair%%:*}" "$ROOTFS/system/lib64/${pair#*:}"
         echo "Bound ${pair%%:*} -> $ROOTFS/system/lib64/${pair#*:}"
     fi
 done
+# 0.5.45 (Tab S9 FE+ 0dbe56e0, ColorOS 17): the S Pen was a mouse pointer. Samsung's digitizer (sec_e-pen)
+# has no INPUT_PROP_DIRECT and One UI ships no .idc for it (One UI's own InputReader knows it); AOSP's
+# InputReader then makes it an indirect pointer (Touch Input Mapper mode POINTER, sources MOUSE | STYLUS).
+# An input device configuration in the guest's /data/system/devices/idc (searched after /system, /odm and
+# /vendor) makes it a direct pen on the built-in panel. One UI images keep Samsung's handling.
+PIDC=$STAGE/data/system/devices/idc/sec_e-pen.idc
+rm -f "$PIDC"
+if [ "$ONEUI95_IMAGE" != 1 ] && grep -q '^N: Name="sec_e-pen"$' /proc/bus/input/devices 2>/dev/null; then
+    mkdir -p "${PIDC%/*}" && chown 1000:1000 "$STAGE/data/system/devices" "${PIDC%/*}" &&
+        printf '# OneOS: the S Pen as a direct stylus on the built-in panel\ndevice.internal = 1\ntouch.deviceType = touchScreen\ntouch.orientationAware = 1\n' > "$PIDC" &&
+        chown 1000:1000 "$PIDC" && chmod 644 "$PIDC" &&
+        $BB chcon -R u:object_r:system_data_file:s0 "$STAGE/data/system/devices" 2>/dev/null
+    [ -f "$PIDC" ] && echo "S Pen: sec_e-pen.idc in the guest's /data/system/devices/idc (a direct pen, not a mouse pointer)"
+fi
 # Fingerprint and face unlock from One UI's own enrolments (0.5.18, owner: "if we cant give alternate fix for
 # fp/face we have to take from OneUI"; from vdcoolok's pull request #152 branch). Only the lists (names and ids)
 # are copied; the templates stay in the phone's secure hardware. The guest's services.jar never removes a
@@ -3704,6 +4799,36 @@ done
 # null", 3 touches acquired, none matched). ONEOS_GUEST_BIOMETRICS=1: on.
 # Only a set whose services.jar refuses removals copies the lists: a guest that lists One UI's fingerprints
 # without it would delete one from the phone when "Delete" is tapped. Every other set keeps its empty lists.
+# 0.5.56: the guest's own fingerprints (patches/guest_fp_own.py: a throwaway secure user, One UI's never touched), on
+# by default for a set whose services.jar carries it (guards.txt names the patch). ONEOS_GUEST_FP_OWN=0 turns it off:
+# the guest then borrows One UI's enrolments, as before. The flag lives in the guest's data, read by OneOSGuestFp.
+# 0.5.56 (owner, 12-01: "guest only ofcourse!!!!"): on every sensor, optical, ultrasonic and side-key alike, so the
+# fingerprint works in the guest the same way on every phone (proven on the A36's optical sensor; ultrasonic and
+# side-key untested). ONEOS_GUEST_FP_OWN=0 turns it off: the guest then borrows One UI's enrolments.
+FPO_FLAG="$STAGE/data/system/oneos_guest_fp_own"
+FPO_DEF=1
+if grep -q 'patches/guest_fp_own.py' "$STAGE/guards.txt" 2>/dev/null && [ "${ONEOS_GUEST_FP_OWN:-$FPO_DEF}" = 1 ]; then
+    if [ ! -f "$FPO_FLAG" ] && [ ! -L "$FPO_FLAG" ]; then
+        mkdir -p "$STAGE/data/system" && : > "$FPO_FLAG" && chown 1000:1000 "$FPO_FLAG" 2>/dev/null &&
+            chmod 644 "$FPO_FLAG" && $BB chcon u:object_r:system_data_file:s0 "$FPO_FLAG" 2>/dev/null
+    fi
+    echo "Guest biometrics: the guest enrols its own fingerprints (throwaway secure user; ONEOS_GUEST_FP_OWN=0: One UI's)"
+elif [ ! -L "$FPO_FLAG" ]; then
+    rm -f "$FPO_FLAG"
+fi
+# 0.5.56: Samsung Smart Switch has no use in a guest (owner: "always coming installed in guest OS ... Have to always
+# uninstall it"): its APK folder outlived an uninstall in the guest's /data/app and the package manager installed it
+# again at the next start. Removed before the guest boots; One UI's own copy is not touched.
+# ONEOS_GUEST_KEEP_SMART_SWITCH=1 keeps it.
+if [ "${ONEOS_GUEST_KEEP_SMART_SWITCH:-0}" != 1 ]; then
+    ssw=0
+    for d in "$STAGE"/data/app/*/com.sec.android.easyMover-* "$STAGE"/data/app/com.sec.android.easyMover-*; do
+        [ -d "$d" ] && [ ! -L "$d" ] || continue
+        rm -rf "$d" && ssw=$((ssw + 1))
+        rmdir "${d%/*}" 2>/dev/null
+    done
+    [ $ssw -gt 0 ] && echo "Smart Switch: removed from the guest ($ssw APK folder(s); ONEOS_GUEST_KEEP_SMART_SWITCH=1 keeps it)"
+fi
 if [ "${ONEOS_GUEST_BIOMETRICS:-1}" = 1 ] && grep -q '^# biometric-remove guard' "$STAGE/guards.txt" 2>/dev/null; then
     # ColorOS can only use the biometrics the phone's TEE already holds. Enrolling
     # inside the guest needs a HardwareAuthToken, and the guest has no gatekeeper
@@ -3718,37 +4843,56 @@ if [ "${ONEOS_GUEST_BIOMETRICS:-1}" = 1 ] && grep -q '^# biometric-remove guard'
     # removed in One UI is removed here.
     BIO_DST=$STAGE/data/system/users/0
     mkdir -p "$BIO_DST" || true
-    rm -f "$BIO_DST"/settings_fingerprint*.xml "$BIO_DST/settings_fingerprint.xml" "$BIO_DST/settings_fingerprint_0.xml" \
-        "$BIO_DST/settings_face.xml" "$BIO_DST/face_enrolled_position_0.xml"
+    # 0.5.56: a guest that enrols its own fingerprints (ONEOS_GUEST_FP_OWN, patches/guest_fp_own.py: templates under
+    # the throwaway secure user 90) keeps its own list. Replacing it with One UI's at every start erased the guest's
+    # enrolment from its Settings (owner, A36 Evolution X: "there is no fingerprint saved" after an update + switch).
     bio=0
-    for f in /data/system/users/0/settings_fingerprint*.xml; do
-        [ -f "$f" ] || continue
-        out=${f##*/}
-        rm -f "$BIO_DST/$out"
-        cp -f "$f" "$BIO_DST/$out" &&
-            chown -h 1000:1000 "$BIO_DST/$out" 2>/dev/null &&
-            chmod 644 "$BIO_DST/$out" 2>/dev/null &&
-            $BB chcon -h u:object_r:system_data_file:s0 "$BIO_DST/$out" 2>/dev/null
-        bio=$((bio + 1))
-    done
-    # The legacy name: sensor 0's file when One UI writes the numbered name, else
-    # the phone's own legacy file when it does not.
-    if [ -f /data/system/users/0/settings_fingerprint_0.xml ]; then
-        rm -f "$BIO_DST/settings_fingerprint.xml"
-        cp -f /data/system/users/0/settings_fingerprint_0.xml "$BIO_DST/settings_fingerprint.xml" &&
-            chown -h 1000:1000 "$BIO_DST/settings_fingerprint.xml" 2>/dev/null &&
-            chmod 644 "$BIO_DST/settings_fingerprint.xml" 2>/dev/null &&
-            $BB chcon -h u:object_r:system_data_file:s0 "$BIO_DST/settings_fingerprint.xml" 2>/dev/null &&
+    if [ -f "$STAGE/data/system/oneos_guest_fp_own" ] && [ ! -L "$STAGE/data/system/oneos_guest_fp_own" ]; then
+        echo "Guest biometrics: the guest's own fingerprints kept (ONEOS_GUEST_FP_OWN; One UI's list not carried)"
+    else
+        rm -f "$BIO_DST"/settings_fingerprint*.xml
+        bio=0
+        for f in /data/system/users/0/settings_fingerprint*.xml; do
+            [ -f "$f" ] || continue
+            out=${f##*/}
+            rm -f "$BIO_DST/$out" && cp -f "$f" "$BIO_DST/$out" &&
+                chown 1000:1000 "$BIO_DST/$out" 2>/dev/null &&
+                chmod 644 "$BIO_DST/$out" 2>/dev/null &&
+                $BB chcon -h u:object_r:system_data_file:s0 "$BIO_DST/$out" 2>/dev/null
             bio=$((bio + 1))
-    elif [ -f /data/system/users/0/settings_fingerprint.xml ] && [ ! -f "$BIO_DST/settings_fingerprint_0.xml" ]; then
-        rm -f "$BIO_DST/settings_fingerprint_0.xml"
-        cp -f /data/system/users/0/settings_fingerprint.xml "$BIO_DST/settings_fingerprint_0.xml" &&
-            chown -h 1000:1000 "$BIO_DST/settings_fingerprint_0.xml" 2>/dev/null &&
-            chmod 644 "$BIO_DST/settings_fingerprint_0.xml" 2>/dev/null &&
-            $BB chcon -h u:object_r:system_data_file:s0 "$BIO_DST/settings_fingerprint_0.xml" 2>/dev/null &&
-            bio=$((bio + 1))
+        done
+        # The legacy name: sensor 0's file when One UI writes the numbered name, else
+        # the phone's own legacy file when it does not.
+        if [ -f /data/system/users/0/settings_fingerprint_0.xml ]; then
+            rm -f "$BIO_DST/settings_fingerprint.xml" &&
+                cp -f /data/system/users/0/settings_fingerprint_0.xml "$BIO_DST/settings_fingerprint.xml" &&
+                chown 1000:1000 "$BIO_DST/settings_fingerprint.xml" 2>/dev/null &&
+                chmod 644 "$BIO_DST/settings_fingerprint.xml" 2>/dev/null &&
+                $BB chcon -h u:object_r:system_data_file:s0 "$BIO_DST/settings_fingerprint.xml" 2>/dev/null &&
+                bio=$((bio + 1))
+        elif [ -f /data/system/users/0/settings_fingerprint.xml ] && [ ! -f "$BIO_DST/settings_fingerprint_0.xml" ]; then
+            rm -f "$BIO_DST/settings_fingerprint_0.xml" &&
+                cp -f /data/system/users/0/settings_fingerprint.xml "$BIO_DST/settings_fingerprint_0.xml" &&
+                chown 1000:1000 "$BIO_DST/settings_fingerprint_0.xml" 2>/dev/null &&
+                chmod 644 "$BIO_DST/settings_fingerprint_0.xml" 2>/dev/null &&
+                $BB chcon -h u:object_r:system_data_file:s0 "$BIO_DST/settings_fingerprint_0.xml" 2>/dev/null &&
+                bio=$((bio + 1))
+        fi
     fi
+    # 0.5.35: a system with its own camera face unlock (PixelOS's ParanoidSense, co.aospa.sense: its faces are in its
+    # own app data, not the phone's secure hardware) keeps its own face list; One UI's would be the wrong faces, and the
+    # removal below deleted the guest's list at every start (owner, A36 PixelOS: face unlock set up, gone after a return
+    # to One UI, the face data itself still in app_faceunlock_data).
+    FACE_OWN=0
+    # 0.5.56: Evolution X ships the same ParanoidSense (co.aospa.sense) as priv-app/FaceUnlock; its face list was
+    # deleted at every start the same way (owner, A36: "Face works. But it will remain saved after a reboot?").
+    for d in "$ROOTFS"/system/system_ext/priv-app/ParanoidSense "$ROOTFS"/system_ext/priv-app/ParanoidSense "$ROOTFS"/system/product/priv-app/ParanoidSense \
+             "$ROOTFS"/system/system_ext/priv-app/FaceUnlock "$ROOTFS"/system_ext/priv-app/FaceUnlock "$ROOTFS"/system/product/priv-app/FaceUnlock; do
+        [ -d "$d" ] && FACE_OWN=1
+    done
+    [ $FACE_OWN = 1 ] && echo "Guest biometrics: the system's own face unlock (ParanoidSense) keeps its face list"
     for f in settings_face.xml face_enrolled_position_0.xml; do
+        [ $FACE_OWN = 1 ] && continue
         rm -f "$BIO_DST/$f"
         if [ -f "/data/system/users/0/$f" ]; then
             cp -f "/data/system/users/0/$f" "$BIO_DST/$f" &&
@@ -3767,6 +4911,12 @@ if [ "${ONEOS_GUEST_BIOMETRICS:-1}" = 1 ] && grep -q '^# biometric-remove guard'
     ULINE=$(grep 'type INTERNAL' "$STAGE/display_host.txt" 2>/dev/null | grep 'FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY' | head -n 1)
     UWH=$(printf '%s\n' "$ULINE" | sed -n 's/.*physicalDisplayWidth=\([0-9]*\) physicalDisplayHeight=\([0-9]*\).*/\1 \2/p')
     UDPI=$(printf '%s\n' "$ULINE" | sed -n 's/.*density [0-9]*, \([0-9.]*\) x [0-9.]* dpi.*/\1/p')
+    # 0.5.32: the panel's own density, the dpi of its widest mode in One UI's SurfaceFlinger (display_modes_host.log),
+    # as the HyperOS glyph has it (guest_props.sh). The display line's dpi is the running mode's: a QHD panel at its
+    # default FHD+ (S24+, S25+: 386 for 515) put every guest's sensor circle a quarter of its height too low.
+    UPPI=$(awk 'match($0, /resolution=[0-9]+x[0-9]+/) { split(substr($0, RSTART + 11, RLENGTH - 11), a, "x"); if (a[1] + 0 <= w) next;
+            w = a[1] + 0; if (match($0, /dpi=[0-9.]+/)) d = substr($0, RSTART + 4, RLENGTH - 4) + 0 } END { if (w && d >= 100) print d }' "$STAGE/display_modes_host.log" 2>/dev/null)
+    [ -n "$UPPI" ] && UDPI=$UPPI
     UGEO=''; [ -n "$UWH" ] && [ -n "$UDPI" ] && UGEO="$UWH $UDPI"
     # The guest's /data/system (BIO_DST is its users/0: one level up was users/, where OneOSUdfps never looked).
     UFILE=$STAGE/data/system/oneos_udfps
@@ -3848,6 +4998,242 @@ if [ "${ONEOS_GUEST_BT_BQR_PATCH:-1}" = 1 ] && [ -f "$BTJ" ] && [ ! -L "$BTJ" ] 
         $BB mount --bind "$BTP" "$BTJ" && echo "Bound libbluetooth_jni_patched.so -> $BTJ (no BQR vendor-event callback)"
     fi
 fi
+# Video thumbnail black-frame fix on non-Qualcomm ANGLE GPUs (e.g. Exynos Xclipse 940):
+# ColorOS/AOSP renderfright (statically linked into libstagefright_framecapture_utils.so)
+# emits "precision mediump sampler3D;" inside a GLSL ES 1.00 fragment shader (no #version
+# 300 es). Adreno ignores it, while ANGLE strictly fails shader compilation ("'sampler3D' :
+# Illegal use of reserved word", GL error 0x0501) and FrameDecoder returns a solid-black
+# frame 0 for screen recordings and camera video thumbnails. Replace the exact 28-byte
+# ASCII declaration in the guest library's .rodata with 28 spaces (same byte length, valid
+# GLSL whitespace) and bind-mount over the guest file. Host One UI is untouched.
+# ONEOS_GUEST_RENDERFRIGHT_PATCH=0: off.
+if [ "${ONEOS_GUEST_RENDERFRIGHT_PATCH:-1}" = 1 ] && [ "$(getprop ro.soc.manufacturer)" != QTI ]; then
+    RF_GREP=/system/bin/grep
+    [ -x "$RF_GREP" ] || RF_GREP=$(command -v grep 2>/dev/null || true)
+    RF_OLD_HEX=707265636973696f6e206d656469756d702073616d706c657233443b
+    RF_NEW_HEX=20202020202020202020202020202020202020202020202020202020
+    RF_SEEN=" "
+    RF_BOUND=0
+    for rdir_spec in \
+        "sys64:$ROOTFS/system/lib64" \
+        "sys32:$ROOTFS/system/lib" \
+        "ext64:$GUEST_SYSTEM_EXT/lib64"; do
+        rtag=${rdir_spec%%:*}
+        rdir=${rdir_spec#*:}
+        [ -d "$rdir" ] || continue
+        for rlib in \
+            "$rdir/libstagefright_framecapture_utils.so" \
+            "$rdir/libstagefright.so" \
+            "$rdir/libstagefright_renderfright.so" \
+            "$rdir/librenderfright.so" \
+            "$rdir/libmediaplayerservice.so" \
+            "$rdir"/lib*framecapture*.so \
+            "$rdir"/lib*renderfright*.so; do
+            [ -f "$rlib" ] && [ ! -L "$rlib" ] || continue
+            case "$RF_SEEN" in *" $rlib "*) continue ;; esac
+            RF_SEEN="$RF_SEEN$rlib "
+            if $BB awk -v m="$rlib" '$5 == m { f = 1 } END { exit !f }' /proc/self/mountinfo 2>/dev/null; then
+                $BB umount -l "$rlib" 2>/dev/null || true
+            fi
+            rbase=${rlib##*/}
+            RFP="$STAGE/rf_patch_${rtag}_${rbase}"
+            RFM="$RFP.src"
+            RF_SRC_SHA=$($BB sha256sum "$rlib" 2>/dev/null | $BB cut -c1-64)
+            [ -n "$RF_SRC_SHA" ] || continue
+            RF_HOW=""
+            if [ -f "$RFP" ] && [ -f "$RFM" ]; then
+                read -r RF_C_SRC RF_C_PAT < "$RFM" 2>/dev/null || true
+                if [ "$RF_C_SRC" = "$RF_SRC_SHA" ] && [ -n "$RF_C_PAT" ] &&
+                   [ "$($BB sha256sum "$RFP" 2>/dev/null | $BB cut -c1-64)" = "$RF_C_PAT" ]; then
+                    RF_HOW="cached"
+                fi
+            fi
+            if [ -z "$RF_HOW" ]; then
+                $BB tr '\000' '\012' < "$rlib" | $BB grep -qF "precision mediump sampler3D;" || continue
+                RFO=""
+                if [ -n "$RF_GREP" ]; then
+                    RFO=$({
+                        LC_ALL=C "$RF_GREP" -aobF "precision mediump sampler3D;" "$rlib" 2>/dev/null
+                        $BB tr '\000' '\012' < "$rlib" | LC_ALL=C "$RF_GREP" -aobF "precision mediump sampler3D;" 2>/dev/null
+                    } | $BB cut -d: -f1 | $BB grep -E '^[0-9]+$' | $BB sort -un)
+                fi
+                if [ -z "$RFO" ]; then
+                    echo "renderfright sampler3D patch: matched $rlib but found no byte offsets; skipped"
+                    continue
+                fi
+                RF_ORIG_SZ=$($BB stat -c %s "$rlib" 2>/dev/null || $BB wc -c < "$rlib" | $BB tr -d ' ')
+                rm -f "$RFP.tmp"
+                if ! cp -f "$rlib" "$RFP.tmp"; then
+                    echo "renderfright sampler3D patch: failed to copy $rlib"
+                    continue
+                fi
+                RF_OK=1
+                RF_N=0
+                for roff in $RFO; do
+                    if [ "$($BB dd if="$RFP.tmp" bs=1 skip="$roff" count=28 2>/dev/null | $BB od -An -tx1 | $BB tr -d ' \n')" != "$RF_OLD_HEX" ]; then
+                        RF_OK=0
+                        break
+                    fi
+                    $BB printf '                            ' | $BB dd of="$RFP.tmp" bs=1 seek="$roff" count=28 conv=notrunc 2>/dev/null || { RF_OK=0; break; }
+                    if [ "$($BB dd if="$RFP.tmp" bs=1 skip="$roff" count=28 2>/dev/null | $BB od -An -tx1 | $BB tr -d ' \n')" != "$RF_NEW_HEX" ]; then
+                        RF_OK=0
+                        break
+                    fi
+                    RF_N=$((RF_N + 1))
+                done
+                RF_NEW_SZ=$($BB stat -c %s "$RFP.tmp" 2>/dev/null || $BB wc -c < "$RFP.tmp" | $BB tr -d ' ')
+                if [ "$RF_OK" = 1 ] && [ "$RF_N" -gt 0 ] && [ "$RF_NEW_SZ" = "$RF_ORIG_SZ" ] &&
+                   ! { $BB tr '\000' '\012' < "$RFP.tmp" | $BB grep -qF "precision mediump sampler3D;"; }; then
+                    RF_PAT_SHA=$($BB sha256sum "$RFP.tmp" 2>/dev/null | $BB cut -c1-64)
+                    if [ -n "$RF_PAT_SHA" ] && mv -f "$RFP.tmp" "$RFP"; then
+                        printf '%s %s\n' "$RF_SRC_SHA" "$RF_PAT_SHA" > "$RFM"
+                        RF_HOW="patched $RF_N occurrence(s)"
+                    else
+                        rm -f "$RFP.tmp"
+                        echo "renderfright sampler3D patch: failed to finalize $RFP"
+                        continue
+                    fi
+                else
+                    rm -f "$RFP.tmp"
+                    echo "renderfright sampler3D patch: verification failed for $rlib (ok=$RF_OK n=$RF_N sz=$RF_NEW_SZ/$RF_ORIG_SZ); original kept"
+                    continue
+                fi
+            fi
+            chmod 644 "$RFP"
+            $BB chcon u:object_r:system_lib_file:s0 "$RFP" 2>/dev/null || true
+            if $BB mount --bind "$RFP" "$rlib"; then
+                RF_BOUND=$((RF_BOUND + 1))
+                echo "Bound ${RFP##*/} -> $rlib (renderfright GLSL ES 1.00 sampler3D fix, $RF_HOW)"
+            fi
+        done
+    done
+    [ "$RF_BOUND" -gt 0 ] || echo "renderfright sampler3D patch: no matching library found in guest (nothing patched)"
+fi
+# Samsung SoundBoosterPlus + One UI audio pipeline fix on ColorOS guest (S24 FE / Samsung vendor soundfx):
+# 1) In /vendor/lib64/soundfx/libsamsungSoundbooster_plus.so, SB_init sets ctx->state = 2 while
+#    SB_command(EFFECT_CMD_ENABLE) rejects ctx->state != 1 with -38 (-ENOSYS). Treat -38 as 0 in
+#    EffectModule::start_l and updateState so SoundBoosterPlus becomes ACTIVE (003).
+# 2) Match One UI's exact session-0 order (DAX3_S -> SoundBoosterPlus -> SoundAlive) in
+#    EffectChain::getInsertPosition_l, feed full-scale 0 dBFS audio + real stream volume into
+#    EffectChain::process_l/setVolume_l, pass real stream volume (not 1.0) to VOLUME_IND effects
+#    before SoundAlive on session 0 (0x0ebca0), and apply ONLY the residual volume returned by
+#    setVolume_l after process_l (eliminates V^2 double-attenuation when SoundAlive VOLUME_CTRL returns 1.0).
+# 3) Allow session-0 effect attachment to every speaker MIXER output (PRIMARY/DEEP_BUFFER/FAST via
+#    priority=0x5100xxxx in createEffect), skip cross-thread session-0 dup denial (0x082720), and route
+#    FAST tracks through NormalMixer -> EffectChain when session-0 EffectChain is active on that thread.
+# 4) Track AudioFlinger::setMode in g_audio_mode (0x07b008 -> 0x260e00) and bypass session-0 effects
+#    cleanly in EffectChain::process_l (0x0e3f08 -> 0x1fa0ac) during IN_CALL (2) / IN_COMMUNICATION (3)
+#    or on AUDIO_DEVICE_OUT_EARPIECE (0x1), since libswdap.so maps EARPIECE to SPEAKER and boosts calls.
+# 5) Hold last non-zero stream volume across pause/tail/idle cycles (0x1f9de0 -> 0x1fa120) instead of
+#    calling EffectChain::setVolume_l(0, 0), preventing Dolby DAX3_S pregain=-130 dB (+65 dB) pause spikes,
+#    SoundBoosterPlus mid-tail SB_reset clicks, and SoundAlive buffer reset / unattenuated tail.
+# Guest libaudioflinger.so only; host /vendor untouched. Hash-pinned before and after. ONEOS_GUEST_SOUNDBOOSTER_PATCH=0: off.
+AFJ="$ROOTFS/system/lib64/libaudioflinger.so"
+AFJ_OLD=754a3a034c465137f4bf32470c87a65ed329b5f56915bab12464b48b7dfe74f6
+AFJ_NEW=456be3275bebeab5016931a6083b115e7af79077c2da09edfa114d4c25ea6985
+if [ "${ONEOS_GUEST_SOUNDBOOSTER_PATCH:-1}" = 1 ] && [ -f /vendor/lib64/soundfx/libsamsungSoundbooster_plus.so ] &&
+   [ -f "$AFJ" ] && [ ! -L "$AFJ" ] && [ ! -L "$ROOTFS/system/lib64" ]; then
+    if $BB awk -v m="$AFJ" '$5 == m { f = 1 } END { exit !f }' /proc/self/mountinfo 2>/dev/null; then
+        $BB umount -l "$AFJ" 2>/dev/null || true
+    fi
+    if [ "$($BB sha256sum "$AFJ" 2>/dev/null | $BB cut -c1-64)" = "$AFJ_OLD" ]; then
+        AFP="$STAGE/libaudioflinger_sb_patched.so"
+        if [ "$($BB sha256sum "$AFP" 2>/dev/null | $BB cut -c1-64)" != "$AFJ_NEW" ]; then
+            rm -f "$AFP.tmp"
+            cp -f "$AFJ" "$AFP.tmp" &&
+                $BB printf '\134\241\030\000\000\000\000\000\134\241\030\000\000\000\000\000' | $BB dd of="$AFP.tmp" bs=1 seek=208 count=16 conv=notrunc 2>/dev/null &&
+                $BB printf '\020\016\000\000\000\000\000\000' | $BB dd of="$AFP.tmp" bs=1 seek=328 count=8 conv=notrunc 2>/dev/null &&
+                $BB printf '\011\262\004\224' | $BB dd of="$AFP.tmp" bs=1 seek=840668 count=4 conv=notrunc 2>/dev/null &&
+                $BB printf '\237\256\004\224' | $BB dd of="$AFP.tmp" bs=1 seek=844180 count=4 conv=notrunc 2>/dev/null &&
+                $BB printf '\250\305\002\224' | $BB dd of="$AFP.tmp" bs=1 seek=1344896 count=4 conv=notrunc 2>/dev/null &&
+                $BB printf '\112\225\002\224' | $BB dd of="$AFP.tmp" bs=1 seek=1394496 count=4 conv=notrunc 2>/dev/null &&
+                $BB printf '\163\246\002\224' | $BB dd of="$AFP.tmp" bs=1 seek=1377052 count=4 conv=notrunc 2>/dev/null &&
+                $BB printf '\063\270\002\224' | $BB dd of="$AFP.tmp" bs=1 seek=1358944 count=4 conv=notrunc 2>/dev/null &&
+                $BB printf '\151\130\004\224' | $BB dd of="$AFP.tmp" bs=1 seek=933640 count=4 conv=notrunc 2>/dev/null &&
+                $BB printf '\025\127\004\224' | $BB dd of="$AFP.tmp" bs=1 seek=934584 count=4 conv=notrunc 2>/dev/null &&
+                $BB printf '\051\071\004\224' | $BB dd of="$AFP.tmp" bs=1 seek=965348 count=4 conv=notrunc 2>/dev/null &&
+                $BB printf '\012\066\004\224' | $BB dd of="$AFP.tmp" bs=1 seek=968572 count=4 conv=notrunc 2>/dev/null &&
+                $BB printf '\344\065\004\224' | $BB dd of="$AFP.tmp" bs=1 seek=968780 count=4 conv=notrunc 2>/dev/null &&
+                $BB printf '\007\342\005\224' | $BB dd of="$AFP.tmp" bs=1 seek=530420 count=4 conv=notrunc 2>/dev/null &&
+                $BB printf '\270\137\003\224' | $BB dd of="$AFP.tmp" bs=1 seek=1188184 count=4 conv=notrunc 2>/dev/null &&
+                $BB printf '\366\070\004\224' | $BB dd of="$AFP.tmp" bs=1 seek=965792 count=4 conv=notrunc 2>/dev/null &&
+                $BB printf '\133\336\005\224' | $BB dd of="$AFP.tmp" bs=1 seek=534304 count=4 conv=notrunc 2>/dev/null &&
+                $BB printf '\045\374\005\224' | $BB dd of="$AFP.tmp" bs=1 seek=503816 count=4 conv=notrunc 2>/dev/null &&
+                {
+                    $BB printf '\037\230\000\061\340\003\200\032\037\000\000\161\300\003\137\326\037\230\000\061\340\003\200\032\010\000\010\052\300\003\137\326\050\003\000\360\010\001\064\221\011\001\200\122\012\001\100\371\137\001\033\353\240\000\000\124\010\201\000\221\051\005\000\161'
+                    $BB printf '\141\377\377\124\007\000\000\024\037\021\000\271\152\207\117\371\153\203\117\371\137\001\013\353\101\000\000\124\037\005\000\371\150\207\117\371\300\003\137\326\151\153\145\271\077\025\000\161\201\003\000\124\051\003\000\360\051\001\064\221\012\001\200\122'
+                    $BB printf '\014\000\200\322\053\001\100\371\177\001\033\353\200\001\000\124\153\000\000\265\114\000\000\265\354\003\011\252\051\201\000\221\112\005\000\161\001\377\377\124\314\001\000\264\351\003\014\252\073\001\000\371\077\005\000\371\077\021\000\271\053\005\100\371'
+                    $BB printf '\177\001\000\353\300\000\000\124\040\005\000\371\077\025\000\271\013\000\200\022\053\031\000\271\077\035\000\271\300\003\137\326\360\003\010\252\000\002\037\326\001\011\051\036\050\003\000\360\010\001\064\221\011\001\200\122\012\001\100\371\137\001\033\353'
+                    $BB printf '\240\000\000\124\010\201\000\221\051\005\000\161\141\377\377\124\300\003\137\326\012\005\100\371\212\000\000\264\003\021\100\275\143\150\041\036\003\021\000\275\300\003\137\326\010\011\057\036\051\003\000\360\051\001\064\221\012\001\200\122\053\001\100\371'
+                    $BB printf '\177\001\033\353\240\000\000\124\051\201\000\221\112\005\000\161\141\377\377\124\300\003\137\326\053\005\100\371\213\000\000\264\040\021\100\275\000\150\050\036\040\021\000\275\300\003\137\326\150\142\100\271\210\014\000\065\173\014\000\264\050\003\000\360'
+                    $BB printf '\010\001\064\221\011\001\200\122\012\005\100\371\137\001\023\353\240\000\000\124\010\201\000\221\051\005\000\161\141\377\377\124\131\000\000\024\011\001\100\371\351\012\000\264\052\151\145\271\137\025\000\161\201\012\000\124\052\255\122\371\112\012\000\264'
+                    $BB printf '\053\215\122\371\013\012\000\264\177\021\100\361\310\011\000\124\054\165\102\271\214\011\000\064\237\041\000\161\110\011\000\124\320\000\000\024\341\003\047\036\000\150\041\036\002\020\056\036\000\170\042\036\015\160\251\122\243\001\047\036\003\010\043\036'
+                    $BB printf '\155\000\041\036\016\040\240\122\277\001\016\153\315\201\215\032\016\031\100\271\337\005\000\061\057\000\200\122\343\001\237\032\015\031\000\271\377\003\001\321\375\173\000\251\350\047\001\251\340\043\000\275\355\047\000\271\355\053\000\271\355\057\000\271'
+                    $BB printf '\340\003\023\252\341\243\000\221\342\263\000\221\113\306\373\227\340\043\100\275\355\047\100\271\356\077\105\051\350\047\101\251\375\173\100\251\377\003\001\221\337\001\017\153\316\041\217\032\001\025\100\275\001\150\041\036\000\025\000\275\037\035\000\271'
+                    $BB printf '\357\342\226\122\057\032\247\162\342\001\047\036\040\040\042\036\253\003\000\124\117\056\237\122\357\357\247\162\342\001\047\036\040\040\042\036\012\003\000\124\052\255\122\371\053\215\122\371\054\165\102\271\002\020\056\036\102\030\041\036\153\175\254\233'
+                    $BB printf '\103\001\100\275\143\010\042\036\103\105\000\274\153\005\000\361\201\377\377\124\337\001\015\153\100\001\000\124\017\340\237\122\357\037\240\162\337\001\017\153\342\000\000\124\316\000\000\064\301\001\043\036\017\160\246\122\342\001\047\036\041\010\042\036'
+                    $BB printf '\001\035\000\275\165\066\100\371\300\003\137\326\150\142\100\271\210\003\000\065\050\003\000\360\010\001\064\221\011\001\200\122\012\005\100\371\137\001\023\353\240\000\000\124\010\201\000\221\051\005\000\161\141\377\377\124\022\000\000\024\000\035\100\275'
+                    $BB printf '\010\040\040\036\355\001\000\124\037\035\000\271\011\001\100\371\211\001\000\264\052\255\122\371\112\001\000\264\053\215\122\371\054\165\102\271\153\175\254\233\313\000\000\264\101\001\100\275\041\010\040\036\101\105\000\274\153\005\000\361\201\377\377\124'
+                    $BB printf '\364\117\106\251\300\003\137\326\213\142\100\271\213\000\000\065\353\063\104\051\254\057\074\051\300\003\137\326\267\137\074\051\300\003\137\326\050\011\035\022\212\142\100\271\152\001\000\065\014\102\073\325\053\005\033\022\177\001\001\161\141\000\000\124'
+                    $BB printf '\010\002\200\122\004\000\000\024\037\101\000\161\101\000\000\124\010\000\200\122\014\102\033\325\300\003\137\326\353\003\010\052\010\011\035\022\212\142\100\271\052\001\000\065\153\005\033\022\177\001\001\161\141\000\000\124\010\002\200\122\300\003\137\326'
+                    $BB printf '\037\101\000\161\101\000\000\124\010\000\200\122\300\003\137\326\240\276\100\271\000\001\000\065\366\000\000\065\350\176\020\123\011\040\212\122\037\001\011\153\141\000\000\124\340\076\000\022\367\003\037\052\300\003\137\326\150\072\150\271\310\001\000\064'
+                    $BB printf '\151\202\117\371\152\206\117\371\077\001\012\353\100\001\000\124\053\205\100\370\253\377\377\264\154\141\100\271\154\377\377\065\154\045\100\371\153\051\100\371\237\001\013\353\340\376\377\124\350\003\037\052\300\003\137\326\213\000\000\124\210\142\100\271'
+                    $BB printf '\110\000\000\064\015\307\373\027\300\003\137\326\166\000\000\064\100\000\000\066\120\045\372\027\300\003\137\326\050\003\000\320\023\001\016\271\373\007\000\271\300\003\137\326\150\142\100\271\150\003\000\065\133\003\000\264\050\003\000\320\011\001\116\271'
+                    $BB printf '\051\011\000\121\077\005\000\161\151\002\000\124\010\001\064\221\011\001\200\122\012\005\100\371\137\001\023\353\240\000\000\124\010\201\000\221\051\005\000\161\141\377\377\124\041\377\377\027\011\001\100\371\111\001\000\264\052\111\101\371\053\115\101\371'
+                    $BB printf '\137\001\013\353\300\000\000\124\114\011\100\271\237\005\000\161\141\000\000\124\364\117\106\251\151\250\373\027\025\377\377\027\000\021\100\275\341\003\047\036\000\150\041\036\002\020\056\036\000\170\042\036\355\342\226\122\055\032\247\162\243\001\047\036'
+                    $BB printf '\000\040\043\036\212\345\377\124\000\025\100\275\000\040\043\036\052\345\377\124\037\035\000\271\153\377\377\027'
+                } | $BB dd of="$AFP.tmp" bs=1 seek=2071552 count=1372 conv=notrunc 2>/dev/null &&
+                [ "$($BB sha256sum "$AFP.tmp" 2>/dev/null | $BB cut -c1-64)" = "$AFJ_NEW" ] && mv -f "$AFP.tmp" "$AFP" ||
+                { rm -f "$AFP.tmp"; echo "SoundBoosterPlus AudioFlinger patch: not made (hash after the change did not match); the image's own library stays"; }
+        fi
+        if [ "$($BB sha256sum "$AFP" 2>/dev/null | $BB cut -c1-64)" = "$AFJ_NEW" ]; then
+            chmod 644 "$AFP"
+            $BB chcon u:object_r:system_lib_file:s0 "$AFP" 2>/dev/null || true
+            $BB mount --bind "$AFP" "$AFJ" && echo "Bound libaudioflinger_sb_patched.so -> $AFJ (SoundBoosterPlus ENOSYS + OneUI pipeline + multi-output)"
+        fi
+    fi
+fi
+# One UI 9.5's audio HAL client (libaudiohal@aidl.so, StreamHalAidl::getBufferSize) divides the primary
+# module's stream buffer by 8 unless the HAL answers its l_uhq_buffer_scaling parameter with 0, an answer
+# only One UI 9.5's own audio HALs give. On a phone whose AIDL audio HAL is older every output got an
+# eighth of the HAL's buffer: Exynos A56, A57 and S26 FE sessions had a 120-frame primary and a 24-frame
+# fast output (0.5 ms mix periods) where every other system on the same phones has 960 and 192, and the
+# fast mixer underran thousands of times (S26 FE 4bb06b8c: 10799 underruns, 38579 overruns; A57
+# 2ba7dba7: 1280): crackling sound. The session binds a copy without the division (one instruction,
+# lsr #3 at 0x15bd18 -> nop), made here from the image's file only (sha256 pinned before and after); a
+# phone already on One UI 9.5 keeps the image's. ONEOS_GUEST_AUDIO_BUFFER_SCALING=1 leaves it alone.
+# 0.5.43: never `service list` here (0.5.39-0.5.42 did): it asks every service for its interface, One UI's
+# surfaceflinger is frozen behind the gap splash at this point, so it never returned and the switch hung on
+# the OneOS logo before the guest started (S22 Exynos ee0596c2, S23 FE 6110a679: the log ends at the
+# renderfright line; the same hang as 0.4.11, guest_props.sh). Only a servicemanager lookup, with a timeout.
+AHL="$ROOTFS/system/lib64/libaudiohal@aidl.so"
+AHS="$STAGE/libaudiohal_aidl.session.so"
+rm -f "$AHS"
+HOST_ONEUI=$(getprop ro.build.version.oneui); case "$HOST_ONEUI" in ''|*[!0-9]*) HOST_ONEUI=0 ;; esac
+if [ -f "$AHL" ] && [ ! -L "$AHL" ] && [ "${ONEOS_GUEST_AUDIO_BUFFER_SCALING:-0}" != 1 ] &&
+   grep -q '^ro.build.version.oneui=' "$ROOTFS/system/build.prop" 2>/dev/null &&
+   [ "$HOST_ONEUI" -lt 90500 ] &&
+   { $BB grep -rqs 'android.hardware.audio.core' /vendor/etc/vintf/ /odm/etc/vintf/ /apex/*/etc/vintf/ 2>/dev/null ||
+     $BB timeout 5 service check android.hardware.audio.core.IModule/default 2>/dev/null | grep -q ': found'; }; then
+    if $BB awk -v m="$AHL" '$5 == m { f = 1 } END { exit !f }' /proc/self/mountinfo 2>/dev/null; then
+        $BB umount -l "$AHL" 2>/dev/null || true
+    fi
+    if [ "$($BB sha256sum "$AHL" 2>/dev/null | $BB cut -c1-64)" != 81df53b19c28a84ecbd204735a52ad436e3f93113473eca52fa3a79d00c226a3 ]; then
+        echo "Audio buffers: the image's libaudiohal@aidl.so is not the known One UI 9.5 one; left as it is"
+    elif cp "$AHL" "$AHS" &&
+         $BB printf '\037\040\003\325' | $BB dd of="$AHS" bs=1 seek=1424664 count=4 conv=notrunc 2>/dev/null &&
+         [ "$($BB sha256sum "$AHS" 2>/dev/null | $BB cut -c1-64)" = 63d55b95e12f3bfec30930e5a26e4824653df60347b41906d149e7e9bbfe01c9 ] &&
+         chmod 644 "$AHS" && chown 0:0 "$AHS" &&
+         { $BB chcon u:object_r:system_lib_file:s0 "$AHS" 2>/dev/null || true; } &&
+         $BB mount --bind "$AHS" "$AHL"; then
+        echo "Audio buffers: One UI 9.5's audio client keeps the HAL's whole stream buffer (One UI ${HOST_ONEUI} audio HAL; no 1/8 buffers, no crackling)"
+    else
+        rm -f "$AHS"
+        echo "!!! Audio buffers: could not make or bind libaudiohal@aidl.so without the 1/8 buffers; sound may crackle"
+    fi
+elif [ -f "$AHL" ] && grep -q '^ro.build.version.oneui=' "$ROOTFS/system/build.prop" 2>/dev/null; then
+    echo "Audio buffers: the image's libaudiohal@aidl.so left as it is (One UI ${HOST_ONEUI}; ONEOS_GUEST_AUDIO_BUFFER_SCALING=${ONEOS_GUEST_AUDIO_BUFFER_SCALING:-0}; no AIDL audio HAL found)"
+fi
 # libcomposer_ext_patched.so (vivo OriginOS, MediaTek): its ComposerExt client
 # asked 21 times, 100 ms apart, for MediaTek's IComposerExt (no such service on
 # a Samsung vendor) on every display power-mode change, stalling SurfaceFlinger
@@ -3908,10 +5294,10 @@ fi
 echo "=== 5. $(date +%T) Setting up Isolated Data & Bridges ==="
 mkdir -p "$STAGE/data/adb" "$STAGE/data/apex" "$STAGE/data/dalvik-cache/arm64"
 
-# Give the guest the host's authorised ADB keys. The container has no
-# AdbDebuggingManager (the guest system_server registers no "adb" service), so a
-# guest adbd or wireless-debugging session cannot answer an authorisation prompt;
-# pre-seeding the keys is the only way it can accept this machine silently.
+# Give the guest the host's authorised ADB keys, so this machine is accepted
+# silently. (ColorOS 17's guest system_server does run an AdbDebuggingManager:
+# it drives One UI's adbd over /dev/socket/adbd, which is how Wireless debugging
+# pairs in the guest; see the bind of /data/misc/adb further down.)
 # Pre-seed adb_enabled=1 into the guest's settings before its system_server runs.
 # The in-boot fix (in fix_app_dirs.sh) only lands once the framework is up, but
 # UsbDeviceManager drops the adb USB function within seconds of system_server
@@ -4023,6 +5409,14 @@ if [ "$GMS_WANT" = 1 ]; then
 fi
 seed_settings "$GSET" settings_global $ADB_SEED auto_time=0 auto_time_zone=0 $PROV_GLOBAL launcher_support_card_no_padding=1
 [ -z "$PROV_SECURE" ] || seed_settings "$STAGE/data/system/users/0/settings_secure.xml" settings_secure $PROV_SECURE
+# 0.5.56: One UI's Separate app sound left on in the guest (global multisound_state=1) is sent to the audio policy
+# at every audioserver start; at boot its Bluetooth output is not there yet and audioserver dies in
+# AudioPolicyManager::setMultiSoundEnabled (SIGSEGV), restarts, gets it again: black screen until a forced reset
+# (Galaxy S25, One UI 9.5 S26U image, report 3b195e10, 9 crashes in 90 s). Off at start; it can be switched on
+# again in the session once the headphones are connected. ONEOS_GUEST_KEEP_MULTISOUND=1 keeps it.
+if [ "${ONEOS_GUEST_KEEP_MULTISOUND:-0}" != 1 ] && grep -q 'name="multisound_state" value="1"' "$GSET" 2>/dev/null; then
+    seed_settings "$GSET" settings_global multisound_state=0
+fi
 
 echo "=== 5.1 $(date +%T) settings seeded ==="
 # The switcher's return combo (hold Volume Up + Volume Down 3 s, read on the
@@ -4172,6 +5566,34 @@ else
         rm -f "$DTXT" "$DTXT.new"
     fi
 fi
+# 0.5.40, One UI 9.5 (owner, S22 Ultra test13 and S24 Ultra 8224e3b4): Screen resolution QHD -> FHD/HD in the
+# guest's settings left the screen zoomed out, and switching back did not undo it; only a reset did. The switch
+# is a forced size (and density) in the guest's display_settings.xml, which WindowManager reapplies at every
+# boot. A new session starts without it: an entry with forcedWidth loses forcedWidth, forcedHeight and its
+# forcedDensity (the resolution switch sets them together); a density chosen alone (Screen zoom) stays.
+# ONEOS_GUEST_KEEP_FORCED_SIZE=1 leaves the file alone.
+if grep -q '^ro.build.version.oneui=' "$ROOTFS/system/build.prop" 2>/dev/null && [ -s "$DSET" ] && [ "${ONEOS_GUEST_KEEP_FORCED_SIZE:-0}" != 1 ]; then
+    DTXT="$STAGE/display_settings.txt"
+    rm -f "$DTXT" "$DTXT.new"
+    if [ "$(head -c 3 "$DSET")" = ABX ]; then
+        abx2xml "$DSET" "$DTXT" 2>/dev/null || rm -f "$DTXT"
+    else
+        cp "$DSET" "$DTXT"
+    fi
+    if [ -s "$DTXT" ] && grep -q 'forcedWidth=' "$DTXT"; then
+        FS_WAS=$(grep -oE 'forcedWidth="[0-9]*" forcedHeight="[0-9]*"|forcedHeight="[0-9]*" forcedWidth="[0-9]*"' "$DTXT" | head -n 1)
+        awk '/<display / && /forcedWidth=/ { gsub(/ forced(Width|Height|Density)="[0-9]*"/, "") } { print }' "$DTXT" > "$DTXT.new"
+        CTX=$(ls -Z "$DSET" 2>/dev/null | awk '{ print $1 }')
+        case "$CTX" in u:object_r:*) ;; *) CTX=u:object_r:system_data_file:s0 ;; esac
+        if grep -q '</display-settings>' "$DTXT.new" && ! grep -q 'forcedWidth=' "$DTXT.new" && mv -f "$DTXT.new" "$DSET"; then
+            chown 1000:1000 "$DSET"; chmod 600 "$DSET"; $BB chcon "$CTX" "$DSET" 2>/dev/null
+            echo "Screen resolution: the guest's forced size (${FS_WAS:-?}) cleared for this session (One UI 9.5's resolution switch does not undo itself here)"
+        else
+            echo "!!! Screen resolution: could not clear the guest's forced size in display_settings.xml"
+        fi
+    fi
+    rm -f "$DTXT" "$DTXT.new"
+fi
 
 echo "=== 5.3 $(date +%T) cover density ==="
 # OxygenOS's status bar on another phone's panel (0.4.81). The image carries its
@@ -4183,10 +5605,15 @@ echo "=== 5.3 $(date +%T) cover density ==="
 # the A24 (80412f38), HOLE_RIGHT_TYPE on the S22 Ultra (1cb56737: 683..758 of
 # 1440), and the status bar laid its clock and icons out for a corner hole.
 # ColorOS has no such resource, takes the panel's size (A34 7e5896b0: 1080,
-# HOLE_CENTER_TYPE) and is right. The size DisplayManager has saved in
-# display-manager-state.xml wins over the resource, so the panel's own size
-# (oneos_switch.sh: host_panel_size) is written there before every boot. Not on
-# a fold (two panels, one stable size). ONEOS_GUEST_STABLE_SIZE=0: left alone.
+# HOLE_CENTER_TYPE) and is right while the host and guest use the same panel
+# mode.  On a QHD Galaxy left at FHD+ in One UI, however, the ColorOS guest
+# starts the whole 1440 px panel while display-manager-state.xml still says
+# 1080 px.  Components which use DisplayManager's stable size then disagree
+# with the components which use the active display.  The size DisplayManager
+# has saved in display-manager-state.xml wins over the resource, so the panel's
+# own size (oneos_switch.sh: host_panel_size) is written there before every
+# OxygenOS and ColorOS boot. Not on a fold (two panels, one stable size).
+# ONEOS_GUEST_STABLE_SIZE=0: left alone.
 # The reports after it (0.4.81 to 0.4.89, seven sessions): mStableDisplaySize
 # was the panel's and the status bar the same as before. OPPO's SystemUI reads
 # the resource itself ("ScreenSizeHelper--> StableDisplayWidthSize =
@@ -4196,7 +5623,7 @@ echo "=== 5.3 $(date +%T) cover density ==="
 DMS="$STAGE/data/system/display-manager-state.xml"
 HPS=$(cat "$STAGE/host_panel_size" 2>/dev/null)
 if [ "${ONEOS_GUEST_STABLE_SIZE:-1}" != 1 ] || [ "$FORM" = fold ] ||
-        ! grep -q '^  "image": "oxygenos' "$STAGE/.oneos_stage" 2>/dev/null; then
+        ! grep -qE '^  "image": "(oxygenos|coloros)' "$STAGE/.oneos_stage" 2>/dev/null; then
     :
 elif [ "$(echo "$HPS" | wc -w)" != 2 ]; then
     echo "Stable display size: not set (the panel's size was not read)"
@@ -4236,7 +5663,7 @@ else
         if grep -q "<stable-display-width>$SW</stable-display-width>" "$DMT" && grep -q "<stable-display-height>$SH</stable-display-height>" "$DMT" &&
                 mv -f "$DMT" "$DMS"; then
             chown -h 1000:1000 "$DMS"; chmod 600 "$DMS"; $BB chcon -h "$CTX" "$DMS" 2>/dev/null
-            echo "Stable display size: $SW x $SH, this panel's (was ${WAS}; OxygenOS's status bar sorts the camera hole by it)"
+            echo "Stable display size: $SW x $SH, this panel's (was ${WAS}; OxygenOS sorts the camera hole by it, ColorOS lays out by it)"
         else
             echo "Stable display size: not set (display-manager-state.xml not written)"
         fi
@@ -4594,6 +6021,30 @@ else
     echo "WARNING: could not copy $BB into the guest /data; guest_start.sh keeps the host's path"
 fi
 mkdir -p "$STAGE/data/user/0" "$STAGE/data/user_de/0"
+# App folders whose security label is another app id's (0.5.51, owner, A36 Nothing OS: Xgram brought over by Bring
+# apps, then removed with its data kept and installed again under a new uid; installd found the old owner and left
+# the folder as it was, it ended up owned by the new uid with the old uid's categories, and the app could not open
+# its own files: "Unable to create working directory", EACCES). A folder labelled s0:cA,cB,c512,c768 (an app's own
+# categories) with an owner whose categories are other ones gets its owner's, with all it holds. System apps
+# (s0:c512,c768) are left alone. ONEOS_GUEST_APPDATA_RELABEL=0: off.
+if [ "${ONEOS_GUEST_APPDATA_RELABEL:-1}" = 1 ]; then
+    relab=0
+    for d in "$STAGE"/data/user/0/* "$STAGE"/data/user_de/0/*; do
+        [ -d "$d" ] && [ ! -L "$d" ] || continue
+        set -- $($BB ls -ldnZ "$d" 2>/dev/null)
+        u=$3; l=$5
+        case "$u" in ''|*[!0-9]*) continue ;; esac
+        [ "$u" -ge 10000 ] && [ "$u" -lt 20000 ] || continue
+        case "$l" in u:object_r:*:s0:c[0-9]*,c[0-9]*,c512,c768) ;; *) continue ;; esac
+        a=$((u - 10000)); want="c$((a & 255)),c$((256 + (a >> 8 & 255))),c512,c768"
+        [ "${l##*:s0:}" = "$want" ] && continue
+        new="${l%:s0:*}:s0:$want"
+        if $BB chcon -R -h "$new" "$d" 2>/dev/null || chcon -R "$new" "$d" 2>/dev/null; then
+            relab=$((relab + 1)); echo "App data relabelled: ${d#$STAGE/data/} (owner $u: ${l##*:s0:} -> $want)"
+        fi
+    done
+    [ $relab = 0 ] || echo "App data: $relab folder(s) given their owner's security categories"
+fi
 mkdir -p "$STAGE/data/system/users/0" "$STAGE/data/system_de/0/spblob" "$STAGE/data/system_ce/0"
 # The fingerprint framework sets its active user before vendor code can create
 # this directory. Without it the sensor is registered but never opened.
@@ -4754,11 +6205,26 @@ $BB chcon u:object_r:resourcecache_data_file:s0 "$STAGE/data/oneos_host_resource
 rm -rf "$STAGE/data/data" 2>/dev/null || true
 mkdir -p "$STAGE/data/data"
 
-chmod -R 777 "$STAGE/data/misc" "$STAGE/data/misc_de" "$STAGE/data/misc_ce" "$STAGE/data/system" "$STAGE/data/system_de" "$STAGE/data/system_ce" "$STAGE/data/anr" "$STAGE/data/data" 2>/dev/null &
-p_chmod=$!
-chown -h -R 1000:1000 "$STAGE/data/system" "$STAGE/data/system_de" "$STAGE/data/system_ce" "$STAGE/data/misc" "$STAGE/data/misc_de" "$STAGE/data/misc_ce" 2>/dev/null &
-p_chown=$!
-wait "$p_chmod" "$p_chown" 2>/dev/null || true
+chmod -R 777 "$STAGE/data/misc" "$STAGE/data/misc_de" "$STAGE/data/misc_ce" "$STAGE/data/system" "$STAGE/data/system_de" "$STAGE/data/system_ce" "$STAGE/data/anr" "$STAGE/data/data" 2>/dev/null || true
+chown -h -R 1000:1000 "$STAGE/data/system" "$STAGE/data/system_de" "$STAGE/data/system_ce" "$STAGE/data/misc" "$STAGE/data/misc_de" "$STAGE/data/misc_ce" 2>/dev/null || true
+# /data/misc/adb is system:shell 02750 (as init.rc makes it), so the keys the guest writes when
+# it pairs Wireless debugging stay readable by One UI's adbd, which runs as shell. The two -R
+# lines above made it system:system 0777.
+chown -R 1000:2000 "$STAGE/data/misc/adb" 2>/dev/null || true
+chmod 02750 "$STAGE/data/misc/adb" 2>/dev/null || true
+chmod 0640 "$STAGE/data/misc/adb/adb_keys" 2>/dev/null || true
+$BB chcon -R u:object_r:adb_keys_file:s0 "$STAGE/data/misc/adb" 2>/dev/null || true
+# One UI's adbd is the only adbd, and it checks Wireless debugging clients against its own
+# /data/misc/adb/adb_keys. Show it the guest's: a copy of One UI's (above) plus the devices
+# paired in the guest. Only with One UI's USB debugging on, like the copy. adbd lives in
+# init's mount namespace; return_to_oneui.sh takes the bind off again.
+if [ "$HOST_ADB" = 1 ]; then
+    if [ "$(readlink /proc/self/ns/mnt)" = "$(readlink /proc/1/ns/mnt)" ]; then
+        $BB mount --bind "$STAGE/data/misc/adb" /data/misc/adb
+    else
+        $BB nsenter -t 1 -m -- $BB mount --bind "$STAGE/data/misc/adb" /data/misc/adb
+    fi && echo "Bound the guest's /data/misc/adb over One UI's for adbd"
+fi
 echo "=== 5.9 $(date +%T) perms ==="
 # The package dirs pre-created above are root-owned until something sets an
 # owner: give them system's, as before; the realign below corrects the ones the
@@ -5075,7 +6541,9 @@ fi
 # continue_using_apps_when_folded=2). vendor (default for now) = run 30.
 DSDIR="$STAGE/data/system/devicestate"
 DS_DEFAULT=vendor
-FOLD8_COLOR_HINGE=0
+FOLD8_HINGE=0
+FOLD8_HINGE_MIN=15
+FOLD8_HINGE_MAX=165
 # 0.4.38: the Z Fold8 runs the Find N6 global image with n6-f8u too (n6-f8's UI
 # patches were the CN build's); its hinge stays.
 # The Z Fold8 Ultra (n6-f8u) has the same lid states (0 CLOSE, 3 OPEN) and the
@@ -5084,7 +6552,17 @@ if grep -q '^  "image": "coloros17-findn6",$' "$STAGE/.oneos_stage" &&
         { { [ "${ONEOS_PROFILE:-}" = f8 ] && grep -q -e '^  "set": "n6-f8",$' -e '^  "set": "n6-f8u",$' -e '^  "set": "n6-global-f8",$' "$STAGE/.oneos_stage"; } ||
           { [ "${ONEOS_PROFILE:-}" = f8u ] && grep -q '^  "set": "n6-f8u",$' "$STAGE/.oneos_stage"; }; }; then
     DS_DEFAULT=fold8-hinge
-    FOLD8_COLOR_HINGE=1
+    FOLD8_HINGE=1
+elif [ "${ONEOS_PROFILE:-}" = f8 ] && [ "$FORM" = fold ] &&
+        grep -q -e '^  "set": "oneui95",$' -e '^  "set": "oneui95-f8",$' "$STAGE/.oneos_stage" &&
+        grep -qx 'ro.build.PDA=S948BXXU6ZZKN' "$ROOTFS/system/build.prop" 2>/dev/null; then
+    # The 9.5 donor uses Android's DeviceStateProviderImpl. Read the Fold8's
+    # continuous sensor directly and keep the lid switch authoritative for
+    # closed. Use the Flex Restore module's entry range for tabletop.
+    DS_DEFAULT=fold8-hinge
+    FOLD8_HINGE=1
+    FOLD8_HINGE_MIN=50
+    FOLD8_HINGE_MAX=135
 fi
 # vivo OriginOS on a Fold (ro.vivo.device.type=foldable, guest_props.sh): vivo's
 # framework, SystemUI and launcher count 1 as OPEN and 0 as CLOSE (Samsung's 3
@@ -5094,12 +6572,12 @@ fi
 if [ -f "$ROOTFS/system/framework/vivo-services.jar" ] && [ "$FORM" = fold ] && [ "${ONEOS_GUEST_VIVO_FOLD:-1}" = 1 ]; then
     DS_DEFAULT=vivo
 fi
-if [ "$FOLD8_COLOR_HINGE" = 1 ] && [ "${ONEOS_GUEST_DEVICE_STATES:-$DS_DEFAULT}" = fold8-hinge ]; then
+if [ "$FOLD8_HINGE" = 1 ] && [ "${ONEOS_GUEST_DEVICE_STATES:-$DS_DEFAULT}" = fold8-hinge ]; then
     mkdir -p "$DSDIR"
     rm -f "$DSDIR/device_state_configuration.xml"
-    cat > "$DSDIR/device_state_configuration.xml" <<'F8DSX'
+    cat > "$DSDIR/device_state_configuration.xml" <<F8DSX
 <?xml version="1.0" encoding="utf-8"?>
-<!-- OneOS Fold8 / Fold8 Ultra ColorOS hinge. Lid switch owns closed/open panels. -->
+<!-- Fold8 hinge. Lid switch owns closed/open panels. -->
 <device-state-config>
     <device-state>
         <identifier>0</identifier><name>CLOSE</name>
@@ -5128,7 +6606,7 @@ if [ "$FOLD8_COLOR_HINGE" = 1 ] && [ "${ONEOS_GUEST_DEVICE_STATES:-$DS_DEFAULT}"
             <sensor>
                 <type>com.samsung.sensor.folding_angle</type>
                 <name>Folding Angle  Non-wakeup</name>
-                <value><min-inclusive>15</min-inclusive><max-inclusive>165</max-inclusive></value>
+                <value><min-inclusive>$FOLD8_HINGE_MIN</min-inclusive><max-inclusive>$FOLD8_HINGE_MAX</max-inclusive></value>
             </sensor>
         </conditions>
     </device-state>
@@ -5144,7 +6622,7 @@ if [ "$FOLD8_COLOR_HINGE" = 1 ] && [ "${ONEOS_GUEST_DEVICE_STATES:-$DS_DEFAULT}"
 F8DSX
     chown -h 1000:1000 "$DSDIR" "$DSDIR/device_state_configuration.xml"
     chmod 644 "$DSDIR/device_state_configuration.xml"
-    echo "Guest device states: fold hinge (0 closed, 2 half-open 15..165 degrees, 3 open)"
+    echo "Guest device states: fold hinge (0 closed, 2 half-open $FOLD8_HINGE_MIN..$FOLD8_HINGE_MAX degrees, 3 open)"
 elif [ "${ONEOS_GUEST_DEVICE_STATES:-$DS_DEFAULT}" = oneos ]; then
     mkdir -p "$DSDIR"
     rm -f "$DSDIR/device_state_configuration.xml"
@@ -5480,6 +6958,14 @@ for d in "$STAGE/data/misc/profiles/cur" "$STAGE/data/misc/profiles/ref" \
     [ -d "$d" ] && $BB chown system:system "$d" 2>/dev/null && $BB chmod 0771 "$d" 2>/dev/null || true
 done
 $BB chcon -h -R u:object_r:user_profile_data_file:s0 "$STAGE/data/misc/profiles" 2>/dev/null || true
+if [ -d "$STAGE/data/misc/adb" ]; then
+    $BB chown -h -R 1000:2000 "$STAGE/data/misc/adb" 2>/dev/null || true
+    $BB chmod 02755 "$STAGE/data/misc/adb" 2>/dev/null || true
+    $BB chcon -h -R u:object_r:adb_keys_file:s0 "$STAGE/data/misc/adb" 2>/dev/null || true
+    if [ -f "$STAGE/data/misc/adb/adb_keys" ]; then
+        $BB chmod 0644 "$STAGE/data/misc/adb/adb_keys" 2>/dev/null || true
+    fi
+fi
 
 # Pixel guest only (an image with oplus-services.jar is ColorOS, unchanged).
 # After 5b and 5c, which relabel and re-own the staged trees every session.
@@ -5798,6 +7284,100 @@ echo "=== 5d. $(date +%T) Bridging host /data app and storage trees into the sta
 # equivalents over those host paths for the duration of the session, so those
 # daemons write into the guest's data. One UI is not running meanwhile and
 # return_to_oneui.sh removes the binds again.
+# One UI Home stores independent main and cover grids in Preferences DataStore.
+# Copy only the stock layout preferences. Workspace pages, icons and unrelated
+# guest settings stay in their existing storage.
+f8_merge_home_prefs() {
+    for f8_file in "$1" "$2"; do
+        [ -f "$f8_file" ] && [ ! -L "$f8_file" ] &&
+            [ "$(stat -c %s "$f8_file")" -le 262144 ] || return 1
+    done
+    od -An -v -tu1 "$1" > "$4/host" && od -An -v -tu1 "$2" > "$4/guest" || return 1
+    LC_ALL=C awk -v kind="$3" '
+        function varint(    v,m,b) {
+            v=0; m=1
+            do {
+                if (p>limit || m>268435456) exit 1
+                b=a[p++]; v+=b%128*m; m*=128
+            } while (b>=128)
+            return v
+        }
+        function wanted(key) {
+            if (kind=="common")
+                return key=="pref_cover_main_sync" || key=="pref_cover_main_sync_port_optimize" ||
+                    key=="pref_item_size_level_key"
+            return key ~ /^(front_)?(Workspace[.]Cell[XY]|Apps[.]Cell[XY]|Workspace[.]Hotseat[.]Count|Folder[.]Grid|Freegrid[.]Cell[XY])$/
+        }
+        function emit(first,last,    i) {
+            for (i=first;i<last;i++) printf "%c",a[i]
+        }
+        function process(first,last,stock,    start,span,finish,len,key,i) {
+            p=first; limit=last
+            while (p<=limit) {
+                start=p
+                if (a[p++]!=10) exit 1
+                span=varint(); finish=p+span
+                if (finish>limit+1 || a[p++]!=10) exit 1
+                len=varint()
+                if (p+len>=finish || a[p+len]!=18) exit 1
+                key=""
+                for (i=0;i<len;i++) key=key sprintf("%c",a[p+i])
+                if (stock && wanted(key)) {
+                    if (key in host_start) exit 1
+                    host_start[key]=start; host_end[key]=finish
+                    stock_order[++count]=key
+                } else if (!stock) {
+                    if (key in host_start) {
+                        if (seen[key]++) exit 1
+                        emit(host_start[key],host_end[key])
+                    } else emit(start,finish)
+                }
+                p=finish
+            }
+        }
+        {
+            for (i=1;i<=NF;i++) a[++n]=$i
+            if (FILENAME==ARGV[1]) host_end_at=n
+        }
+        END {
+            if (!host_end_at || host_end_at==n) exit 1
+            process(1,host_end_at,1)
+            if (!count) exit 1
+            process(host_end_at+1,n,0)
+            for (i=1;i<=count;i++)
+                if (!(stock_order[i] in seen)) emit(host_start[stock_order[i]],host_end[stock_order[i]])
+        }' "$4/host" "$4/guest"
+}
+
+f8_migrate_home_layout() (
+    host_dir=/proc/1/root/data/data/com.sec.android.app.launcher/files/datastore
+    guest_dir="$STAGE/data/user/0/com.sec.android.app.launcher/files/datastore"
+    [ "$(readlink -f "$guest_dir")" = "$guest_dir" ] && [ -d "$guest_dir" ] || return 1
+    scratch=$(mktemp -d "$guest_dir/.oneos-layout.XXXXXX") || return 1
+    trap 'rm -f "$scratch"/host "$scratch"/guest "$scratch"/common "$scratch"/grid; rmdir "$scratch"' EXIT
+    for kind in common grid; do
+        case "$kind" in
+            common) name=com.sec.android.app.launcher.common.prefs.preferences_pb ;;
+            grid) name=com.sec.android.app.launcher.prefs.preferences_pb ;;
+        esac
+        target="$guest_dir/$name"
+        f8_merge_home_prefs "$host_dir/$name" "$target" "$kind" "$scratch" > "$scratch/$kind" || return 1
+        owner=$(stat -c '%u:%g' "$target") &&
+            mode=$(stat -c %a "$target") &&
+            context=$(ls -dZ "$target" | awk '{print $1}') || return 1
+        case "$context" in u:object_r:*) ;; *) return 1 ;; esac
+        chown "$owner" "$scratch/$kind" && chmod "$mode" "$scratch/$kind" &&
+            "$BB" chcon "$context" "$scratch/$kind" || return 1
+    done
+    mv -f "$scratch/common" "$guest_dir/com.sec.android.app.launcher.common.prefs.preferences_pb" &&
+        mv -f "$scratch/grid" "$guest_dir/com.sec.android.app.launcher.prefs.preferences_pb"
+)
+if [ "$ONEUI95_FOLD8" = 1 ] && [ ! -e "$STAGE/data/.oneui95-fold8-home-layout" ] &&
+   [ ! -L "$STAGE/data/.oneui95-fold8-home-layout" ] && f8_migrate_home_layout; then
+    : > "$STAGE/data/.oneui95-fold8-home-layout"
+    echo "One UI 9.5: applied the stock Fold8 inner and cover Home grid preferences"
+fi
+
 # OneOS: /data/data and /data/media as well. For user 0, installd's CE app data
 # path is /data/data, not /data/user/0, and in run 25 the guest's
 # destroyUserData(0) went through the host installd into One UI's real
@@ -6266,6 +7846,23 @@ cat > "$STAGE/data/local/tmp/net_fix.sh" <<'NETFIX'
 # Usable = an IPv4 address AND a carrier. After One UI stops, wlan0 keeps One
 # UI's DHCP address with the link down (run 28: 192.168.x.y on a "linkdown"
 # wlan0 all session); picking it sent all traffic to a dead link.
+# 0.5.56: both the host's watcher and the guest's app loop run this every 10 s,
+# screen off too, about 40 programs a pass (A35 battery report: the loops' CPU
+# plus Samsung's per-program FIVE check in kworkers). Links, addresses, rules
+# and routes are summed first; when they are as this script last left them
+# there is nothing to repair and it stops there. The sum is written when the
+# script ends (after its own changes); the switch removes it at every start.
+# ONEOS_NETFIX_FULL=1 always runs it.
+NFS="${0%/*}/.net_fix.sum"
+# Brief forms and IPv4 routes only: the address lifetimes and IPv6 route
+# expiries count down every second (A36: no pass ever matched with them).
+nf_sum() { { ip -br link show; ip -4 -br addr show; ip rule show; ip -4 route show table all; } 2>/dev/null | md5sum; }
+NFNOW=$(nf_sum)
+if [ "${ONEOS_NETFIX_FULL:-0}" != 1 ] && [ -n "$NFNOW" ]; then
+    NFOLD=""; [ -f "$NFS" ] && read -r NFOLD < "$NFS"
+    [ "$NFOLD" = "$NFNOW" ] && exit 0
+fi
+trap 'nf_sum > "$NFS" 2>/dev/null' EXIT
 usable() {
     [ "$(cat "/sys/class/net/$1/carrier" 2>/dev/null)" = 1 ] &&
         ip -4 addr show "$1" 2>/dev/null | grep -q "inet "
@@ -6384,6 +7981,7 @@ fi
 exit 0
 NETFIX
 chmod 755 "$STAGE/data/local/tmp/net_fix.sh" 2>/dev/null || true
+rm -f "$STAGE/data/local/tmp/.net_fix.sum"
 
 rm -f "$STAGE/data/local/tmp/oneos_compile.sh"   # never write through a link the guest planted there
 cat > "$STAGE/data/local/tmp/oneos_compile.sh" <<'COMPILEEOF'
@@ -6674,8 +8272,10 @@ while true; do
     cur=$(md5sum /data/system/packages.list 2>/dev/null | cut -d' ' -f1)
     # 0.5.18: the sweep (a few processes per package) only when the package list changed, and every 5 minutes;
     # every 10 s it was about 6 % of a core all session (owner, A36: Nothing OS sluggish).
+    # 0.5.56: every 30 minutes besides a change (owner, A36 Evolution X "laggy sometimes": a sweep forks about
+    # 1,200 stat calls for 240 apps; the reinstall it repairs always changes the package list).
     sweeps=$(( ${sweeps:-0} + 1 )); out=''
-    if [ "$cur" != "$last" ] || [ $sweeps -ge 30 ]; then
+    if [ "$cur" != "$last" ] || [ $sweeps -ge 180 ]; then
         sweeps=0
         out=$(/system/bin/sh /data/local/tmp/ensure_app_storage.sh 2>/dev/null)
     fi
@@ -6962,6 +8562,35 @@ mount_payload "bt" "com.android.bt"
 for m in telephonycore conscrypt profiling npumanager webapp; do
     [ -f "$STAGE/${m}_payload.img" ] && mount_payload "$m" "com.android.$m"
 done
+# Experimental One UI 9.5 on One UI 8 (A17_ON_A16, set oneui95-a16): One UI 8's modules are Android 16
+# builds, and the image's Android 17 platform needs their newer APIs. The S22 (SM-S901B, 0827ba2a): the
+# guest zygote died preloading libandroid.so ("cannot locate symbol AConnectivityNative_getNetworkBlockedReason",
+# One UI 8's tethering). So the image's own, tethering among them against the rule above (its BPF maps are
+# One UI's loader's: the experiment). oneui8test4 (bff57950): the zygote then died in SystemServiceRegistry's
+# static block, the image's framework calling UprobestatsFrameworkInitializer, which only the image's
+# uprobestats module puts on the boot class path (its statsd also needs that module's
+# libuprobestats_client.so). So uprobestats too, and Samsung's own system modules of the image
+# (samsung.<name>_payload.img on com.samsung.android.<name>): lifeguard and shell put One UI's jars on the
+# boot and system server class paths, imagecodec, spqr and the media ones are native libraries built against
+# the image's system. One UI's adbd, virt (its initializer runs on One UI 8's; no hypervisor) and VNDK stay.
+# oneui8test5: tethering is One UI's again, by the rule above. With the image's, system_server died creating
+# NetworkStatsService on both S22s (21540664, efae874f: "Cannot open ingress discard map", nativeBpfFdGet
+# ValueSize): One UI 8's module loaded the BPF maps at boot and One UI's netd runs on them, and the image's
+# Android 17 train reads another layout (its ingress discard value is one interface, not two). Only the image's
+# libcom.android.tethering.connectivity_native.so goes over One UI's in the guest's view (the set's
+# tethering_connectivity_native_a17.so): the image's libandroid.so needs AConnectivityNative_getNetworkBlockedReason,
+# which One UI 8's library does not have (0827ba2a). Private first, as for the hidden apps below: these binds
+# are still shared peers of One UI's /apex, and a file bound inside one would reach One UI's own module.
+if [ "$A17_ON_A16" = 1 ]; then
+    A16M=""
+    for m in os.statsd media media.swcodec resolv ipsec uwb devicelock scheduling neuralnetworks tzdata uprobestats; do
+        [ -f "$STAGE/${m}_payload.img" ] && mount_payload "$m" "com.android.$m" && A16M="$A16M $m"
+    done
+    for m in lifeguard shell media.imagecodec.system spqr media.extractor media.swcodec.system mediacontextanalyzer; do
+        [ -f "$STAGE/samsung.${m}_payload.img" ] && mount_payload "samsung.$m" "com.samsung.android.$m" && A16M="$A16M samsung.$m"
+    done
+    echo "Experimental One UI 9.5 on One UI 8: the image's own modules:${A16M:- none staged} (and conscrypt, profiling above when staged)"
+fi
 # The guest's apps compiled by the guest's own artd (guest_start.sh runs it for
 # the session, again each time the lazy service exits). Without it the guest's
 # ArtService (the image's ART module) got One UI's artd, which init starts when
@@ -6995,6 +8624,13 @@ if [ "${ONEOS_GUEST_ARTD:-1}" = 1 ] && [ -x "$ROOTFS/apex/com.android.art/bin/ar
     fi
 else
     echo "artd: One UI's (ONEOS_GUEST_ARTD=${ONEOS_GUEST_ARTD:-1}; the guest's ART payload $(grep -q '^com.android.art ' "$STAGE/payload_loops" 2>/dev/null && echo mounted || echo 'not mounted'), $([ -x "$ROOTFS/apex/com.android.art/bin/artd" ] && echo 'its artd is there' || echo 'no artd in it'))"
+    # Experimental One UI 9.5 on One UI 8: One UI 8's artd is Android 16's ART, which cannot compile the
+    # Android 17 guest's dex for its runtime (another ART module version, as above), so such a session
+    # never starts without the guest's own.
+    if [ "$A17_ON_A16" = 1 ]; then
+        echo "ERROR: experimental One UI 9.5 on One UI 8 needs the guest's own artd (Android 17's ART); not starting the guest"
+        exit 3
+    fi
 fi
 # The image's boot image accepted. guest_start.sh's zygote uses the image's AOT
 # boot image (or the one its odrefresh step builds), which ART checks against the versions
@@ -7112,6 +8748,168 @@ if [ -f "$STAGE/payload_loops" ]; then
             $BB mount -t "${FSTYPE:-ext4}" -o ro "$LOOP" "$vdir" && echo "Guest payload $TARGET on $LOOP -> $vdir"
         done
     done < "$STAGE/payload_loops"
+fi
+
+# Experimental One UI 9.5 on One UI 8 (A17_ON_A16): the image's connectivity_native over One UI's in the guest's view
+# of One UI's tethering module (see the A17_ON_A16 block above). Here, after One UI's modules are bound onto the
+# guest's /apex: oneui8test5 ran it before, on empty directories ("bound nowhere", S22 Ultra 58c05b45).
+if [ "$A17_ON_A16" = 1 ]; then
+    CNA="$STAGE/tethering_connectivity_native_a17.so"
+    if [ -f "$CNA" ]; then
+        chmod 644 "$CNA"
+        CNN=0
+        for d in "$ROOTFS/apex/com.android.tethering" "$ROOTFS/apex/com.android.tethering"@*; do
+            CNL="$d/lib64/libcom.android.tethering.connectivity_native.so"
+            [ -f "$CNL" ] && [ ! -L "$CNL" ] || continue
+            $BB mount --make-private "$d" 2>/dev/null || { echo "!!! could not make $d private, leaving its connectivity_native alone"; continue; }
+            $BB umount -l "$CNL" 2>/dev/null || true
+            $BB mount --bind "$CNA" "$CNL" && CNN=$((CNN + 1)) &&
+                echo "Bound tethering_connectivity_native_a17.so -> $CNL (the image's, for its libandroid.so)"
+        done
+        [ "$CNN" -gt 0 ] || echo "!!! WARNING: the image's connectivity_native was bound nowhere: the image's libandroid.so will not load (AConnectivityNative_getNetworkBlockedReason)"
+    else
+        echo "!!! WARNING: tethering_connectivity_native_a17.so is not staged: the image's libandroid.so will not load on One UI 8's tethering module"
+    fi
+fi
+# One UI 8's tethering module train 372038420 (S22 Ultra 6fcc905a, oneui8test10) starts ConnectivityService's
+# loopback event poller only on Android 17: under One UI 8 the boot-time BPF loader never pinned its ring buffer,
+# and the guest's system_server aborted in LoopbackEventHandler::Start ("BpfRingbuf init failed ...
+# map_netd_loopback_access_ringbuf: No such file or directory"). An empty ring buffer for the session
+# (switcher/native/oneos_bpf_ringbuf.c); return_to_oneui.sh removes the one made here.
+# 0.5.45 (S22 EU 208f35b9 on 0.5.44): the same for TcpMetricsLogger's ring buffer: One UI 8's module under
+# Android 17 opens map_netd_tcp_metrics_ringbuf in ConnectivityService's constructor ("Failed to create
+# BpfRingbuf ... ENOENT", system_server died 50 s in). Each ring buffer the module names (its .so or its
+# service-connectivity.jar) and One UI did not pin gets an empty one; every path made is listed in
+# bpf_ringbuf.created, one per line. Where no new map is allowed, a One UI ring buffer that nothing writes
+# during the session is preferred as the alias (packet trace, test) before the others.
+rm -f "$STAGE/bpf_ringbuf.created"
+if [ "$A17_ON_A16" = 1 ]; then
+    LSC="$ROOTFS/apex/com.android.tethering/lib64/libservice-connectivity.so"
+    LSJ="$ROOTFS/apex/com.android.tethering/javalib/service-connectivity.jar"
+    for RBN in loopback_access tcp_metrics; do
+        RB=/sys/fs/bpf/netd_shared/map_netd_${RBN}_ringbuf
+        if [ -e "$RB" ]; then
+            echo "Ring buffer $RBN: One UI pinned its own; left alone"
+        elif ! $BB grep -q "map_netd_${RBN}_ringbuf" "$LSC" 2>/dev/null &&
+             ! { $BB unzip -p "$LSJ" 2>/dev/null | $BB grep -q "map_netd_${RBN}_ringbuf"; }; then
+            echo "Ring buffer $RBN: One UI's tethering module does not use it; none needed"
+        elif [ ! -d /sys/fs/bpf/netd_shared ] || [ ! -x "$STAGE/oneos_bpf_ringbuf" ]; then
+            echo "!!! Ring buffer $RBN: no /sys/fs/bpf/netd_shared or no oneos_bpf_ringbuf; the guest's system_server will abort"
+        elif "$STAGE/oneos_bpf_ringbuf" create "$RB" && [ -e "$RB" ]; then
+            echo "$RB" >> "$STAGE/bpf_ringbuf.created"
+            echo "Ring buffer $RBN: an empty one pinned at $RB for the session (One UI's module uses it on Android 17)"
+        else
+            # 0.5.38: the S22 Ultra (Exynos) 91c4fef5 refused to make one ("BPF_MAP_CREATE: Operation not
+            # permitted") and system_server aborted 50 s in. A ring buffer One UI's own loader pinned (no program
+            # of the guest's writes these events into it) pinned at the path instead: no map is created.
+            RBA=""
+            for x in /sys/fs/bpf/netd_shared/map_netd_packet_trace_ringbuf /sys/fs/bpf/net_shared/map_netd_test_ringbuf \
+                     /sys/fs/bpf/netd_shared/map_netd_test_ringbuf /sys/fs/bpf/netd_shared/map_netd_local_net_note_op_ringbuf \
+                     /sys/fs/bpf/netd_shared/map_*ringbuf /sys/fs/bpf/net_shared/map_*ringbuf /sys/fs/bpf/map_*ringbuf; do
+                [ -e "$x" ] && [ "$x" != "$RB" ] || continue
+                $BB grep -qxF "$x" "$STAGE/bpf_ringbuf.created" 2>/dev/null && continue
+                if "$STAGE/oneos_bpf_ringbuf" alias "$x" "$RB" && [ -e "$RB" ]; then RBA=$x; break; fi
+            done
+            if [ -n "$RBA" ]; then
+                echo "$RB" >> "$STAGE/bpf_ringbuf.created"
+                echo "Ring buffer $RBN: no new map allowed on this phone; One UI's $RBA pinned at $RB for the session"
+            else
+                echo "!!! Ring buffer $RBN: could not pin $RB; the guest's system_server will abort"
+            fi
+        fi
+    done
+fi
+# oneui8test13: the guest's netd (Android 17) asks One UI 8's tethering module (train 374205010 on the S22)
+# for the socket-ops program prog_netd_sockops_prog. Some boots of that phone had no such pin (test11
+# 3d35a984, e7d51e44: "libnetd_updatable_init: Failed: Failed to get program from
+# /sys/fs/bpf/netd_shared/prog_netd_sockops_prog", netd aborted every 5 s, system_server waited for it in
+# NetworkManagementService.create and the watchdog killed it after 68 s). Then a socket-ops program that
+# does nothing is pinned there for the session (switcher/native/oneos_bpf_ringbuf.c); the return detaches
+# it if it is still the one attached and removes the pin. One UI's own pin is left alone.
+rm -f "$STAGE/bpf_sockops.created"
+if [ "$A17_ON_A16" = 1 ]; then
+    SOP=/sys/fs/bpf/netd_shared/prog_netd_sockops_prog
+    LNU="$ROOTFS/apex/com.android.tethering/lib64/libnetd_updatable.so"
+    mkdir -p "$STAGE/diag_host" && ls -l /sys/fs/bpf/netd_shared > "$STAGE/diag_host/bpf_netd_shared.txt" 2>&1
+    if [ -e "$SOP" ]; then
+        echo "netd socket-ops program: One UI pinned its own; left alone"
+    elif ! $BB grep -q prog_netd_sockops_prog "$LNU" 2>/dev/null; then
+        echo "netd socket-ops program: One UI's tethering module does not ask for one"
+    elif [ ! -d /sys/fs/bpf/netd_shared ] || [ ! -x "$STAGE/oneos_bpf_ringbuf" ]; then
+        echo "!!! netd socket-ops program: no /sys/fs/bpf/netd_shared or no oneos_bpf_ringbuf; the guest's netd will abort"
+    elif "$STAGE/oneos_bpf_ringbuf" sockops-create "$SOP" && [ -e "$SOP" ]; then
+        echo "$SOP" > "$STAGE/bpf_sockops.created"
+        echo "netd socket-ops program: none pinned on this boot; one that does nothing pinned at $SOP for the session"
+    elif [ -x /system/bin/runcon ] && /system/bin/runcon u:r:bpfloader:s0 "$STAGE/oneos_bpf_ringbuf" sockops-create "$SOP" && [ -e "$SOP" ]; then
+        # 0.5.47 (testing): the S22 Ultra Exynos 6daa8c2c refused BPF_PROG_LOAD to root (EPERM); tried again
+        # as One UI's BPF loader (its SELinux domain) when root may switch to it.
+        echo "$SOP" > "$STAGE/bpf_sockops.created"
+        echo "netd socket-ops program: pinned at $SOP as One UI's BPF loader (root alone was refused)"
+    else
+        # 0.5.47: without it the guest's netd aborts every 5 s, the guest never finishes booting and Samsung's
+        # bootchecker restarts the phone again and again (S22 Ultra Exynos 6daa8c2c: 'Infinite reset',
+        # rescue level 4), which can end in One UI's recovery screen. Stopping here returns to One UI once.
+        echo "ERROR: this phone's kernel does not let OneOS make the network program One UI 9.5's netd needs ($SOP: BPF_PROG_LOAD not permitted); not starting the guest (it would restart the phone in a loop)"
+        exit 3
+    fi
+fi
+# 0.5.44 (S22 on One UI 8, 0.5.43 494048ab): One UI 8's tethering module under Android 17 opens the L4S
+# switch map in BpfNetMaps.initBpfMaps; One UI 8's loader never pinned it, and NetworkStatsService died on
+# "Cannot open l4s_accecn_ map" (nativeBpfFdGet ENOENT) 10 s into the guest's boot. An empty one (an array,
+# 4-byte key, 1-byte value, 1 entry, as One UI 9 pins it; zero = L4S off) for the session;
+# return_to_oneui.sh removes the one made here. Pinned whether or not this module asks for it: an unused map
+# does nothing.
+rm -f "$STAGE/bpf_l4s.created"
+if [ "$A17_ON_A16" = 1 ]; then
+    L4S=/sys/fs/bpf/netd_shared/map_netd_l4s_accecn_enabled_map
+    if [ -e "$L4S" ]; then
+        echo "L4S map: One UI pinned its own; left alone"
+    elif [ ! -d /sys/fs/bpf/netd_shared ] || [ ! -x "$STAGE/oneos_bpf_ringbuf" ]; then
+        echo "!!! L4S map: no /sys/fs/bpf/netd_shared or no oneos_bpf_ringbuf; the guest's NetworkStatsService may die on 'Cannot open l4s_accecn_ map'"
+    elif "$STAGE/oneos_bpf_ringbuf" array-create "$L4S" 4 1 1 && [ -e "$L4S" ]; then
+        echo "$L4S" > "$STAGE/bpf_l4s.created"
+        echo "L4S map: an empty one (L4S off) pinned at $L4S for the session"
+    else
+        echo "!!! L4S map: could not pin $L4S; the guest's NetworkStatsService may die on 'Cannot open l4s_accecn_ map'"
+    fi
+fi
+# oneui8test13: Bluetooth stuck turning on (S22 Ultra test11 8ba80911: State BLE_TURNING_ON all session,
+# "Waited one second for vendor.samsung.hardware.security.vaultkeeper.ISehVaultKeeper/default" every second
+# from the Bluetooth stack's main thread). The image's Bluetooth module reads its key storage through
+# libvkmanager.so (get_secure_storage_key: vkSupport is always true there), whose every call waits for
+# Samsung's VaultKeeper AIDL HAL with AServiceManager_waitForService, with no time limit; One UI 8 on the
+# S22 series has no such HAL. Where One UI neither declares nor runs it, the session binds a copy of the
+# image's library whose import is AServiceManager_checkService instead (the same argument and result; with
+# no service each call fails at once and logs "Failed to get service of ISehVaultKeeper", as when the HAL
+# is not there): the dynamic string and that symbol's version (LIBBINDER_NDK31 -> LIBBINDER_NDK), 15 bytes,
+# made here from the image's file only when it is the One UI 9.5 image's (sha256 pinned before and after).
+# System_server's VaultKeeperService was handled the same way in set r6 (oneui_vaultkeeper_unreachable.py).
+# ONEOS_GUEST_VK_NOWAIT=0 leaves the library alone.
+VKM="$ROOTFS/system/lib64/libvkmanager.so"
+VKS="$STAGE/libvkmanager.session.so"
+rm -f "$VKS"
+if [ -f "$VKM" ] && grep -q '^ro.build.version.oneui=' "$ROOTFS/system/build.prop" 2>/dev/null && [ "${ONEOS_GUEST_VK_NOWAIT:-1}" = 1 ]; then
+    # 0.5.38: on One UI 8 only a running one counts. The S22 Ultra (Snapdragon) declares it in its vendor
+    # manifest but runs none: test13 68d44d68 left the library alone on the declaration, and Bluetooth stayed at
+    # BLE_TURNING_ON (450 "Waited one second for ...ISehVaultKeeper/default" from com.android.bluetooth). One UI 9
+    # phones keep the declaration rule (the HAL may start on demand there).
+    if $BB timeout 5 service check vendor.samsung.hardware.security.vaultkeeper.ISehVaultKeeper/default 2>/dev/null | grep -q ': found' ||
+       { [ "$A17_ON_A16" != 1 ] && grep -rqs ISehVaultKeeper /vendor/etc/vintf /odm/etc/vintf /system/etc/vintf 2>/dev/null; }; then
+        echo "VaultKeeper: One UI has ISehVaultKeeper; the image's libvkmanager.so is left as it is"
+    elif [ "$(sha256sum "$VKM" 2>/dev/null | cut -c1-64)" != 0c10e01a989baf6fff73421789105fb85c10e3dd80f337f2b677d248b39d9928 ]; then
+        echo "!!! VaultKeeper: no ISehVaultKeeper on this phone and the image's libvkmanager.so is not the known one; Bluetooth may wait for it"
+    elif cp "$VKM" "$VKS" &&
+         $BB printf 'checkService\000\000\000' | $BB dd of="$VKS" bs=1 seek=4154 conv=notrunc 2>/dev/null &&
+         $BB printf '\005' | $BB dd of="$VKS" bs=1 seek=2230 conv=notrunc 2>/dev/null &&
+         [ "$(sha256sum "$VKS" 2>/dev/null | cut -c1-64)" = 33c26c4af7b0020a4599db97f4cddace2b7057e94fda67d6ff531771c1368772 ] &&
+         chmod 644 "$VKS" && chown 0:0 "$VKS" &&
+         { $BB chcon u:object_r:system_lib_file:s0 "$VKS" 2>/dev/null || true; } &&
+         $BB mount --bind "$VKS" "$VKM"; then
+        echo "VaultKeeper: no ISehVaultKeeper on this phone; the image's libvkmanager.so looks for it without waiting (Bluetooth starts without it)"
+    else
+        rm -f "$VKS"
+        echo "!!! VaultKeeper: could not make or bind the no-wait libvkmanager.so; Bluetooth may wait for ISehVaultKeeper"
+    fi
 fi
 
 # vivo's Wi-Fi code on One UI's connectivity module (OriginOS 6 CN): vivo's wifi
@@ -7263,6 +9061,26 @@ pass == 2 {
         echo "!!! WARNING: guest linker config not made ($(head -c 300 "$STAGE/ld.config.guest.log" 2>/dev/null)); One UI's stays"
     fi
 fi
+# When HIDL VaultKeeper (libvkmanager.so + vendor.samsung.hardware.security.vaultkeeper@2.0.so)
+# was supplied in /system/lib64, allow com_android_bt (isolated APEX linker namespace for
+# com.android.bluetooth) to resolve vaultkeeper@2.0.so and its HIDL deps from the default namespace.
+if [ "$VK_HIDL_OV" = 1 ] && [ -f "$GLD" ]; then
+    VK_BT_LIBS="vendor.samsung.hardware.security.vaultkeeper@2.0.so:libhidlbase.so:libutils.so:libcutils.so:libc++.so"
+    if [ ! -f "$STAGE/ld.config.guest.txt" ]; then
+        cp "$GLD" "$STAGE/ld.config.guest.txt"
+    fi
+    if ! grep -q 'vendor\.samsung\.hardware\.security\.vaultkeeper@2\.0\.so' "$STAGE/ld.config.guest.txt" 2>/dev/null; then
+        $BB umount -l "$GLD" 2>/dev/null || true
+        $BB sed -i "/^namespace\.com_android_bt\.link\.default\.shared_libs *=/ s/\$/:$VK_BT_LIBS/" "$STAGE/ld.config.guest.txt" &&
+        chmod 644 "$STAGE/ld.config.guest.txt" &&
+        $BB chcon "$(ls -Z "$GLD" | $BB awk '{print $1}')" "$STAGE/ld.config.guest.txt" 2>/dev/null || true
+        if $BB mount --bind "$STAGE/ld.config.guest.txt" "$GLD"; then
+            echo "Guest linker config: added HIDL VaultKeeper libs to com_android_bt namespace"
+        else
+            echo "!!! WARNING: could not bind VaultKeeper-patched ld.config.guest.txt onto $GLD"
+        fi
+    fi
+fi
 
 # Wi-Fi (run 41): Pixel's wifi module uses the mainline supplicant when its RRO
 # sets config_wifiMainlineSupplicantEnabled, the SDK is 37+ and
@@ -7306,12 +9124,12 @@ done
 # google_apps/active): hide One UI's own GmsCore in the gmssystem APEX bind, so
 # the guest's package manager finds Play services once, where the image's
 # privapp-permissions-google-product.xml grants it. Private first, as above.
-if [ -f "$STAGE/google_apps/active" ]; then
+if [ -f "$STAGE/google_apps/active" ] || { [ "$TAB_S9_FE_HOST" = 1 ] && [ "$GMS_WANT" != 1 ] && [ -f "$GUEST_PRODUCT/priv-app/GmsCore/GmsCore.apk" ]; }; then
     for d in "$ROOTFS/apex/com.google.android.gmssystem" "$ROOTFS/apex/com.google.android.gmssystem"@*; do
         [ -d "$d/priv-app" ] || continue
         $BB mount --make-private "$d" 2>/dev/null || { echo "!!! could not make $d private, leaving it alone"; continue; }
         $BB mount -t tmpfs -o ro,size=4k,mode=755 tmpfs "$d/priv-app" &&
-            echo "Hid host com.google.android.gmssystem/priv-app in $(basename "$d") (Play services from One UI's copy in my_product)"
+            echo "Hid host com.google.android.gmssystem/priv-app in $(basename "$d") (Play services from product/my_product)"
     done
 fi
 
@@ -7374,11 +9192,14 @@ fi
 # app, which is persistent: S25 Ultra Pixel 9 Pro XL session af6c2b17, 1394
 # crashes in 15 minutes (a zygote fork every 0.6 s at full CPU clock, skin
 # 54 C).
-if [ -d "$GUEST_SYSTEM_EXT/priv-app/ConnectivityThermalPowerManager" ] && \
-   [ ! -L "$GUEST_SYSTEM_EXT/priv-app/ConnectivityThermalPowerManager" ]; then
-    $BB mount -t tmpfs -o ro,size=4k,mode=755 tmpfs "$GUEST_SYSTEM_EXT/priv-app/ConnectivityThermalPowerManager" && \
-        echo "Hid guest system_ext/priv-app/ConnectivityThermalPowerManager (Pixel modem throttling; crash loop on a Samsung modem)"
-fi
+# 0.5.32: Pixel 11 Fold and Pixel 11 Pro ship the same app (same package) as
+# ConnectivityThermalPowerManagerNextgen, which the folder name above missed (debloater inventory).
+for d in ConnectivityThermalPowerManager ConnectivityThermalPowerManagerNextgen; do
+    if [ -d "$GUEST_SYSTEM_EXT/priv-app/$d" ] && [ ! -L "$GUEST_SYSTEM_EXT/priv-app/$d" ]; then
+        $BB mount -t tmpfs -o ro,size=4k,mode=755 tmpfs "$GUEST_SYSTEM_EXT/priv-app/$d" && \
+            echo "Hid guest system_ext/priv-app/$d (Pixel modem throttling; crash loop on a Samsung modem)"
+    fi
+done
 # OxygenOS 16's NFC app (system/priv-app/NfcNci) asks for OPPO's NFC HAL
 # (vendor.oplus.hardware.nfc@1.0::IOplusNfc) in a static initializer
 # (NfcChipManager.<clinit> from VendorNfcService), and HwBinder.getService throws
@@ -7406,13 +9227,19 @@ fi
 # - SamsungDeviceHealthManagerService (com.sec.android.sdhms): the image's thermal (SIOP) tables
 #   are the S26 Ultra's; on another phone SiopExpression read a null array, 95 crashes. The
 #   session's heat cap (oneos_switch.sh) does the thermal limiting.
-# - SamsungSmartSuggestions (moneta): needs Samsung keep storage, which guest_storage_guards.py
-#   blocks; "creation failed", 28 crashes.
+# - SamsungSmartSuggestions (moneta): Keep storage is unavailable in the guest.
+#   The exact Fold8 patch uses the app's own storage fallback for this process.
 # ONEOS_GUEST_ONEUI_KEEP_APPS=1 keeps them.
 if grep -q '^ro.build.version.oneui=' "$ROOTFS/system/build.prop" 2>/dev/null && [ "${ONEOS_GUEST_ONEUI_KEEP_APPS:-0}" != 1 ]; then
     for d in "$ROOTFS"/system/priv-app/KnoxGuard "$ROOTFS"/system/priv-app/SamsungDeviceHealthManagerService \
              "$ROOTFS"/system/priv-app/SamsungSmartSuggestions; do
         [ -d "$d" ] && [ ! -L "$d" ] || continue
+        if [ "$ONEUI95_FOLD8" = 1 ] && [ "${d##*/}" = SamsungSmartSuggestions ] &&
+           [ "$(sha256sum "$ROOTFS/system/framework/framework.jar" | cut -d' ' -f1)" = "3a3e65e4a58655f3f77ddf99c7bcc44a0d45c661a245c48024f49e22d7614e86" ] &&
+           [ "$(sha256sum "$d/SamsungSmartSuggestions.apk" 2>/dev/null | cut -d' ' -f1)" = "083ab3ff02b2aa7a92f99e4dd08eae698d71f0d2842e9fb5d065b59a0447f459" ]; then
+            echo "One UI 9.5: kept SamsungSmartSuggestions 7.4.01.9 with its guest-private storage fallback"
+            continue
+        fi
         $BB mount -t tmpfs -o ro,size=4k,mode=755 tmpfs "$d" && \
             echo "Hid guest ${d#"$ROOTFS"/} (One UI image: cannot work in a guest; ONEOS_GUEST_ONEUI_KEEP_APPS=1 keeps it)"
     done
@@ -7422,9 +9249,11 @@ fi
 # (FindDeviceJobExecutorWakeLock, the owner's A36 HyperOS 4 Global, 11-20: 14 min of deep sleep in 5.6 h, 20 % lost
 # in 2 h with the screen off). Stopped, a job started it again within seconds, and HyperOS refuses to disable a
 # system package. Hidden here like the One UI apps below. ONEOS_GUEST_MIUI_FIND_DEVICE=1 keeps it.
+# 0.5.32: the China build (hyperos-lhasa) ships the same package as product/priv-app/MIUIFindDeviceCN.
 if [ "${ONEOS_GUEST_MIUI_FIND_DEVICE:-0}" != 1 ]; then
     for d in "$ROOTFS"/product/priv-app/MiuiFindDevice "$ROOTFS"/system/product/priv-app/MiuiFindDevice \
-             "$ROOTFS"/system/priv-app/MiuiFindDevice "$ROOTFS"/system_ext/priv-app/MiuiFindDevice; do
+             "$ROOTFS"/system/priv-app/MiuiFindDevice "$ROOTFS"/system_ext/priv-app/MiuiFindDevice \
+             "$ROOTFS"/product/priv-app/MIUIFindDeviceCN "$ROOTFS"/system/product/priv-app/MIUIFindDeviceCN; do
         [ -d "$d" ] && [ ! -L "$d" ] || continue
         $BB mount -t tmpfs -o ro,size=4k,mode=755 tmpfs "$d" && \
             echo "Hid guest ${d#"$ROOTFS"/} (Xiaomi Find Device held wakelocks for hours; ONEOS_GUEST_MIUI_FIND_DEVICE=1 keeps it)"
@@ -7435,14 +9264,309 @@ fi
 # One UI 9.0's netd reads (FwmarkCommand structs), so every socket bind to a network failed with
 # EBADMSG and every DNS query with ENONET: Wi-Fi connected, "Internet not available", then
 # NETWORK_SELECTION_PERMANENTLY_DISABLED (A36 run 11). The exported C API is the same.
-if grep -q '^ro.build.version.oneui=' "$ROOTFS/system/build.prop" 2>/dev/null; then
+# 0.5.57: every other image too on a phone with One UI 9.5 (S26 Ultra ebece294, LineageOS 24 on One UI 90500: the
+# same EBADMSG on every bind, "Wi-Fi and data don't work"): its netd reads only the newer protocol, which the
+# images' Android 17.0 libraries do not speak. One UI's library is used only when every library it needs is in the
+# image (it links the platform's libbase/liblog/libc, none of Samsung's); else the image's, said so.
+NETD_OUI=$(getprop ro.build.version.oneui)
+case "$NETD_OUI" in ''|*[!0-9]*) NETD_OUI=0 ;; esac
+if grep -q '^ro.build.version.oneui=' "$ROOTFS/system/build.prop" 2>/dev/null ||
+   { [ "$NETD_OUI" -ge 90500 ] && [ "${ONEOS_GUEST_HOST_NETD_CLIENT:-1}" = 1 ]; }; then
     for b in lib64 lib; do
         g="$ROOTFS/system/$b/libnetd_client.so"
         [ -f "$g" ] && [ -f "/system/$b/libnetd_client.so" ] || continue
         cmp -s "$g" "/system/$b/libnetd_client.so" && continue
+        miss=""
+        for n in $("$BB" strings "/system/$b/libnetd_client.so" 2>/dev/null | "$BB" grep -E '^lib[A-Za-z0-9_+.-]*\.so$' | "$BB" grep -vx libnetd_client.so | "$BB" sort -u); do
+            [ -e "$ROOTFS/system/$b/$n" ] || [ -e "$ROOTFS/apex/com.android.runtime/$b/bionic/$n" ] || miss="$miss $n"
+        done
+        if [ -n "$miss" ]; then
+            echo "!!! netd client: One UI's /system/$b/libnetd_client.so needs$miss, not in the image: the image's kept (One UI $NETD_OUI)"
+            continue
+        fi
         $BB mount --bind -o ro "/system/$b/libnetd_client.so" "$g" && \
-            echo "Bound One UI's /system/$b/libnetd_client.so over the guest's (One UI image: One UI's netd protocol)"
+            echo "Bound One UI's /system/$b/libnetd_client.so over the guest's (One UI $NETD_OUI's netd protocol)"
     done
+fi
+# One UI images (0.5.32): Samsung's Message Guard policy, which One UI's KumihoSync service keeps in /data/system
+# and a guest never gets; MessageGuardSync died on it again and again ("/data/system/Kumiho/Kumiho.policy: open
+# failed: ENOENT", 4 One UI 9.5 reports, S25 01073ad0). One UI's copy, owner, mode and label kept, when the guest
+# has none.
+if grep -q '^ro.build.version.oneui=' "$ROOTFS/system/build.prop" 2>/dev/null && [ -f /data/system/Kumiho/Kumiho.policy ] &&
+   [ -d "$STAGE/data/system" ] && [ ! -L "$STAGE/data/system" ] && [ ! -e "$STAGE/data/system/Kumiho/Kumiho.policy" ] &&
+   [ ! -e "$STAGE/data/system/Kumiho" ] && [ ! -L "$STAGE/data/system/Kumiho" ]; then
+    if "$BB" cp -aT /data/system/Kumiho "$STAGE/data/system/Kumiho" 2>/dev/null; then
+        echo "Message Guard: One UI's /data/system/Kumiho policy copied for the guest"
+    else
+        echo "Message Guard: One UI's policy could not be copied"
+    fi
+fi
+# One UI images on a Galaxy A or M phone (0.5.32): the A series' own Samsung Camera (the Galaxy A36's, One UI on
+# Android 17, out/samcam_a36_pull) over the image's, as the other systems' sets give A phones samcam_a.tar. The
+# image's camera is the S26 Ultra's, and on an A phone's sensors it died at launch in its own tables (A17 48f7d45e:
+# "RESOLUTION_4080X3060_60FPS is not registered"; earlier 1010d28b and 911eea3a, each patched around below). The
+# set's samcam_a_oneui.tar holds SamsungCamera/ (the APK as Samsung signed it, the image's own signer, and in
+# lib/arm64 the five libraries of its 83 that the image lacks); the whole folder is bound over the image's
+# /system/priv-app/SamsungCamera, so the image's precompiled oat goes too. The camera's own data (made by the
+# image's newer 17.5) is cleared once whenever the camera changes. ONEOS_ONEUI_A_CAMERA=0 keeps the image's.
+ONEUI_A_CAMERA=0
+OAC_TAR="$STAGE/samcam_a_oneui.tar"
+OAC_DIR="$STAGE/samcam_a_oneui"
+OAC_DST="$ROOTFS/system/priv-app/SamsungCamera"
+if [ "$A17_ON_A16" = 1 ] && [ "$A16_CAMERA" = 0 ]; then
+    # Experimental One UI 9.5 on One UI 8 (A17_ON_A16 above): no Samsung Camera at all, neither the A series' nor
+    # the image's. An empty read-only tmpfs over the image's folder, as for the One UI apps hidden above, so
+    # the package manager never installs it and nothing starts the camera with One UI 9.0's codes.
+    if [ -d "$OAC_DST" ] && [ ! -L "$OAC_DST" ]; then
+        $BB umount -l "$OAC_DST" 2>/dev/null || true
+        $BB mount -t tmpfs -o ro,size=4k,mode=755 tmpfs "$OAC_DST" &&
+            echo "Hid guest ${OAC_DST#"$ROOTFS"/} (experimental One UI 9.5 on One UI 8: camera off)" ||
+            echo "!!! Experimental One UI 9.5 on One UI 8: could not hide ${OAC_DST#"$ROOTFS"/}"
+    fi
+fi
+# 0.5.35, MediaTek A and M phones: the phone's own Samsung Camera from its One UI, not the A36's. The A36's (a
+# Snapdragon phone's) asks the sensor for its staggered HDR, which MediaTek's camera driver refuses (A17 0d249e83,
+# 0.5.34: "MtkCam/HalSensor: SENSOR_CMD_SET_SWITCH_TG_FOR_STAGGER error", then every preview frame dropped as a
+# buffer error); the phone's own was made for that sensor and chip. One UI's /system/priv-app/SamsungCamera bound
+# read-only over the image's; its data cleared once when the camera changes, as below.
+# ONEOS_ONEUI_HOST_CAMERA=0 keeps the A36's on these phones too.
+HCAM_DIR=/system/priv-app/SamsungCamera
+if [ "$A17_ON_A16" != 1 ] && [ "$ONEUI95_TAB_S9_FE" = 1 ] && [ "${TAB_CAM_COMPAT:-0}" = 1 ] && [ "${ONEOS_ONEUI_HOST_CAMERA:-1}" = 1 ] &&
+   [ -d "$OAC_DST" ] && [ ! -L "$OAC_DST" ] && [ -f "$HCAM_DIR/SamsungCamera.apk" ] && [ ! -L "$HCAM_DIR/SamsungCamera.apk" ] &&
+   [ -f "$GUEST_SYSTEM_EXT/framework/OneOSTabS9FeCamCompat.jar" ] &&
+   [ -f "$ROOTFS/system/etc/permissions/worker_wrapper_compat.xml" ] && [ ! -L "$ROOTFS/system/etc/permissions/worker_wrapper_compat.xml" ]; then
+    TFC_DIR="$STAGE/tab_s9_fe_cam/SamsungCamera"
+    # Keep the APK and its native dependency set in sync. The camera's isolated
+    # classloader checks this package's lib/arm64 directory before the guest's
+    # /system/lib64, including for the Samsung public libraries in uses-native-library.
+    # Stage the host's Samsung camera stacks even when the donor has a same-named
+    # library: several donor One UI 9.5 builds contain Armv8.4+ code that SIGILLs on
+    # this Armv8.2 tablet. Do not put these replacements in the system lib64 overlay.
+    TFC_LIBS_ST="$(for hlib in /system/lib64/*vexfwk*.so /system/lib64/*arcsoft*.so \
+        /system/lib64/*camera*.so /system/lib64/*polarr*.so /system/lib64/*quram*.so \
+        /system/lib64/*spenocr*.so /system/lib64/*media.samsung.so /system/lib64/*snap.samsung.so \
+        /system/lib64/libheifcapture.so /system/lib64/libimage_io.so /system/lib64/libmpbase.so \
+        /system/lib64/libpadm.so /system/lib64/libppvdis_wrapper.so /system/lib64/libsccore.so \
+        /system/lib64/libsembitmapcolorspace.so /system/lib64/libsemimagecrop.so \
+        /system/lib64/libsecultrahdr.so /system/lib64/libsheif.so /system/lib64/libfloatingfeature.so \
+        /system/lib64/libexif.so /system/lib64/libmotionphoto_utils.so /system/lib64/libnativecfms.so \
+        /system/lib64/libsavsvc.so \
+        /system/lib64/libsum*.so /system/lib64/libsume*.so /system/lib64/xmp_toolkit_sdk.so \
+        /system/lib64/vexfwk_service_aidl-ndk.so \
+        /system/lib64/vendor.samsung.hardware.snap-V3-ndk.so \
+        /apex/com.samsung.android.media.imagecodec.system/lib64/libimagecodec.media.quram.so \
+        /apex/com.samsung.android.media.imagecodec.system/lib64/libsavscmn.so; do
+        [ -f "$hlib" ] || continue
+        stat -c '%n:%s:%Y' "$hlib" 2>/dev/null
+    done | sort -u | sha256sum | cut -c1-16)"
+    TFC_ST="$(stat -c %s:%Y "$HCAM_DIR/SamsungCamera.apk" 2>/dev/null):$TFC_LIBS_ST:host-camera-libs-v3"
+    tab_cam_stage_host_libs() {
+        for hlib in /system/lib64/*.camera.samsung.so /system/lib64/*.arcsoft.so \
+            /system/lib64/*.vexfwk.samsung.so /system/lib64/*.polarr.so /system/lib64/*.quram.so \
+            /system/lib64/*.spenocr.samsung.so /system/lib64/*.media.samsung.so \
+            /system/lib64/*.snap.samsung.so /system/lib64/libheifcapture.so \
+            /system/lib64/libimage_io.so /system/lib64/libmpbase.so /system/lib64/libpadm.so \
+            /system/lib64/libppvdis_wrapper.so /system/lib64/libsccore.so \
+            /system/lib64/libsembitmapcolorspace.so /system/lib64/libsemimagecrop.so \
+            /system/lib64/libsecultrahdr.so /system/lib64/libsheif.so /system/lib64/libfloatingfeature.so \
+            /system/lib64/libexif.so /system/lib64/libmotionphoto_utils.so /system/lib64/libnativecfms.so \
+            /system/lib64/libsavsvc.so \
+            /system/lib64/libsum*.so /system/lib64/libsume*.so /system/lib64/xmp_toolkit_sdk.so \
+            /system/lib64/vexfwk_service_aidl-ndk.so \
+            /system/lib64/vendor.samsung.hardware.snap-V3-ndk.so \
+            /apex/com.samsung.android.media.imagecodec.system/lib64/libimagecodec.media.quram.so \
+            /apex/com.samsung.android.media.imagecodec.system/lib64/libsavscmn.so; do
+            [ -f "$hlib" ] || continue
+            b="${hlib##*/}"
+            [ -e "$TFC_DIR/lib/arm64/$b" ] && continue
+            cp "$hlib" "$TFC_DIR/lib/arm64/$b" 2>/dev/null || return 1
+        done
+        # Preserve the previous missing-only fallback for unsuffixed camera helpers
+        # such as libtensorflowLite2_11_0_dynamic_camera.so. This deliberately
+        # leaves guest core libraries (libcamera_client, graphics, OpenCL, etc.) alone.
+        for hlib in /system/lib64/*vexfwk*.so /system/lib64/*arcsoft*.so \
+            /system/lib64/*camera*.so /system/lib64/*polarr*.so; do
+            [ -f "$hlib" ] || continue
+            b="${hlib##*/}"
+            [ -e "$TFC_DIR/lib/arm64/$b" ] && continue
+            [ -e "$ROOTFS/system/lib64/$b" ] && continue
+            cp "$hlib" "$TFC_DIR/lib/arm64/$b" 2>/dev/null || return 1
+        done
+        # Never override guest /system/lib64 libraries that link Android/One UI
+        # platform C++ ABIs: host One UI 9.0 builds reference removed/changed
+        # One UI 9.5 symbols (e.g. android::Rect::EMPTY_RECT in
+        # libcore2nativeutil.camera.samsung.so -> black preview). Verified clean
+        # of Armv8.4+ instructions in guest One UI 9.5 builds.
+        # Exception: keep host libsnap_aidl.snap.samsung.so (uses only NDK
+        # libbinder_ndk + vendor.samsung.hardware.snap-V3-ndk, no C++ libbinder
+        # imports); donor S26U's 9.5 libsnap_aidl redirects Portrait /LFS_11_3
+        # to nonexistent /system/lib64/libenn_wrapper_system.so -> SIGSEGV.
+        if command -v readelf >/dev/null 2>&1; then
+            for b in $(readelf -d "$TFC_DIR/lib/arm64"/*.so 2>/dev/null | $BB awk '
+                /^File: / { cur = $2; sub(".*/", "", cur); next }
+                cur == "libsnap_aidl.snap.samsung.so" { next }
+                /\(NEEDED\)/ && /\[(libgui|libui|libhwui|libstagefright|libstagefright_foundation|libmedia|libmedia_omx|libandroid_runtime|libbinder)\.so\]/ {
+                    if (!seen[cur]++) print cur
+                }
+            '); do
+                [ -e "$ROOTFS/system/lib64/$b" ] && rm -f "$TFC_DIR/lib/arm64/$b"
+            done
+        else
+            for p in \
+                "$TFC_DIR/lib/arm64/libcore2nativeutil.camera.samsung.so" \
+                "$TFC_DIR/lib/arm64/libsurfaceutil.camera.samsung.so" \
+                "$TFC_DIR/lib/arm64/libsecimaging.camera.samsung.so" \
+                "$TFC_DIR/lib/arm64/libsecimaging_pdk.camera.samsung.so" \
+                "$TFC_DIR/lib/arm64/libsecjpeginterface.camera.samsung.so" \
+                "$TFC_DIR/lib/arm64/libmotionphoto_jni.media.samsung.so" \
+                "$TFC_DIR/lib/arm64/libmotionphoto_utils.so" \
+                "$TFC_DIR/lib/arm64/libmotionphoto_utils_jni.media.samsung.so" \
+                "$TFC_DIR/lib/arm64/libapex_motionphoto_utils_jni.media.samsung.so" \
+                "$TFC_DIR/lib/arm64/libheifcapture.so" \
+                "$TFC_DIR/lib/arm64/libheifcapture_jni.media.samsung.so" \
+                "$TFC_DIR/lib/arm64/libsemimagecrop.so" \
+                "$TFC_DIR/lib/arm64/libsemimagecrop_jni.media.samsung.so" \
+                "$TFC_DIR/lib/arm64/libsimba.media.samsung.so" \
+                "$TFC_DIR/lib/arm64/libsimba.decoder.media.samsung.so" \
+                "$TFC_DIR/lib/arm64/libnativecfms.so" \
+                "$TFC_DIR/lib/arm64"/libsum*.so \
+                "$TFC_DIR/lib/arm64"/libsume*.so; do
+                [ -e "$p" ] || continue
+                b="${p##*/}"
+                [ -e "$ROOTFS/system/lib64/$b" ] && rm -f "$p"
+            done
+        fi
+        return 0
+    }
+    if [ "$(cat "$STAGE/tab_s9_fe_cam/.from_host" 2>/dev/null)" != "$TFC_ST" ] || [ ! -f "$TFC_DIR/SamsungCamera.apk" ]; then
+        rm -rf "$STAGE/tab_s9_fe_cam" && mkdir -p "$TFC_DIR/lib/arm64" &&
+            cp "$HCAM_DIR/SamsungCamera.apk" "$TFC_DIR/SamsungCamera.apk" &&
+            tab_cam_stage_host_libs && echo "$TFC_ST" > "$STAGE/tab_s9_fe_cam/.from_host" ||
+            echo "!!! Camera: failed to stage host Tab S9 FE SamsungCamera.apk/native libraries"
+    fi
+    if [ -f "$TFC_DIR/SamsungCamera.apk" ]; then
+        chown -R 0:0 "$TFC_DIR"
+        chmod 755 "$TFC_DIR" "$TFC_DIR/lib" "$TFC_DIR/lib/arm64" 2>/dev/null
+        chmod 644 "$TFC_DIR/SamsungCamera.apk" "$TFC_DIR"/lib/arm64/*.so 2>/dev/null
+        $BB chcon -R u:object_r:system_file:s0 "$TFC_DIR" 2>/dev/null || true
+        $BB umount -l "$OAC_DST" 2>/dev/null || true
+        $BB umount -l "$ROOTFS/system/etc/permissions/worker_wrapper_compat.xml" 2>/dev/null || true
+        WWC_XML="$STAGE/data/oneos_worker_wrapper_compat.xml"
+        printf '<?xml version="1.0" encoding="utf-8"?>\n<permissions>\n    <library name="oneos_tab_s9_fe_cam_compat" file="/system_ext/framework/OneOSTabS9FeCamCompat.jar" />\n    <library name="worker_wrapper_compat" file="/system/framework/worker_wrapper_compat.jar" dependency="oneos_tab_s9_fe_cam_compat" />\n    <feature name="com.samsung.android.camera.cameraserviceworker" version="2" />\n</permissions>\n' > "$WWC_XML"
+        chown 0:0 "$WWC_XML"; chmod 644 "$WWC_XML"
+        $BB chcon u:object_r:system_file:s0 "$WWC_XML" 2>/dev/null || true
+        if $BB mount --bind "$TFC_DIR" "$OAC_DST" &&
+           $BB mount --bind "$WWC_XML" "$ROOTFS/system/etc/permissions/worker_wrapper_compat.xml"; then
+            $BB mount -o remount,bind,ro "$OAC_DST" 2>/dev/null || true
+            $BB mount -o remount,bind,ro "$ROOTFS/system/etc/permissions/worker_wrapper_compat.xml" 2>/dev/null || true
+            # SamsungCamera opens its camera features and ML models by absolute
+            # /system/cameradata and /system/saiv paths. Keep those in sync with
+            # this tablet's host camera, rather than the S26 donor's sensor/model set.
+            for d in cameradata saiv; do
+                host_cam_data="/system/$d"
+                guest_cam_data="$ROOTFS/system/$d"
+                [ -d "$host_cam_data" ] && [ ! -L "$host_cam_data" ] &&
+                    [ -d "$guest_cam_data" ] && [ ! -L "$guest_cam_data" ] || continue
+                $BB umount -l "$guest_cam_data" 2>/dev/null || true
+                if $BB mount --bind "$host_cam_data" "$guest_cam_data"; then
+                    $BB mount --make-rslave "$guest_cam_data" 2>/dev/null || true
+                    $BB mount -o remount,bind,ro "$guest_cam_data" 2>/dev/null || true
+                    echo "Camera: Tab S9 FE host /system/$d model data bound over donor's"
+                else
+                    echo "!!! Camera: Tab S9 FE host /system/$d data could not be bound"
+                fi
+            done
+            ONEUI_A_CAMERA=1
+            OAC_ID="tab-host:$(sha256sum "$TFC_DIR/SamsungCamera.apk" | cut -c1-16)"
+            if [ "$(cat "$STAGE/data/oneos_camera_variant" 2>/dev/null)" != "$OAC_ID" ]; then
+                for d in "$STAGE/data/user/0/com.sec.android.app.camera" "$STAGE/data/user_de/0/com.sec.android.app.camera"; do
+                    [ -d "$d" ] && [ ! -L "$d" ] && rm -rf "${d:?}"/shared_prefs "${d:?}"/databases "${d:?}"/files "${d:?}"/cache 2>/dev/null
+                done
+                rm -f "$STAGE/data/oneos_camera_variant" && echo "$OAC_ID" > "$STAGE/data/oneos_camera_variant"
+                echo "Camera: the camera's data cleared (another camera than last session)"
+            fi
+            echo "Camera: Tab S9 FE host SamsungCamera.apk + OneOSTabS9FeCamCompat.jar bound ($(ls "$TFC_DIR/lib/arm64" 2>/dev/null | wc -l) extra host libs)"
+        else
+            $BB umount -l "$OAC_DST" 2>/dev/null
+            $BB umount -l "$ROOTFS/system/etc/permissions/worker_wrapper_compat.xml" 2>/dev/null
+            echo "!!! Camera: Tab S9 FE host camera bind failed; falling back to image camera"
+        fi
+    fi
+fi
+if [ "$A17_ON_A16" != 1 ] && [ $ONEUI_A_CAMERA = 0 ] && grep -q '^ro.build.version.oneui=' "$ROOTFS/system/build.prop" 2>/dev/null && [ "${ONEOS_ONEUI_A_CAMERA:-1}" = 1 ] &&
+   [ "${ONEOS_ONEUI_HOST_CAMERA:-1}" = 1 ] && [ -d "$OAC_DST" ] && [ ! -L "$OAC_DST" ] &&
+   [ -f "$HCAM_DIR/SamsungCamera.apk" ] && [ ! -L "$HCAM_DIR" ] && [ ! -L "$HCAM_DIR/SamsungCamera.apk" ]; then
+    case "$(getprop ro.product.model):$(getprop ro.soc.manufacturer):$(getprop ro.board.platform)" in
+        SM-[AM]*:[Mm]ediatek:*|SM-[AM]*:MediaTek:*|SM-[AM]*:MEDIATEK:*|SM-[AM]*:*:mt[0-9]*)
+            $BB umount -l "$OAC_DST" 2>/dev/null || true
+            if $BB mount --bind "$HCAM_DIR" "$OAC_DST" && $BB mount -o remount,bind,ro "$OAC_DST" 2>/dev/null; [ -f "$OAC_DST/SamsungCamera.apk" ]; then
+                ONEUI_A_CAMERA=1
+                OAC_ID="host:$(sha256sum "$HCAM_DIR/SamsungCamera.apk" | cut -c1-16)"
+                if [ "$(cat "$STAGE/data/oneos_camera_variant" 2>/dev/null)" != "$OAC_ID" ]; then
+                    for d in "$STAGE/data/user/0/com.sec.android.app.camera" "$STAGE/data/user_de/0/com.sec.android.app.camera"; do
+                        [ -d "$d" ] && [ ! -L "$d" ] && rm -rf "${d:?}"/shared_prefs "${d:?}"/databases "${d:?}"/files "${d:?}"/cache 2>/dev/null
+                    done
+                    rm -f "$STAGE/data/oneos_camera_variant" && echo "$OAC_ID" > "$STAGE/data/oneos_camera_variant"
+                    echo "Camera: the camera's data cleared (another camera than last session)"
+                fi
+                echo "Camera: this $(getprop ro.product.model)'s own Samsung Camera (One UI's, $(getprop ro.soc.manufacturer) $(getprop ro.board.platform)) bound over the image's"
+            else
+                $BB umount -l "$OAC_DST" 2>/dev/null
+                echo "!!! Camera: the phone's own camera could not be bound; trying the A series' camera"
+            fi ;;
+    esac
+fi
+# 0.5.35: a One UI image on an A or M phone that skips the A series' camera says why (an A17 on 0.5.34,
+# report b23c750d, had the set's samcam_a_oneui.tar and no camera line at all).
+if [ "$A17_ON_A16" != 1 ] && [ $ONEUI_A_CAMERA = 0 ] && grep -q '^ro.build.version.oneui=' "$ROOTFS/system/build.prop" 2>/dev/null; then
+    case "$(getprop ro.product.model)" in
+        SM-A*|SM-M*)
+            if [ "${ONEOS_ONEUI_A_CAMERA:-1}" != 1 ]; then echo "Camera: the A series' camera not used (ONEOS_ONEUI_A_CAMERA=0)"
+            elif [ ! -f "$OAC_TAR" ] || [ -L "$OAC_TAR" ]; then echo "Camera: the A series' camera not used: no samcam_a_oneui.tar in the stage ($(ls -l "$OAC_TAR" 2>&1 | cut -c1-120))"
+            elif [ ! -d "$OAC_DST" ] || [ -L "$OAC_DST" ]; then echo "Camera: the A series' camera not used: the image has no plain system/priv-app/SamsungCamera folder ($(ls -ld "$OAC_DST" 2>&1 | cut -c1-120))"
+            elif [ -L "$OAC_DIR" ]; then echo "Camera: the A series' camera not used: $OAC_DIR is a link"
+            fi ;;
+    esac
+fi
+if [ "$A17_ON_A16" != 1 ] && [ $ONEUI_A_CAMERA = 0 ] && grep -q '^ro.build.version.oneui=' "$ROOTFS/system/build.prop" 2>/dev/null && [ "${ONEOS_ONEUI_A_CAMERA:-1}" = 1 ] &&
+   [ -f "$OAC_TAR" ] && [ ! -L "$OAC_TAR" ] && [ -d "$OAC_DST" ] && [ ! -L "$OAC_DST" ] && [ ! -L "$OAC_DIR" ]; then
+    case "$(getprop ro.product.model)" in
+        SM-A*|SM-M*)
+            st="$(stat -c %s:%Y "$OAC_TAR")"
+            if [ "$(cat "$OAC_DIR/.from_tar" 2>/dev/null)" != "$st" ]; then
+                rm -rf "$OAC_DIR" && mkdir -p "$OAC_DIR" && $BB tar -xf "$OAC_TAR" -C "$OAC_DIR" && echo "$st" > "$OAC_DIR/.from_tar" ||
+                    echo "Camera: samcam_a_oneui.tar did not unpack"
+            fi
+            OAC_SRC="$OAC_DIR/SamsungCamera"
+            if [ -f "$OAC_SRC/SamsungCamera.apk" ] && [ ! -L "$OAC_SRC" ]; then
+                chown -R 0:0 "$OAC_SRC"; chmod 755 "$OAC_SRC" "$OAC_SRC/lib" "$OAC_SRC/lib/arm64" 2>/dev/null
+                chmod 644 "$OAC_SRC/SamsungCamera.apk" "$OAC_SRC"/lib/arm64/*.so 2>/dev/null
+                $BB chcon -R u:object_r:system_file:s0 "$OAC_SRC" 2>/dev/null || true
+                $BB umount -l "$OAC_DST" 2>/dev/null || true
+                if $BB mount --bind "$OAC_SRC" "$OAC_DST" && $BB mount -o remount,bind,ro "$OAC_DST" 2>/dev/null; [ -f "$OAC_DST/lib/arm64/libFoodDetector.camera.samsung.so" ]; then
+                    ONEUI_A_CAMERA=1
+                    OAC_ID="a36:$(sha256sum "$OAC_SRC/SamsungCamera.apk" | cut -c1-16)"
+                    if [ "$(cat "$STAGE/data/oneos_camera_variant" 2>/dev/null)" != "$OAC_ID" ]; then
+                        for d in "$STAGE/data/user/0/com.sec.android.app.camera" "$STAGE/data/user_de/0/com.sec.android.app.camera"; do
+                            [ -d "$d" ] && [ ! -L "$d" ] && rm -rf "${d:?}"/shared_prefs "${d:?}"/databases "${d:?}"/files "${d:?}"/cache 2>/dev/null
+                        done
+                        rm -f "$STAGE/data/oneos_camera_variant" && echo "$OAC_ID" > "$STAGE/data/oneos_camera_variant"
+                        echo "Camera: the camera's data cleared (another camera than last session)"
+                    fi
+                    echo "Camera: the A series' Samsung Camera (the Galaxy A36's) bound over the image's for this $(getprop ro.product.model)"
+                else
+                    $BB umount -l "$OAC_DST" 2>/dev/null
+                    echo "!!! Camera: the A series' camera could not be bound; the image's own stays"
+                fi
+            fi ;;
+    esac
+fi
+if [ $ONEUI_A_CAMERA = 0 ] && [ -f "$STAGE/data/oneos_camera_variant" ] && grep -q '^ro.build.version.oneui=' "$ROOTFS/system/build.prop" 2>/dev/null; then
+    # Back to the image's camera after an A-series one: its data goes once the same way.
+    for d in "$STAGE/data/user/0/com.sec.android.app.camera" "$STAGE/data/user_de/0/com.sec.android.app.camera"; do
+        [ -d "$d" ] && [ ! -L "$d" ] && rm -rf "${d:?}"/shared_prefs "${d:?}"/databases "${d:?}"/files "${d:?}"/cache 2>/dev/null
+    done
+    rm -f "$STAGE/data/oneos_camera_variant"
 fi
 # One UI images (0.5.22): the image's software features on the phone's hardware features, and
 # the phone's camera configuration (A36 run 12: the S26 Ultra's camera app read the S26 Ultra's
@@ -7454,18 +9578,29 @@ fi
 # - $STAGE/data/oneos_cameradata: a copy of One UI's /system/cameradata.
 rm -rf "$STAGE/data/oneos_cameradata" "$STAGE/data/oneos_floating_feature.xml" "$STAGE/data/oneos_floating_feature.xml.tmp" "$STAGE/data/oneos_system_floating_feature.xml" "$STAGE/data/oneos_system_floating_feature.xml.tmp"
 if grep -q '^ro.build.version.oneui=' "$ROOTFS/system/build.prop" 2>/dev/null && [ -d "$STAGE/data" ]; then
-    if [ -d /system/cameradata ] && cp -a /system/cameradata "$STAGE/data/oneos_cameradata" 2>/dev/null; then
+    # 0.5.32: not on the phone the image was built from (S26 Ultra 9.0 host, ed9a5fe0: its One UI 9.0 cameradata
+    # under the image's 9.5 camera, "get : argument is invalid - 90500" in CameraApplication.onCreate): there the
+    # image's own cameradata is the camera's, of its own version.
+    IMG_MODEL=$(sed -n 's/^ro.product.system.model=//p' "$ROOTFS/system/build.prop" 2>/dev/null | head -n 1)
+    HOST_MODEL=$(getprop ro.product.model)
+    CAMDATA_OWN=0
+    case "$IMG_MODEL:$HOST_MODEL" in
+        SM-?????*:SM-?????*) [ "$(echo "$IMG_MODEL" | cut -c1-7)" = "$(echo "$HOST_MODEL" | cut -c1-7)" ] && CAMDATA_OWN=1 ;;
+    esac
+    [ $CAMDATA_OWN = 1 ] && echo "Camera: this $HOST_MODEL is the image's own model ($IMG_MODEL): the image's /system/cameradata stays"
+    if [ $CAMDATA_OWN = 0 ] && [ -d /system/cameradata ] && cp -a /system/cameradata "$STAGE/data/oneos_cameradata" 2>/dev/null; then
         # Shooting modes the image's camera app has no table entry for (One UI 9.5's, on the A36:
         # "There is no matched ShootingModeIdByName with : LIVE_FOCUS_LITE", run 13) are left empty,
         # the answer for "no such mode"; MACRO's mode entry is turned off with it.
         cf="$STAGE/data/oneos_cameradata/camera-feature.xml"
-        [ -f "$cf" ] && sed -i -e 's/="LIVE_FOCUS_LITE"/=""/g' \
+        # Both only for the image's own (S26 Ultra) camera: the A series' one (above) knows the A phones' modes and sizes.
+        [ -f "$cf" ] && [ "$ONEUI_A_CAMERA" = 0 ] && sed -i -e 's/="LIVE_FOCUS_LITE"/=""/g' \
             -e '/name="SHOOTING_MODE_MACRO"/{s/back="MACRO"/back=""/;s/enable="true"/enable="false"/}' "$cf"
         # Picture sizes the image's camera app has no entry for (One UI 9.5's knows the 170 below, the
         # RESOLUTION_* of its resolution table; 11-20 report 1010d28b, A17: "getResolution : argument is invalid
         # - 3408x2556", the camera never opened) become the known size of the same shape, the largest not
         # bigger (else the smallest bigger one). Only for the S948B image's app (ro.product.system.model).
-        if [ -f "$cf" ] && grep -q '^ro.product.system.model=SM-S948' "$ROOTFS/system/build.prop" 2>/dev/null; then
+        if [ -f "$cf" ] && [ "$ONEUI_A_CAMERA" = 0 ] && grep -q '^ro.product.system.model=SM-S948' "$ROOTFS/system/build.prop" 2>/dev/null; then
             CAMRES="3264x2448 2560x1920 2048x1536 1600x1200 1280x960 640x480 1920x1080 1280x720 352x288 320x240 176x144 3264x1836 2560x1440 2048x1152 2592x1944 1440x1080 4128x3096 4128x2322 1024x576 3840x2160 5312x2988 3984x2988 2976x2976 1072x1072 2448x2448 4608x2592 1440x1440 1920x1440 2592x1458 3344x3344 1936x1936 1920x1920 1088x1088 2576x1932 960x960 4608x3456 4032x3024 4032x2268 2880x2160 3024x3024 2160x2160 1066x800 800x800 1616x1212 1600x900 720x720 3456x3456 1536x1536 720x540 540x540 3088x3088 4032x1960 3264x1592 2224x1080 3648x2052 3648x2736 2736x2736 4032x1908 3968x2232 3968x1880 2280x1080 4608x2184 2288x1080 3216x1528 2640x1288 3216x1808 2640x1488 2944x2208 2640x1980 2208x2208 1968x1968 4032x1800 4032x1816 3968x1784 2400x1080 3216x1448 4000x1800 4000x2252 4000x3000 2992x2992 9248x6936 7680x4320 12000x9000 7296x5472 5888x4416 3840x1644 1920x824 7680x3296 4000x1868 3968x1852 3216x1500 2320x1080 8160x6120 3968x1832 2336x1080 4000x1844 3216x1488 4000x1848 3392x1564 3392x1580 3392x1908 3392x2544 2544x2544 16320x12240 3840x1648 7936x4464 5472x5472 7936x3700 7936x3664 7936x3572 8160x4592 6112x6112 8160x3808 8160x3768 9248x5204 6928x6928 9248x4312 9248x4268 9248x4164 12000x6752 8992x8992 12000x5596 12000x5540 12000x5400 16320x9180 12240x12240 16320x7612 16320x7532 7680x3248 3840x1624 2560x1080 1712x720 7680x2784 3840x1392 2976x1080 1984x720 1920x808 1920x696 4000x1716 3968x1700 4000x1688 4000x1456 3840x2880 5712x4284 5712x3212 4272x4272 5712x2636 7680x2160 3968x1116 3328x936 2240x630 1920x540 4000x1124 3056x1412 3056x1720 3056x2296 2288x2288 1920x2160 3840x4320 4640x3480 4640x2612 3472x3472 4640x2142 4640x1988 3008x2256 3008x1692 2256x2256 3008x1388 4080x3060 960x540"
             if $BB awk -v known="$CAMRES" '
                 BEGIN { n = split(known, k, " "); for (i = 1; i <= n; i++) ok[k[i]] = 1 }
@@ -7537,6 +9672,227 @@ if grep -q '^ro.build.version.oneui=' "$ROOTFS/system/build.prop" 2>/dev/null &&
             rm -f "$STAGE/data/oneos_system_floating_feature.xml.tmp"
             echo "!!! Floating features: the image's /system/etc list not rewritten"
         fi
+    fi
+fi
+# The S26 Ultra donor does not describe the Fold8's cover or wide inner screen.
+# Home (TouchWizHome 18.5.00.113) reads the FOLD and LANDSCAPE_FOLD flags before
+# choosing separate cover/main layouts. Keep its native mirroring preference.
+# Both floating feature files can supply defaults, so give them the same values
+# derived from the Fold8. The 20271 floor and the optional ProScan capability
+# apply to this guest only and preserve the donor's other scanner solutions.
+if [ "${ONEOS_PROFILE:-}" = f8 ] && [ "$FORM" = fold ] &&
+   [ "${ONEOS_ONEUI_FLOATING:-1}" = 1 ] &&
+   grep -qx 'ro.build.PDA=S948BXXU6ZZKN' "$ROOTFS/system/build.prop" 2>/dev/null; then
+    oneui95_fold8_features() {
+        local input="$1" output="$2" scanner="$3"
+        awk -v scanner="$scanner" '
+            function set_feature(key, value) {
+                if (!(key in values)) order[++count] = key
+                values[key] = value
+            }
+            function read_feature(line,    tag) {
+                if (!match(line, /<SEC_FLOATING_FEATURE_[A-Z0-9_]+>/)) return ""
+                tag = substr(line, RSTART + 1, RLENGTH - 2)
+                content = substr(line, RSTART + RLENGTH)
+                sub(/<.*/, "", content)
+                return tag
+            }
+            function print_feature(key) {
+                print "    <" key ">" values[key] "</" key ">"
+            }
+            BEGIN {
+                fold = "SEC_FLOATING_FEATURE_FRAMEWORK_SUPPORT_FOLDABLE_TYPE_FOLD"
+                wide = "SEC_FLOATING_FEATURE_FRAMEWORK_SUPPORT_FOLDABLE_TYPE_LANDSCAPE_FOLD"
+                half = "SEC_FLOATING_FEATURE_FRAMEWORK_SUPPORT_HALF_FOLDED_MODE"
+                sip = "SEC_FLOATING_FEATURE_SIP_CONFIG_FOLD_UX_VERSION"
+                taskbar = "SEC_FLOATING_FEATURE_LAUNCHER_SUPPORT_TASKBAR"
+                wallpaper = "SEC_FLOATING_FEATURE_LOCKSCREEN_CONFIG_WALLPAPER_STYLE"
+                brand = "SEC_FLOATING_FEATURE_SETTINGS_CONFIG_BRAND_NAME"
+                statusbar = "SEC_FLOATING_FEATURE_SYSTEMUI_CONFIG_STATUSBAR_CONTAINER_POSITION"
+                navigation = "SEC_FLOATING_FEATURE_FRAMEWORK_CONFIG_NAVIGATION_BAR_THEME"
+                subdisplay = "SEC_FLOATING_FEATURE_LOCKSCREEN_CONFIG_SUBDISPLAY_POLICY"
+                camera_indicator = "SEC_FLOATING_FEATURE_LOCKSCREEN_CONFIG_PUNCHHOLE_VI"
+                ai = "SEC_FLOATING_FEATURE_COMMON_CONFIG_AI_VERSION"
+                scan = "SEC_FLOATING_FEATURE_CAMERA_DOCUMENTSCAN_SOLUTIONS"
+                separator = "SEC_FLOATING_FEATURE_AUDIO_CONFIG_MULTISOURCE_SEPARATOR"
+                call_audio = "SEC_FLOATING_FEATURE_AUDIO_CONFIG_AUDIO_ERASER"
+                set_feature(call_audio, "VOICE")
+                set_feature(ai, "20271")
+            }
+            FILENAME != ARGV[3] {
+                key = read_feature($0)
+                if ((key == fold || key == wide || key == half || key == taskbar) && content == "TRUE")
+                    set_feature(key, content)
+                if (key == sip && content ~ /^[0-9]+$/ && content + 0 > 0)
+                    set_feature(key, content)
+                if (key == wallpaper && content ~ /^[A-Z0-9_,]+$/ && content ~ /(^|,)LID(,|$)/)
+                    set_feature(key, content)
+                if (key == brand && content ~ /^Galaxy Z Fold8( [A-Za-z0-9 ]+)?$/)
+                    set_feature(key, content)
+                if ((key == statusbar || key == subdisplay) && content ~ /^[A-Za-z0-9_,]+$/)
+                    set_feature(key, content)
+                if (key == navigation && content ~ /^[A-Za-z0-9_|]+$/)
+                    set_feature(key, content)
+                if (key == separator && content ~ /^[A-Za-z0-9_.,{} ]+$/)
+                    host_separator = content
+                if (key == camera_indicator && content ~ /^[A-Za-z0-9_.,:]+$/)
+                    set_feature(key, content)
+                next
+            }
+            {
+                key = read_feature($0)
+                if (key == ai && content ~ /^[0-9]+$/ && content + 0 > values[ai] + 0)
+                    set_feature(key, content)
+                if (key == scan && scanner && content ~ /^[A-Z0-9_,]+$/) {
+                    if (content !~ /(^|,)DOC_TYPE_DETECTOR(,|$)/)
+                        set_feature(key, content ",DOC_TYPE_DETECTOR")
+                }
+                if (key == separator) {
+                    if (content != "")
+                        has_separator = 1
+                    else if (host_separator != "")
+                        next
+                }
+                if (key in values) {
+                    if (!(key in written)) print_feature(key)
+                    written[key] = 1
+                    next
+                }
+                if ($0 ~ /<\/SecFloatingFeatureSet>/) {
+                    if (!has_separator && host_separator != "") {
+                        values[separator] = host_separator
+                        print_feature(separator)
+                    }
+                    for (i = 1; i <= count; i++)
+                        if (!(order[i] in written)) print_feature(order[i])
+                    closed = 1
+                }
+                print
+            }
+            END { if (!closed || !(fold in values) || !(wide in values)) exit 1 }
+        ' /vendor/etc/floating_feature.xml /system/etc/floating_feature.xml "$input" > "$output"
+    }
+    f8_vendor="$STAGE/data/oneos_floating_feature.xml"
+    f8_system="$STAGE/data/oneos_system_floating_feature.xml"
+    f8_scanner=0
+    [ ! -f "$ROOTFS/system/priv-app/VexScanner/VexScanner.apk" ] || f8_scanner=1
+    if [ -s "$f8_vendor" ] && [ -s "$f8_system" ] &&
+       oneui95_fold8_features "$f8_vendor" "$f8_vendor.f8" "$f8_scanner" &&
+       oneui95_fold8_features "$f8_system" "$f8_system.f8" "$f8_scanner" &&
+       chown 0:0 "$f8_vendor.f8" "$f8_system.f8" &&
+       chmod 644 "$f8_vendor.f8" "$f8_system.f8"; then
+        mv -f "$f8_vendor.f8" "$f8_vendor" && mv -f "$f8_system.f8" "$f8_system" &&
+            echo "Floating features: Fold8 cover, wide inner screen and AI 20271 floor (Vex Scanner present: $f8_scanner)"
+    else
+        echo "!!! Floating features: could not apply the Fold8 profile to both files"
+    fi
+    rm -f "$f8_vendor.f8" "$f8_system.f8"
+fi
+# Galaxy Tabs on One UI 9.5 (generalized from Tab S9 FE PR #371 to all Galaxy Tabs):
+# Preserve the tablet's floating features (Taskbar, brand name, navbar theme, LCD
+# panel flags, and tablet/S-Pen HoneyBoard SIP flags) in both floating feature files, plus the
+# 20271 AI version floor (like Fold8).
+# Note: Do NOT bind host framework-res__gts*__auto_generated_rro_product.apk over
+# S26 Ultra's m3qxxx product RRO: One UI 9.5's BrightnessMappingStrategy.create() requires
+# config_screenBrightnessNitsPrivacy (size 257), which One UI 9.0's tablet RROs lack.
+if [ "$ONEUI95_TAB" = 1 ]; then
+    # Declare com.samsung.feature.device_category_tablet instead of phone: HoneyBoard (and
+    # other One UI 9.5 Samsung apps) gate tablet layouts/keyboard proportions on
+    # PackageManager.hasSystemFeature("com.samsung.feature.device_category_tablet").
+    T9_CAT_H=/system/etc/permissions/com.samsung.feature.device_category_tablet.xml
+    T9_CAT_G="$ROOTFS/system/etc/permissions/com.samsung.feature.device_category_phone.xml"
+    if [ -f "$T9_CAT_H" ] && [ ! -L "$T9_CAT_H" ] && [ -f "$T9_CAT_G" ] && [ ! -L "$T9_CAT_G" ]; then
+        $BB umount -l "$T9_CAT_G" 2>/dev/null || true
+        if $BB mount --bind "$T9_CAT_H" "$T9_CAT_G"; then
+            $BB mount -o remount,bind,ro "$T9_CAT_G" 2>/dev/null || true
+            echo "One UI 9.5: bound com.samsung.feature.device_category_tablet.xml over phone feature XML"
+        else
+            $BB umount -l "$T9_CAT_G" 2>/dev/null || true
+            echo "!!! One UI 9.5: could not bind tablet device_category feature XML"
+        fi
+    fi
+    # Clear HoneyBoard data once when switching back from host HoneyBoard (or switching into tablet
+    # category for the first time) so Room DB and cached phone dimensions reset cleanly.
+    HB_MARKER="tablet-cat-v1"
+    if [ -f "$STAGE/data/oneos_honeyboard_variant" ] &&
+       [ "$(cat "$STAGE/data/oneos_honeyboard_variant" 2>/dev/null)" != "$HB_MARKER" ] ||
+       [ ! -f "$STAGE/data/oneos_honeyboard_variant" ]; then
+        for d in "$STAGE/data/user/0/com.samsung.android.honeyboard" "$STAGE/data/user_de/0/com.samsung.android.honeyboard"; do
+            [ -d "$d" ] && [ ! -L "$d" ] && rm -rf "${d:?}"/shared_prefs "${d:?}"/databases "${d:?}"/cache "${d:?}"/files 2>/dev/null
+        done
+        rm -f "$STAGE/data/oneos_honeyboard_variant" && echo "$HB_MARKER" > "$STAGE/data/oneos_honeyboard_variant"
+        echo "Keyboard: cleared HoneyBoard data for One UI 9.5 tablet category"
+    fi
+    if [ "${ONEOS_ONEUI_FLOATING:-1}" = 1 ]; then
+        oneui95_tab_features() {
+            local input="$1" output="$2"
+            awk '
+                function set_feature(key, value) {
+                    if (!(key in values)) order[++count] = key
+                    values[key] = value
+                }
+                function read_feature(line,    tag) {
+                    if (!match(line, /<SEC_FLOATING_FEATURE_[A-Z0-9_]+>/)) return ""
+                    tag = substr(line, RSTART + 1, RLENGTH - 2)
+                    content = substr(line, RSTART + RLENGTH)
+                    sub(/<.*/, "", content)
+                    return tag
+                }
+                function print_feature(key) {
+                    print "    <" key ">" values[key] "</" key ">"
+                }
+                BEGIN {
+                    taskbar = "SEC_FLOATING_FEATURE_LAUNCHER_SUPPORT_TASKBAR"
+                    brand = "SEC_FLOATING_FEATURE_SETTINGS_CONFIG_BRAND_NAME"
+                    navigation = "SEC_FLOATING_FEATURE_FRAMEWORK_CONFIG_NAVIGATION_BAR_THEME"
+                    ai = "SEC_FLOATING_FEATURE_COMMON_CONFIG_AI_VERSION"
+                    set_feature(ai, "20271")
+                }
+                FILENAME != ARGV[3] {
+                    key = read_feature($0)
+                    if (key == "") next
+                    if (key == taskbar && content == "TRUE")
+                        set_feature(key, content)
+                    else if (key == brand && content ~ /^Galaxy Tab/)
+                        set_feature(key, content)
+                    else if (key == navigation && content ~ /^[A-Za-z0-9_|]+$/)
+                        set_feature(key, content)
+                    else if (key ~ /^SEC_FLOATING_FEATURE_LCD_CONFIG_/ || key ~ /^SEC_FLOATING_FEATURE_SIP_/)
+                        set_feature(key, content)
+                    next
+                }
+                {
+                    key = read_feature($0)
+                    if (key == ai && content ~ /^[0-9]+$/ && content + 0 > values[ai] + 0)
+                        set_feature(key, content)
+                    if (key in values) {
+                        if (!(key in written)) print_feature(key)
+                        written[key] = 1
+                        next
+                    }
+                    if ($0 ~ /<\/SecFloatingFeatureSet>/) {
+                        for (i = 1; i <= count; i++)
+                            if (!(order[i] in written)) print_feature(order[i])
+                        closed = 1
+                    }
+                    print
+                }
+                END { if (!closed) exit 1 }
+            ' /vendor/etc/floating_feature.xml /system/etc/floating_feature.xml "$input" > "$output"
+        }
+        t9_vendor="$STAGE/data/oneos_floating_feature.xml"
+        t9_system="$STAGE/data/oneos_system_floating_feature.xml"
+        if [ -s "$t9_vendor" ] && [ -s "$t9_system" ] &&
+           oneui95_tab_features "$t9_vendor" "$t9_vendor.t9" &&
+           oneui95_tab_features "$t9_system" "$t9_system.t9" &&
+           chown 0:0 "$t9_vendor.t9" "$t9_system.t9" &&
+           chmod 644 "$t9_vendor.t9" "$t9_system.t9"; then
+            mv -f "$t9_vendor.t9" "$t9_vendor" && mv -f "$t9_system.t9" "$t9_system" &&
+                echo "Floating features: Galaxy Tab tablet, LCD, HoneyBoard SIP and AI 20271 floor applied"
+        else
+            echo "!!! Floating features: could not apply the Galaxy Tab profile to both files"
+        fi
+        rm -f "$t9_vendor.t9" "$t9_system.t9"
     fi
 fi
 # The phone's eSIM chip is shared hardware, and an eSIM manager (LPA) in the
@@ -7674,8 +10030,11 @@ fi
 # CameraAdapterUtils), often dozens of times a session, and its launcher icon is
 # the one users tap ("Camera crashed": 0.4.58 reports 45bc960f, d89cc8a5,
 # 74bcf2b6). Samsung Camera is then the camera.
-if [ "${ONEOS_GUEST_OEM_CAMERA:-0}" != 1 ] && { [ -d "$GUEST_PRODUCT/app/Aperture" ] || [ -d "$GUEST_SYSTEM_EXT/app/Aperture" ] || [ "$SAMCAM" = 1 ]; }; then
-    if [ "$SAMCAM" = 1 ]; then OCWHY="Samsung Camera is the camera"; else OCWHY="Aperture is the camera"; fi
+# ColorOS 17 on One UI 8 (A17_ON_A16, 0.5.51 testing): no Samsung Camera in that set, and OPPO's camera crashed at
+# every start on the same SDK class (abhera, S22 Ultra, coloros22test6 logs-e99d05d4: 10 times in 11 minutes). Hidden
+# there too; a camera2 app (Open Camera) from the store is the camera.
+if [ "${ONEOS_GUEST_OEM_CAMERA:-0}" != 1 ] && { [ -d "$GUEST_PRODUCT/app/Aperture" ] || [ -d "$GUEST_SYSTEM_EXT/app/Aperture" ] || [ "$SAMCAM" = 1 ] || [ "$A17_ON_A16" = 1 ]; }; then
+    if [ "$SAMCAM" = 1 ]; then OCWHY="Samsung Camera is the camera"; elif [ "$A17_ON_A16" = 1 ]; then OCWHY="One UI 8 phone: a camera2 app from the store is the camera"; else OCWHY="Aperture is the camera"; fi
     for d in "$GUEST_SYSTEM_EXT"/priv-app/OplusCamera "$ROOTFS"/system/priv-app/OplusCamera "$GUEST_PRODUCT"/priv-app/OplusCamera \
              "$ROOTFS"/my_*/app/OplusCamera "$ROOTFS"/my_*/priv-app/OplusCamera; do
         [ -d "$d" ] && [ ! -L "$d" ] || continue
@@ -7690,6 +10049,16 @@ if [ "${ONEOS_GUEST_OEM_CAMERA:-0}" != 1 ] && { [ -d "$GUEST_PRODUCT/app/Apertur
         $BB mount -t tmpfs -o ro,size=4k,mode=755 tmpfs "$d" && \
             echo "Hid guest ${d#"$ROOTFS"/} (Nothing's camera needs Nothing's camera HAL; $OCWHY; ONEOS_GUEST_OEM_CAMERA=1 keeps it)"
     done
+    # Xiaomi's camera in an image that also has Aperture (0.5.35, PixelOS 17 for the POCO F7: system/priv-app/MiuiCamera
+    # as com.android.camera): it checks for its own phone and says it is not for this device (owner, A36, 11-21).
+    # Only next to Aperture: HyperOS has no Aperture and keeps its own handling.
+    if [ -d "$GUEST_PRODUCT/app/Aperture" ] || [ -d "$GUEST_SYSTEM_EXT/app/Aperture" ]; then
+        for d in "$ROOTFS"/system/priv-app/MiuiCamera "$GUEST_SYSTEM_EXT"/priv-app/MiuiCamera "$GUEST_PRODUCT"/priv-app/MiuiCamera; do
+            [ -d "$d" ] && [ ! -L "$d" ] || continue
+            $BB mount -t tmpfs -o ro,size=4k,mode=755 tmpfs "$d" && \
+                echo "Hid guest ${d#"$ROOTFS"/} (Xiaomi's camera checks for its own phone; $OCWHY; ONEOS_GUEST_OEM_CAMERA=1 keeps it)"
+        done
+    fi
 fi
 
 # Strip OEM analytics, ad-delivery daemons, and background crash/telemetry uploaders
@@ -7954,6 +10323,65 @@ if [ "$GMS_APK" = 0 ]; then
         done
     done
     [ "$n" = 0 ] && echo "No GmsCore in the guest; no gms split permissions to drop"
+fi
+# NFC on a One UI 8 phone (oneui8test8 S22 b58434c4: com.samsung.android.nfc's SecNfcApplication died
+# 2,700 times, "could not retrieve NFC service"). The service is AOSP's NfcService in com.android.nfc,
+# the app inside the image's com.android.nfcservices (NfcNciApex). The guest's package manager registers
+# apps in APEXes from the list One UI's apexd keeps active, and One UI 8 on the S22 has no nfcservices
+# module: com.android.nfc was never installed (on One UI 9 phones: "Registering com.android.nfc as
+# apk-in-apex of com.android.nfcservices"). Here it is a privileged app on the guest's product
+# partition instead: the module's APK (system/priv-app/NfcNci), its JNI libraries (and those of their libraries the image's
+# /system lacks) in lib/arm64, and the module's own privapp-permissions and preinstalled-packages
+# files. Only when One UI has no nfcservices of its own. ONEOS_GUEST_NFC_APP=0 leaves it out.
+# After the Google services step (oneui8test9 S22 5bcb40c9: made before it, the farm turned the image's
+# product/priv-app/GmsCore into a bind and that step refused to start the guest); farm_dir binds the
+# entries back recursively, so GmsCore keeps the APK bound over it.
+if [ "$A17_ON_A16" = 1 ] && [ "${ONEOS_GUEST_NFC_APP:-1}" = 1 ] && [ ! -e /apex/com.android.nfcservices ]; then
+    NM="$ROOTFS/apex/com.android.nfcservices"
+    # On the system partition (oneui8test10 S22 40176409: from product/priv-app its JNI library could not load
+    # libaconfig_storage_read_api_cc.so, a system library a product app's namespace does not reach).
+    NSYS="$ROOTFS/system"
+    NA=$(ls "$NM"/priv-app/NfcNciApex*/NfcNciApex.apk 2>/dev/null | head -n 1)
+    NP="$NM/etc/permissions/com.android.nfc.xml"; NS="$NM/etc/sysconfig/preinstalled-packages-com.android.nfc.xml"
+    if [ -z "$NA" ] || [ ! -f "$NM/lib64/libnfc_nci_jni.so" ] || [ ! -f "$NP" ]; then
+        echo "!!! NFC: the image's nfcservices module has no NfcNciApex, JNI library or permissions file; NFC stays off"
+    elif [ -e "$NSYS/priv-app/NfcNci" ] || [ ! -d "$NSYS/priv-app" ] || [ ! -d "$NSYS/etc/permissions" ]; then
+        echo "!!! NFC: ${NSYS#$ROOTFS/}/priv-app/NfcNci exists or the system has no priv-app/etc/permissions; NFC stays off"
+    else
+        NAD="$STAGE/nfc_app/NfcNci"; nok=1
+        rm -rf "$STAGE/nfc_app" && mkdir -p "$NAD/lib/arm64" && cp "$NA" "$NAD/NfcNci.apk" || nok=0
+        nl=""
+        for l in "$NM"/lib64/*.so; do
+            [ $nok = 1 ] && [ -f "$l" ] || continue
+            b=${l##*/}
+            case "$b" in libnfc_*jni.so) ;; *) [ -e "$ROOTFS/system/lib64/$b" ] && continue ;; esac
+            cp "$l" "$NAD/lib/arm64/$b" && nl="$nl $b" || nok=0
+        done
+        cp "$NP" "$STAGE/nfc_app/com.android.nfc.xml" || nok=0
+        [ -f "$NS" ] && { cp "$NS" "$STAGE/nfc_app/preinstalled-packages-com.android.nfc.xml" || nok=0; }
+        if [ $nok = 1 ]; then
+            chmod 755 "$STAGE/nfc_app" "$NAD" "$NAD/lib" "$NAD/lib/arm64"; chmod 644 "$NAD/NfcNci.apk" "$NAD"/lib/arm64/*.so "$STAGE"/nfc_app/*.xml
+            $BB chcon -R u:object_r:system_file:s0 "$STAGE/nfc_app" 2>/dev/null
+            if farm_dir "$NSYS/priv-app" "$STAGE/nfc_privapp_farm" NfcNci/ &&
+               $BB mount --bind "$NAD" "$NSYS/priv-app/NfcNci" &&
+               farm_dir "$NSYS/etc/permissions" "$STAGE/nfc_perm_farm" com.android.nfc.xml &&
+               $BB mount --bind "$STAGE/nfc_app/com.android.nfc.xml" "$NSYS/etc/permissions/com.android.nfc.xml"; then
+                echo "NFC: the image's NfcNciApex as ${NSYS#$ROOTFS/}/priv-app/NfcNci (One UI 8 has no nfcservices module), libraries:$nl"
+                if [ -f "$STAGE/nfc_app/preinstalled-packages-com.android.nfc.xml" ] && [ -d "$NSYS/etc/sysconfig" ]; then
+                    if farm_dir "$NSYS/etc/sysconfig" "$STAGE/nfc_sysconfig_farm" preinstalled-packages-com.android.nfc.xml &&
+                       $BB mount --bind "$STAGE/nfc_app/preinstalled-packages-com.android.nfc.xml" "$NSYS/etc/sysconfig/preinstalled-packages-com.android.nfc.xml"; then
+                        echo "NFC: its preinstalled-packages file in ${NSYS#$ROOTFS/}/etc/sysconfig"
+                    else
+                        echo "!!! NFC: its preinstalled-packages file not added (com.android.nfc may not be installed for the user)"
+                    fi
+                fi
+            else
+                echo "!!! NFC: could not add NfcNci to ${NSYS#$ROOTFS/}; NFC stays off"
+            fi
+        else
+            echo "!!! NFC: could not copy the image's NfcNciApex to the stage; NFC stays off"
+        fi
+    fi
 fi
 # OPPO region overlays in a global image (the Find X9 Ultra IN keeps them in
 # my_product/cust/<region>/overlay, one folder per region). OPPO's own first
@@ -8311,6 +10739,25 @@ echo "$(date +%T) soft reboot: starting the guest again"
 if [ -L "$S/data" ]; then echo "soft reboot: $S/data is a symlink"; exit 1; fi
 [ ! -L "$S/data/takeover.log" ] || rm -f "$S/data/takeover.log"
 echo "=== OneOS soft reboot $(date '+%F %T') ($1) ===" >> "$S/data/takeover.log"
+# 0.5.56: the vendor audio HAL fresh for the new guest audioserver, as the switch does (oneos_switch.sh's list in
+# host_audio_hal_svcs). Without it the QTI HAL kept the old audioserver's streams and the session had no sound at
+# all, also after the audioserver was restarted (owner, A36 Evolution X, 11-30: two soft restarts, "speakers dead").
+if [ -s "$S/host_audio_hal_svcs" ] && [ ! -L "$S/host_audio_hal_svcs" ]; then
+    AHAL=$(tr -cd 'a-z0-9._ -' < "$S/host_audio_hal_svcs")
+    for s in $AHAL; do setprop ctl.stop "$s"; done
+    sleep 1
+    for s in $AHAL; do setprop ctl.start "$s"; done
+    echo "$(date +%T) soft reboot: audio HAL services restarted: ${AHAL:-none}"
+fi
+if [ -s "$S/host_boot_hardware" ] && [ ! -L "$S/host_boot_hardware" ]; then
+    RP=""
+    for c in /data/adb/ksu/bin/resetprop /data/adb/ap/bin/resetprop /debug_ramdisk/resetprop /sbin/resetprop; do
+        [ -x "$c" ] && { RP=$c; break; }
+    done
+    [ -n "$RP" ] || RP=$(command -v resetprop 2>/dev/null)
+    [ -n "$RP" ] && "$RP" -n ro.boot.hardware qcom 2>/dev/null &&
+        echo "$(date +%T) soft reboot: ro.boot.hardware=qcom for new zygote64 preload"
+fi
 $BB unshare -m $BB sh "$S/data/guest_start.sh" </dev/null >>"$S/data/takeover.log" 2>&1 &
 TP=$!
 sleep 0.5
@@ -8350,6 +10797,103 @@ if [ -f "$STAGE/data/oneos_root/enabled" ]; then
     BB=$BB /system/bin/sh "$STAGE/tmp/guest_modules.sh" || exit 3
 elif [ -d "$STAGE/data/oneos_ksu/modules" ]; then
     BB=$BB /system/bin/sh "$STAGE/tmp/guest_modules.sh" || echo "Modules: not applied (see above)"
+fi
+
+# Debloater (0.5.32): the apps the user ticked on the system's Debloat screen, hidden the way the One UI
+# apps above are (a read-only tmpfs over the app's folder), so the guest boots without them. The image is
+# never changed: Restore all in the app empties the list and the next start shows every app again. The app
+# writes $STAGE/debloat.list through root's debloat verb ("<package><TAB><folder>" per line, folders as the
+# image names them, checked there and again here). Only an app's own folder is hidden: one under an app,
+# priv-app, del-app, del-app-pre or data-app folder, every part of the path a real folder of the image (no
+# link), holding 1 to 4 APKs; never a shared folder such as product/overlay. This runs before the check
+# below that nothing landed on One UI's own partitions. ONEOS_DEBLOAT=0 skips it for a session.
+debloat_path_ok() {
+    case "$1" in /*) ;; *) return 1 ;; esac
+    [ ${#1} -le 200 ] || return 1
+    case "$1" in *[!A-Za-z0-9._/+-]*|*//*|*/.*|*/) return 1 ;; esac
+    case "$1" in */app/?*|*/priv-app/?*|*/del-app/?*|*/del-app-pre/?*|*/data-app/?*) ;; *) return 1 ;; esac
+    _top=${1#/}; case "${_top%%/*}" in data|dev|proc|sys|mnt|storage|apex|vendor|odm|cache|metadata|sdcard|debug_ramdisk) return 1 ;; esac
+    case "${1##*/}" in app|priv-app|del-app|del-app-pre|data-app|overlay|framework|lib|lib64|bin|etc|apex|system|product|system_ext|vendor) return 1 ;; esac
+    return 0
+}
+debloat_real_dirs() { # <folder>: every part of $ROOTFS<folder> is a folder, none a link
+    _d=$ROOTFS
+    _rest=${1#/}
+    while [ -n "$_rest" ]; do
+        _c=${_rest%%/*}
+        [ "$_c" = "$_rest" ] && _rest='' || _rest=${_rest#*/}
+        _d="$_d/$_c"
+        [ -d "$_d" ] && [ ! -L "$_d" ] || return 1
+    done
+    return 0
+}
+DB_PKGS=''
+if [ -s "$STAGE/debloat.list" ] && [ ! -L "$STAGE/debloat.list" ] && [ "${ONEOS_DEBLOAT:-1}" = 1 ]; then
+    DB_TAB=$(printf '\t')
+    DB_N=0; DB_LISTED=0; DB_ABSENT=0
+    while IFS="$DB_TAB" read -r db_pkg db_path || [ -n "$db_pkg" ]; do
+        [ -n "$db_pkg" ] || continue
+        DB_LISTED=$((DB_LISTED + 1))
+        [ $DB_LISTED -le 600 ] || { echo "Debloat: more than 600 lines, the rest left alone"; break; }
+        case "$db_pkg" in *[!A-Za-z0-9._]*|.*|*.|*..*) echo "Debloat: line $DB_LISTED names no package, left alone"; continue ;; esac
+        if ! debloat_path_ok "$db_path"; then echo "Debloat: '$db_path' ($db_pkg) is not an app's own folder, left alone"; continue; fi
+        db_t=''
+        for db_c in "$db_path" "/system$db_path" "${db_path#/system}"; do
+            debloat_path_ok "$db_c" && debloat_real_dirs "$db_c" && { db_t="$ROOTFS$db_c"; break; }
+        done
+        if [ -z "$db_t" ]; then DB_ABSENT=$((DB_ABSENT + 1)); continue; fi
+        db_apks=$($BB find "$db_t" -maxdepth 2 -name '*.apk' -type f 2>/dev/null | wc -l)
+        if [ "$db_apks" -lt 1 ] || [ "$db_apks" -gt 4 ]; then
+            echo "Debloat: ${db_t#"$ROOTFS"} holds $db_apks APKs, not one app's: left alone"; continue
+        fi
+        if awk -v m="$db_t" '$5 == m { f = 1 } END { exit !f }' /proc/self/mountinfo; then
+            echo "Debloat: ${db_t#"$ROOTFS"} is hidden already"; continue
+        fi
+        if $BB mount -t tmpfs -o ro,size=4k,mode=755 tmpfs "$db_t"; then
+            DB_N=$((DB_N + 1))
+            case " $DB_PKGS " in *" $db_pkg "*) ;; *) DB_PKGS="$DB_PKGS $db_pkg" ;; esac
+        else
+            echo "Debloat: could not hide ${db_t#"$ROOTFS"}"
+        fi
+    done < "$STAGE/debloat.list"
+    echo "Debloat: hid $DB_N app folders ($(echo $DB_PKGS | wc -w) apps) of $DB_LISTED listed; $DB_ABSENT not in this image"
+    [ -z "$DB_PKGS" ] || echo "Debloat: hidden:$DB_PKGS"
+fi
+# Apps shown again (A36 HyperOS, Restore all): HyperOS installs a data-app app once and lists it in
+# data/system/preinstall_packages.xml; one listed there but missing is never installed again ("package had beed
+# uninstalled: ... skip!"), so to it an app the Debloater hid was uninstalled by the user. data/oneos_debloat_hidden
+# keeps the apps the last start hid; each one this start shows again leaves that file and its copies, and HyperOS
+# installs it fresh. Apps the user uninstalled were never hidden by OneOS and stay out.
+DB_PREV="$STAGE/data/oneos_debloat_hidden"
+if [ -f "$DB_PREV" ] && [ ! -L "$DB_PREV" ]; then
+    DB_BACK=''
+    for db_pkg in $(head -c 65536 "$DB_PREV"); do
+        case "$db_pkg" in *[!A-Za-z0-9._]*|.*|*.|*..*) continue ;; esac
+        case " $DB_PKGS " in *" $db_pkg "*) ;; *) DB_BACK="$DB_BACK $db_pkg" ;; esac
+    done
+    if [ -n "$DB_BACK" ]; then
+        DB_FIXED=''
+        for db_x in preinstall_packages.xml preinstall_packages.xml.reservecopy preinstall_packages-backup.xml preinstall_packages.xml.fallback; do
+            db_f="$STAGE/data/system/$db_x"
+            [ -f "$db_f" ] && [ ! -L "$db_f" ] || continue
+            grep -q '<preinstall_packages' "$db_f" 2>/dev/null || continue
+            awk -v back=" $DB_BACK " '/<preinstall_package / && match($0, /name="[^"]*"/) {
+                n = substr($0, RSTART + 6, RLENGTH - 7); if (index(back, " " n " ")) { gone++; next } }
+                { print } END { exit !gone }' "$db_f" > "$db_f.oneos" &&
+                # A new file moved over the old one with its owner, mode and label (A36: writing into
+                # HyperOS's own 0660 file in place: "Operation not permitted").
+                chown "$(stat -c %u:%g "$db_f")" "$db_f.oneos" && chmod "$(stat -c %a "$db_f")" "$db_f.oneos" &&
+                { chcon "$(ls -Zd "$db_f" | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^u:object_r:/) { print $i; exit } }')" "$db_f.oneos" 2>/dev/null || true; } &&
+                mv -f "$db_f.oneos" "$db_f" && DB_FIXED="$DB_FIXED $db_x"
+            rm -f "$db_f.oneos"
+        done
+        echo "Debloat: shown again:$DB_BACK${DB_FIXED:+ (HyperOS installs them again: taken out of$DB_FIXED)}"
+    fi
+fi
+if [ -n "$DB_PKGS" ]; then
+    echo "$DB_PKGS" > "$DB_PREV" && chmod 0600 "$DB_PREV"
+else
+    rm -f "$DB_PREV"
 fi
 
 # Nothing of the guest on One UI's own partitions (host_part_mounts, top).

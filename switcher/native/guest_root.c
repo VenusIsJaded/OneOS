@@ -288,7 +288,7 @@ static void serve(int server) {
                     setenv("ANDROID_ART_ROOT","/apex/com.android.art",1);
                     setenv("ANDROID_I18N_ROOT","/apex/com.android.i18n",1);
                     setenv("ANDROID_TZDATA_ROOT","/apex/com.android.tzdata",1);
-                    chdir("/");
+                    if(chdir("/")<0)_exit(126);
                     if(!access("/data/oneos_genv.sh",R_OK)){
                         if(r.length)execl("/system/bin/sh","sh","/data/oneos_genv.sh","/system/bin/sh","-c",arg,NULL);
                         else execl("/system/bin/sh","sh","/data/oneos_genv.sh","/system/bin/sh",NULL);
