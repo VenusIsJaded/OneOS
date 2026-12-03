@@ -1176,8 +1176,11 @@ if [ "${ONEOS_LOGCAT:-1}" = 1 ] && [ "${ONEOS_FULL_LOGS:-1}" = 1 ]; then
             AHAL_DlbEffectContext:D DlbEffectContext:D DlbProfileParamCache:D EffectMySpaceContext:I \
             AudioPolicyEffects:D AudioFlingerExtImpl:D"
     fi
+    # Keep framework watchdogs and SoundTrigger failures in this existing
+    # bounded crash/audio capture, even if boot.log has rotated or stopped.
+    # Inspired by the failed-boot snapshot in Jacquesdemol/OneOS (9e28588).
     $BB setsid $BB timeout 7200 logcat -b main,system,crash -v threadtime -T "$(date +%s).000" -f "$STAGE/sound_watch.log" -r 2048 -n 1 -s \
-        $SW_TAGS \
+        $SW_TAGS Watchdog:W SoundTriggerMiddlewareImpl:E \
         AudioFlinger:W APM_AudioPolicyManager:W AHAL:W AHAL_ModulePrimary:W AHAL_StreamPrimary_exynos:W \
         audio_hw_primary:W audio_hw_proxy2:E bluetooth-a2dp:W A2dpStateMachine:I A2dpService:I \
         BTAudioProviderStub_2_1:I BTAudioProviderA2dpSoftware:W </dev/null >/dev/null 2>&1 &
