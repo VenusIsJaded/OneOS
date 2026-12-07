@@ -40,9 +40,11 @@ SYSFS="$T/sys"
 
 refused() { echo "stage-migrate: refused $*"; exit 2; }
 [ -n "$T" ] || [ "$(id -u)" = 0 ] || refused "not root"
+# The one line this needs, read and never executed: it runs as root, and during a deploy the file it
+# is given sits in shell-writable /data/local/tmp. A changed line can then only name paths, not run a
+# command (the app's own stage scripts are pinned by SHA-256 for the same reason).
 [ -f "$1" ] || refused "usage: stage-migrate <bridges.sh>"
-BRIDGES=""
-. "$1"
+BRIDGES=$(sed -n 's/^BRIDGES="\([^"]*\)"[[:space:]]*$/\1/p' "$1")
 [ -n "$BRIDGES" ] || refused "$1 lists no bridges"
 
 is_dec() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; }

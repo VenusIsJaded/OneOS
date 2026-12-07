@@ -181,6 +181,23 @@ class StageMigrate(unittest.TestCase):
         self.assertEqual(2, r.returncode, r.stdout)
         self.assertIn('lists no bridges', r.stdout)
 
+    def test_the_bridges_file_is_read_not_executed(self):
+        # It runs as root and the file sits in shell-writable /data/local/tmp during a deploy: only the
+        # BRIDGES= line may be taken from it, whatever else it holds.
+        marker = self.root.base / 'executed'
+        file = self.root.base / 'hostile.sh'
+        file.write_text(f'touch {posix(marker)}\nBRIDGES="app:app"\n')
+        self.root.make_legacy()
+        r = self.root.run(str(file))
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+        self.assertEqual('stage-migrate: ok', self.root.last(r))
+        self.assertFalse(marker.exists())
+        # A command inside the value is just a path word too.
+        file.write_text('BRIDGES="app:app $(touch ' + posix(marker) + ')"\n')
+        r = self.root.run(str(file))
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+        self.assertFalse(marker.exists())
+
 
 if __name__ == '__main__':
     unittest.main()
