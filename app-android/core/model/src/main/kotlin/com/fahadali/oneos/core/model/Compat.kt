@@ -36,8 +36,8 @@ data class CompatReport(val findings: List<Finding>) {
         else -> Verdict.COMPATIBLE
     }
 
-    /** BLOCK first, then WARN, OK, INFO; rule order kept within a level. */
-    val sorted: List<Finding> get() = findings.sortedByDescending { it.level.ordinal }
+    /** BLOCK first, then WARN, OK, INFO; rule order kept within a level. Sorted once: the screens read it more than once. */
+    val sorted: List<Finding> = findings.sortedByDescending { it.level.ordinal }
 
     fun find(id: String): Finding? = findings.firstOrNull { it.id == id }
 

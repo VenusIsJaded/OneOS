@@ -997,9 +997,9 @@ if [ "${ONEOS_GUEST_SEC_IMS:-0}" = 1 ]; then
     # A Wi-Fi-only Galaxy (Tab S9 FE SM-X510: ro.radio.noril=yes, ro.carrier=wifi-only, no rild or
     # libsec-ril.so) has no modem for IMS to reach; the guest's com.sec.imsservice still bound and died in
     # a loop (NoSuchFieldError Build$VERSION.SEM_INT under OxygenOS 16, about one crash a second).
-    elif [ "$(getprop ro.radio.noril)" = yes ] || [ "$(getprop ro.radio.noril)" = true ] || [ "$(getprop ro.radio.noril)" = 1 ] || \
-         [ "$(getprop ro.carrier)" = wifi-only ]; then
-        sec_ims_off "this device is Wi-Fi only (ro.radio.noril=$(getprop ro.radio.noril), ro.carrier=$(getprop ro.carrier)): no modem for IMS"
+    elif oneos_radio_noril=$(getprop ro.radio.noril); oneos_radio_carrier=$(getprop ro.carrier); \
+         case "$oneos_radio_noril" in yes|true|1) : ;; *) [ "$oneos_radio_carrier" = wifi-only ] ;; esac; then
+        sec_ims_off "this device is Wi-Fi only (ro.radio.noril=$oneos_radio_noril, ro.carrier=$oneos_radio_carrier): no modem for IMS"
     elif [ -L "$SECIMS" ]; then echo "ERROR: $SECIMS is a symlink; not starting the guest"; exit 3
     # Only the sets whose services.jar carries the carve-out can keep the
     # Samsung-signed package in android.uid.system; on the others the guest's

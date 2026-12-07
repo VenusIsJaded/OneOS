@@ -28,7 +28,7 @@ oneos_boot_ready() {
     read -r oneos_boot_pid oneos_boot_token < "$ONEOS_BOOT_DIR/ready" || return 1
     case "$oneos_boot_pid" in ''|*[!0-9]*) return 1;; esac
     [ "$oneos_boot_token" = "$(oneos_boot_rf "$ONEOS_BOOT_DIR/generation")" ] || return 1
-    tr '\0' ' ' 2>/dev/null < "/proc/$oneos_boot_pid/cmdline" | grep -q 'OneOSBootStatus' && kill -0 "$oneos_boot_pid" 2>/dev/null
+    grep -q 'OneOSBootStatus' "/proc/$oneos_boot_pid/cmdline" 2>/dev/null && kill -0 "$oneos_boot_pid" 2>/dev/null
 }
 # A cold renderer must post its first buffer before we choose a live handoff.
 # Never freeze its compositor while it is still initializing fonts/buffers.

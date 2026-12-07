@@ -90,7 +90,7 @@ perf_snapshot() {
         opid=$(cat "$PSTATE/pid" 2>/dev/null)
         case "$opid" in ''|*[!0-9]*) opid= ;; esac
         if [ -n "$opid" ] && [ "$(cat "$PSTATE/boot" 2>/dev/null)" = "$(cat /proc/sys/kernel/random/boot_id)" ] &&
-           tr '\0' ' ' < /proc/$opid/cmdline 2>/dev/null | grep -q 'performance-'; then
+           grep -q 'performance-' "/proc/$opid/cmdline" 2>/dev/null; then
             fail 'performance worker already active'
         fi
         perf_log "stale performance worker pid ${opid:-?} from $([ "$(cat "$PSTATE/boot" 2>/dev/null)" = "$(cat /proc/sys/kernel/random/boot_id)" ] && echo 'this boot, not running' || echo 'an earlier boot'), cleared"
@@ -390,7 +390,7 @@ performance-restore)
         pid=$(cat "$PSTATE/pid" 2>/dev/null || true)
         # Do not signal a stale or reused PID; process ownership is checked.
         case "$pid" in *[!0-9]*) fail 'invalid performance worker PID';; esac
-        if [ -n "$pid" ] && tr '\0' ' ' < /proc/$pid/cmdline 2>/dev/null | grep -q 'performance-'; then
+        if [ -n "$pid" ] && grep -q 'performance-' "/proc/$pid/cmdline" 2>/dev/null; then
             kill -TERM "$pid" 2>/dev/null || true
             for n in 1 2 3 4; do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
         fi

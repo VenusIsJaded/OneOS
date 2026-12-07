@@ -307,6 +307,7 @@ data class ReturnOutcome(
 object ReturnOutcomes {
     private const val PREPARE_FAILED = "guest_prepare.sh failed"
     private const val PREPARE_FAILED_0_3_6 = "master_prepare.sh failed"
+    private val EPOCH = Regex("\"epoch\":\\s*(\\d+)")
     private val GUEST_REQ = Regex("""guest requested '([^']*)' after (\d+)s, returning to One UI""")
     private val DEAD = Regex("""guest zygote/system_server gone for \d+s after (\d+)s""")
     private val BLACK = Regex("""black screen after (\d+)s""")
@@ -334,7 +335,7 @@ object ReturnOutcomes {
         val reason = lines.firstOrNull { it.startsWith("sys.boot.reason=") }?.removePrefix("sys.boot.reason=")
         val bootAt = lines.firstOrNull { it.startsWith("persist.sys.boot.reason.history=") }
             ?.substringAfterLast(',')?.trim()?.toLongOrNull()
-        val sessionAt = currentJson?.let { Regex("\"epoch\":\\s*(\\d+)").find(it)?.groupValues?.get(1)?.toLongOrNull() }
+        val sessionAt = currentJson?.let { EPOCH.find(it)?.groupValues?.get(1)?.toLongOrNull() }
         return if (bootAt != null && sessionAt != null && bootAt < sessionAt) NO_RESTART else reason
     }
     private const val LAUNCH_HEADER = "=== OneOS app launch "
@@ -420,6 +421,9 @@ object LogBundle {
     const val SUMMARY = "summary.txt"
     const val REDACTION = "redaction.txt"
 
+    private val VERSION_CODE = Regex(""""versionCode"\s*:\s*(\d{1,9})""")
+    private val FULL_LOGS_OFF = Regex("(?m)^ONEOS_FULL_LOGS=0$")
+
     fun name(sessionId: String): String = "oneos-logs-${sessionId.filter { it.isLetterOrDigit() || it == '-' }.take(40)}"
 
     /**
@@ -431,7 +435,7 @@ object LogBundle {
     fun sessionVersionCode(folder: File): Int? {
         val f = File(folder, "stage/current.json")
         if (!f.isFile || f.length() > 64 * 1024) return null
-        return Regex(""""versionCode"\s*:\s*(\d{1,9})""").find(f.readText())?.groupValues?.get(1)?.toIntOrNull()
+        return VERSION_CODE.find(f.readText())?.groupValues?.get(1)?.toIntOrNull()
     }
 
     fun build(input: LogBundleInput, folder: File, redactor: Redactor, stats: LogStats): File {
@@ -453,7 +457,7 @@ object LogBundle {
             // 0.5.53: a report without the logcat capture said nothing about why (A57 0b20d6e7: the session ran with
             // Full session logs off, and it read as a missing capture).
             val env = File(folder, "stage/session.env").takeIf { it.isFile }?.readText().orEmpty()
-            if (Regex("(?m)^ONEOS_FULL_LOGS=0$").containsMatchIn(env)) {
+            if (FULL_LOGS_OFF.containsMatchIn(env)) {
                 append("Full session logs: off for this session (no logcat capture; turn them on before switching)\n")
             }
             append("Files: ${files.size}; lines ${stats.lines}, dropped ${stats.droppedLines}, personal values removed ${redactor.log.total}, file names masked ${stats.maskedFiles}\n")

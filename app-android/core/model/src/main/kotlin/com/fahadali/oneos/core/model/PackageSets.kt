@@ -98,9 +98,15 @@ data class PackageSet(
      */
     val hasReturnApp: Boolean = false,
 ) {
-    val names: List<String> get() = files.map { it.name }
+    /** The file names, built once: [check] and the packaging read them in loops. */
+    val names: List<String> = files.map { it.name }
 
-    fun file(name: String): PackageFile? = files.firstOrNull { it.name == name }
+    /** First file of each name (duplicates are refused by [check]); [file] is O(1). */
+    private val byName: Map<String, PackageFile> = LinkedHashMap<String, PackageFile>(files.size).apply {
+        for (f in files) putIfAbsent(f.name, f)
+    }
+
+    fun file(name: String): PackageFile? = byName[name]
 
     /**
      * Problems with a `<sha256>  <name>` list for this set (the checked-in
@@ -1279,7 +1285,10 @@ object PackageSets {
 
     val ALL: List<PackageSet> = listOf(N6_GLOBAL_F8, N6_F8U, X9U_IN_1105_SULTRA, PIXEL_F8U, PIXEL_SULTRA, PIXEL_F8, PIXEL9_SULTRA, INFINITYX, HYPER_F8U, HYPER_HK, NOTHING_F8U, NOTHING_A, OXYGEN16, OXYGEN17_PAD, ORIGINOS, LINEAGE, ONEUI95, ONEUI95_F8, ONEUI95_A16, X9U_IN_1105_A16, NOTHING_A_A16, PIXELOS, EVOX, ANDROID18, PIXEL18, EVOX_A16)
 
-    fun byId(id: String, sets: List<PackageSet> = ALL): PackageSet? = sets.firstOrNull { it.id == id }
+    private val BY_ID: Map<String, PackageSet> by lazy { ALL.associateBy { it.id } }
+
+    fun byId(id: String, sets: List<PackageSet> = ALL): PackageSet? =
+        if (sets === ALL) BY_ID[id] else sets.firstOrNull { it.id == id }
 }
 
 /**

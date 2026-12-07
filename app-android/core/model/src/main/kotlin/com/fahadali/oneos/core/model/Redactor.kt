@@ -233,13 +233,13 @@ class Redactor(private val salt: ByteArray) {
      */
     fun redactGetprop(text: String, file: String): String {
         val records = getpropRecords(text.split('\n'))
-        for (r in records) {
-            if (r.key == null) continue
-            keyKind(r.key, r.value)?.let { learn(it, r.value) }
-        }
+        // Key rules read only the key and value: resolve each once, not again for every line.
+        val kinds = records.map { r -> r.key?.let { keyKind(it, r.value) } }
+        for (i in records.indices) kinds[i]?.let { learn(it, records[i].value) }
+        var index = 0
         return records.joinToString("\n") { r ->
             val key = r.key
-            val kind = key?.let { keyKind(it, r.value) }
+            val kind = kinds[index++]
             when {
                 key == null -> r.lines.joinToString("\n") { redactLine(it, file) }
                 kind != null -> {

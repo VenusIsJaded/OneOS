@@ -22,11 +22,23 @@ object ReportReply {
 
     /** The string field [name] of a flat JSON reply (null when absent or null). */
     fun string(text: String, name: String): String? =
-        Regex("\"" + Regex.escape(name) + "\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.){0,300})\"").find(text)?.groupValues?.get(1)
+        stringField(name).find(text)?.groupValues?.get(1)
             ?.replace("\\\"", "\"")?.replace("\\\\", "\\")
 
     fun bool(text: String, name: String): Boolean? =
-        Regex("\"" + Regex.escape(name) + "\"\\s*:\\s*(true|false)").find(text)?.groupValues?.get(1)?.toBooleanStrictOrNull()
+        boolField(name).find(text)?.groupValues?.get(1)?.toBooleanStrictOrNull()
+
+    /** Replies name the same few fields: keep their patterns instead of rebuilding one per call. */
+    private val STRING_FIELDS = java.util.concurrent.ConcurrentHashMap<String, Regex>()
+    private val BOOL_FIELDS = java.util.concurrent.ConcurrentHashMap<String, Regex>()
+
+    private fun stringField(name: String) = STRING_FIELDS.getOrPut(name) {
+        Regex("\"" + Regex.escape(name) + "\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.){0,300})\"")
+    }
+
+    private fun boolField(name: String) = BOOL_FIELDS.getOrPut(name) {
+        Regex("\"" + Regex.escape(name) + "\"\\s*:\\s*(true|false)")
+    }
 
     /** POST /v1/signin: the code and the t.me link; null when the reply has neither. */
     fun signin(text: String): Pair<String, String>? {

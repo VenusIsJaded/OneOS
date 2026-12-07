@@ -13,7 +13,7 @@ data class PatchSource(
     val stable: Boolean get() = id == STABLE_ID
     fun supports(profile: String, image: String, set: String): Boolean =
         stable || Target(profile, image, set) in targets || (discover &&
-            Profiles.BUILT_IN.firstOrNull { it.id == profile }?.choice(image)?.packageSetId == set &&
+            Profiles.byId(profile)?.choice(image)?.packageSetId == set &&
             PackageSets.byId(set)?.imageId == image)
 
     fun check(): List<String> = buildList {
@@ -24,7 +24,7 @@ data class PatchSource(
         if (!stable && !discover && targets.isEmpty()) add("A contributor needs explicit device/image targets")
         if (targets.distinct().size != targets.size) add("Duplicate patch target")
         for (target in targets) {
-            val profile = Profiles.BUILT_IN.firstOrNull { it.id == target.profile }
+            val profile = Profiles.byId(target.profile)
             if (profile?.choice(target.image)?.packageSetId != target.set || PackageSets.byId(target.set)?.imageId != target.image)
                 add("Patch target is not supported by this app: $target")
             else if (PackageSets.byId(target.set)!!.names.none { it in PatchManifest.REPLACEABLE })

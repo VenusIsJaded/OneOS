@@ -47,11 +47,12 @@ data class AppUpdate(
             val c = code?.trim().orEmpty()
             val id = when {
                 DRIVE_ID.matches(c) -> c
-                else -> Regex("(?:[?&]id=|/d/)([A-Za-z0-9_-]{20,80})").find(c)?.groupValues?.get(1)
+                else -> DRIVE_LINK.find(c)?.groupValues?.get(1)
             } ?: return null
             return "https://drive.usercontent.google.com/download?id=$id&export=download&confirm=t"
         }
         private val DRIVE_ID = Regex("^[A-Za-z0-9_-]{20,80}$")
+        private val DRIVE_LINK = Regex("(?:[?&]id=|/d/)([A-Za-z0-9_-]{20,80})")
         private val DRIVE_APK = Regex("^https://drive\\.usercontent\\.google\\.com/download\\?id=[A-Za-z0-9_-]{20,80}&export=download&confirm=t$")
 
         /** Larger than any OneOS APK without its package set files (0.4.41 is about 60 MB). */
@@ -60,6 +61,19 @@ data class AppUpdate(
         private val NAME = Regex("^[0-9]{1,3}(\\.[0-9]{1,3}){1,3}$")
         private val HEX64 = Regex("^[0-9a-f]{64}$")
         private val APK_PATH = Regex("^v[0-9.]{3,15}/OneOS-[0-9.]{3,15}\\.apk$")
+        private val SYSTEM_ID = Regex("^[a-z0-9][a-z0-9-]{0,31}$")
+
+        /** `"key": value` (a JSON string or number) and `"key":`; a reply names the same keys, so keep the patterns. */
+        private val FIELDS = java.util.concurrent.ConcurrentHashMap<String, Regex>()
+        private val FIELD_PRESENT = java.util.concurrent.ConcurrentHashMap<String, Regex>()
+
+        private fun field(key: String) = FIELDS.getOrPut(key) {
+            Regex("\"" + Regex.escape(key) + "\"\\s*:\\s*(\"[^\"\\\\]*\"|[0-9]+)")
+        }
+
+        private fun fieldPresent(key: String) = FIELD_PRESENT.getOrPut(key) {
+            Regex("\"" + Regex.escape(key) + "\"\\s*:")
+        }
 
         /** Notes are shown on one line: a longer text is cut to this many characters, ending in an ellipsis (issue 210). */
         const val NOTES_SHOWN = 140
@@ -74,7 +88,7 @@ data class AppUpdate(
         fun parse(text: String, test: Boolean = false): Result<AppUpdate> = runCatching {
             if (text.length > 4096) error("update.json is too long")
             fun raw(key: String): String =
-                Regex("\"" + key + "\"\\s*:\\s*(\"[^\"\\\\]*\"|[0-9]+)").findAll(text).toList().let {
+                field(key).findAll(text).toList().let {
                     when (it.size) {
                         1 -> it[0].groupValues[1]
                         0 -> error("update.json has no $key")
@@ -82,7 +96,7 @@ data class AppUpdate(
                     }
                 }
             fun str(key: String) = raw(key).also { if (!it.startsWith('"')) error("$key is not a string") }.trim('"')
-            fun optStr(key: String): String? = if (Regex("\"" + key + "\"\\s*:").containsMatchIn(text)) str(key) else null
+            fun optStr(key: String): String? = if (fieldPresent(key).containsMatchIn(text)) str(key) else null
             fun num(key: String) = raw(key).also { if (it.startsWith('"')) error("$key is not a number") }.toLongOrNull()
                 ?: error("$key is out of range")
             val code = num("versionCode")
@@ -98,7 +112,7 @@ data class AppUpdate(
             if (!HEX64.matches(sha)) error("sha256 '$sha'")
             val notes = optStr("notes")?.trim()?.takeIf { it.isNotEmpty() }
             val systems = optStr("systems")?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet() ?: emptySet()
-            if (systems.any { it != "*" && !Regex("^[a-z0-9][a-z0-9-]{0,31}$").matches(it) }) error("systems '$systems'")
+            if (systems.any { it != "*" && !SYSTEM_ID.matches(it) }) error("systems '$systems'")
             AppUpdate(code.toInt(), name, apk, bytes, sha, notes?.let { shortNotes(it) }, systems)
         }
     }

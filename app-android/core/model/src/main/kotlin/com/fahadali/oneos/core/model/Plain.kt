@@ -406,6 +406,9 @@ object Plain {
     /** Appended to a refusal at switch time: nothing was done. */
     const val SWITCH_REFUSED_TAIL = "Nothing changed. One UI keeps running."
 
+    /** Root's S24 kernel-tool refusal names the app ("the app <pkg> runs ..."). */
+    private val TOOL_APP = Regex("""the app ([A-Za-z0-9_.]{3,40}) """)
+
     /**
      * Root's refusal at switch time (`LaunchJob`: "Root refused to switch: …"),
      * matched by phrase, for [image] on [phone]. Anything not matched is
@@ -438,7 +441,7 @@ object Plain {
             // The S24 kernel-tool guard (oneos_switch.sh, 0.5.04): it names the app; users only saw "Couldn't
             // switch" (0.5.08 report 0b3ca180, the app still running its tool).
             "libtimer" in p -> {
-                val app = Regex("""the app ([A-Za-z0-9_.]{3,40}) """).find(problem)?.groupValues?.get(1) ?: "an app"
+                val app = TOOL_APP.find(problem)?.groupValues?.get(1) ?: "an app"
                 // 0.5.28: the switch stops the tool itself; it refuses only when the tool survived that.
                 if ("did not stop" in p) PlainMessage(
                     "Restart the phone first",

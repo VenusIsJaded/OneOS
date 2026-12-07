@@ -37,6 +37,24 @@ class PackageSetsTest {
         "configinfrastructure",
     ).map { "${it}_payload.img" }
 
+    /** [PackageSets.byId], [Images.byId] and [Profiles.byId] keep a map: a repeated id would resolve to the last entry, not the first. */
+    @Test
+    fun builtInIdsAreUniqueAndEveryOneLooksUp() {
+        for ((what, ids) in listOf(
+            "package set" to PackageSets.ALL.map { it.id },
+            "image" to Images.ALL.map { it.id },
+            "profile" to Profiles.BUILT_IN.map { it.id },
+        )) {
+            assertEquals("$what ids repeat", ids.size, ids.toSet().size)
+        }
+        for (set in PackageSets.ALL) assertEquals(set, PackageSets.byId(set.id))
+        for (image in Images.ALL) assertEquals(image, Images.byId(image.id))
+        for (profile in Profiles.BUILT_IN) assertEquals(profile, Profiles.byId(profile.id))
+        assertNull(PackageSets.byId("no such set"))
+        assertNull(Images.byId("no such image"))
+        assertNull(Profiles.byId("no such profile"))
+    }
+
     @Test
     fun setsAsData() {
         assertEquals(36, n6.files.size) // 0.5.05: + oplus-framework_patched.jar; 0.4.98: + ColorPanoramicSystemUI.apk; 0.4.63: + oplus_odm_ai.tar; 0.4.47: + KeKeThemeSpace_patched.apk; 0.4.37: + framework_patched.jar, libcamera_client_patched.so, samcam.tar; 0.4.38 (global): + cellbroadcast, Fold8SystemUI.apk, Fold8AngleRelay.dex; 0.4.39: + telephony-common_patched.jar

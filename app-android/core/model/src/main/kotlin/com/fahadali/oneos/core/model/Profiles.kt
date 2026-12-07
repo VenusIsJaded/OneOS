@@ -1666,7 +1666,10 @@ object Profiles {
     /** One UI versions whose installd tables the app carries for Android 16 systems (One UI 8.0 and 8.5, [InstalldExpected.accepted]). */
     val ONE_UI_SEEN_A16: Set<Int> = setOf(80000, 80500)
 
-    fun byId(id: String, profiles: List<PhoneProfile> = BUILT_IN): PhoneProfile? = profiles.firstOrNull { it.id == id }
+    private val BY_ID: Map<String, PhoneProfile> by lazy { BUILT_IN.associateBy { it.id } }
+
+    fun byId(id: String, profiles: List<PhoneProfile> = BUILT_IN): PhoneProfile? =
+        if (profiles === BUILT_IN) BY_ID[id] else profiles.firstOrNull { it.id == id }
 
     fun resolve(f: DeviceFacts, profiles: List<PhoneProfile> = BUILT_IN): ProfileResolution =
         resolve(f.model, f.device, f.soc.model, profiles)

@@ -1199,7 +1199,7 @@ if [ "${ONEOS_LOGCAT:-1}" = 1 ] && [ "${ONEOS_FULL_LOGS:-1}" = 1 ]; then
     dwp=$(cat "$STAGE/display_wake.pid" 2>/dev/null)
     case "$dwp" in
         ""|*[!0-9]*) ;;
-        *) tr '\0' ' ' < "/proc/$dwp/cmdline" 2>/dev/null | grep -q "display_wake.log" && { kill -TERM -- -"$dwp" 2>/dev/null; kill "$dwp" 2>/dev/null; } ;;
+        *) grep -q "display_wake.log" "/proc/$dwp/cmdline" 2>/dev/null && { kill -TERM -- -"$dwp" 2>/dev/null; kill "$dwp" 2>/dev/null; } ;;
     esac
     pkill -f "^logcat .*$STAGE/display_wake.log" 2>/dev/null || true
     [ -f "$STAGE/display_wake.log" ] && mv -f "$STAGE/display_wake.log" "$STAGE/display_wake.prev"
@@ -1222,7 +1222,7 @@ fi
 stp=$(cat "$STAGE/store_watch.pid" 2>/dev/null)
 case "$stp" in
     ""|*[!0-9]*) ;;
-    *) tr '\0' ' ' < "/proc/$stp/cmdline" 2>/dev/null | grep -q "store_watch.log" && { kill -TERM -- -"$stp" 2>/dev/null; kill "$stp" 2>/dev/null; } ;;
+    *) grep -q "store_watch.log" "/proc/$stp/cmdline" 2>/dev/null && { kill -TERM -- -"$stp" 2>/dev/null; kill "$stp" 2>/dev/null; } ;;
 esac
 rm -f "$STAGE/store_watch.pid"
 # Charging (charge_watch.log, collected with the other stage logs): one line a
@@ -1236,7 +1236,7 @@ if [ -r "$CHB/current_now" ]; then
     chp=$(cat "$STAGE/charge_watch.pid" 2>/dev/null)
     case "$chp" in
         ""|*[!0-9]*) ;;
-        *) tr '\0' ' ' < "/proc/$chp/cmdline" 2>/dev/null | grep -q "charge_watch" && { kill -TERM -- -"$chp" 2>/dev/null; kill "$chp" 2>/dev/null; } ;;
+        *) grep -q "charge_watch" "/proc/$chp/cmdline" 2>/dev/null && { kill -TERM -- -"$chp" 2>/dev/null; kill "$chp" 2>/dev/null; } ;;
     esac
     pkill -f "session \\(charge_watch\\)" 2>/dev/null || true
     CHB="$CHB" STAGE="$STAGE" $BB setsid $BB timeout 7200 $BB sh -c '
@@ -3034,8 +3034,8 @@ fi
 GUEST_POSTURE_LIVE=0; [ "${ONEOS_GUEST_POSTURE:-$POSTURE_DEFAULT}" = live ] && GUEST_POSTURE_LIVE=1
 GUEST_FOLD_FORM=0; [ "${ONEOS_GUEST_FORM:-fold}" = fold ] && GUEST_FOLD_FORM=1
 HOST_WIFI_ONLY=0
-if [ "$(getprop ro.radio.noril)" = yes ] || [ "$(getprop ro.radio.noril)" = true ] || [ "$(getprop ro.radio.noril)" = 1 ] || \
-   [ "$(getprop ro.carrier)" = wifi-only ]; then
+case "$(getprop ro.radio.noril)" in yes|true|1) HOST_WIFI_ONLY=1 ;; esac
+if [ "$HOST_WIFI_ONLY" = 1 ] || [ "$(getprop ro.carrier)" = wifi-only ]; then
     HOST_WIFI_ONLY=1
 fi
 # An OxygenOS image (its stable display size resource, see "stable display size"

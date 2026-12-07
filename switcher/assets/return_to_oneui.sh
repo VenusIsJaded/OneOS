@@ -267,9 +267,7 @@ STAGE="$S" BB="$BB" /system/bin/sh "$S/fold8_coloros.sh" performance-restore || 
 KS=/data/local/tmp/oneos/return_keys
 if [ "$(cat "$KS/boot" 2>/dev/null)" = "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" ]; then
     for p in $(cat "$KS/pids" 2>/dev/null); do
-        case "$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)" in
-            *oneos_switch.sh*) kill "$p" 2>/dev/null ;;
-        esac
+        grep -qF 'oneos_switch.sh' "/proc/$p/cmdline" 2>/dev/null && kill "$p" 2>/dev/null
     done
     # A reader shell that survives this (it acts on SIGTERM only when its getevent
     # ends) is stopped by the next switch's preflight, from this same list. Never
@@ -323,7 +321,7 @@ rm -f "$S/data/oneos_guest_adbd.pid"
 pkill -9 -f oneos_guest_adbd.sh 2>/dev/null || true
 case "$gpid" in ""|*[!0-9]*) ;; *)
     # Only the guest's own adbd: a reused pid could be One UI's adbd, which also matches '/adbd'.
-    if tr '\0' ' ' < "/proc/$gpid/cmdline" 2>/dev/null | grep -q '/adbd' &&
+    if grep -q '/adbd' "/proc/$gpid/cmdline" 2>/dev/null &&
        [ "$(readlink "/proc/$gpid/ns/mnt" 2>/dev/null)" != "$(readlink /proc/1/ns/mnt 2>/dev/null)" ]; then
         kill -9 "$gpid" 2>/dev/null || true
     fi ;;

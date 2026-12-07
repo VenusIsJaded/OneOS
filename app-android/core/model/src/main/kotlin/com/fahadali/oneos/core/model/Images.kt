@@ -807,7 +807,11 @@ object Images {
 
     val ALL: List<ImageRef> = listOf(FIND_N6, FIND_X9U_IN_1105, PIXEL_YOGI, PIXEL_KODIAK, PIXEL_KOMODO, INFINITYX, HYPEROS_LHASA, HYPEROS_HONGKONG, NOTHING_METROID, NOTHING_ASTEROIDS, OXYGEN16, OXYGEN17_PAD, ORIGINOS7, LINEAGE24, ONEUI95, PIXELOS_ONYX, EVOX_GARNET, ANDROID18_GSI, PIXEL18_PANTHER)
 
-    fun byId(id: String, images: List<ImageRef> = ALL): ImageRef? = images.firstOrNull { it.id == id }
+    /** [byId] over the built-in list: one lookup instead of a scan for each screen row. */
+    private val BY_ID: Map<String, ImageRef> by lazy { ALL.associateBy { it.id } }
+
+    fun byId(id: String, images: List<ImageRef> = ALL): ImageRef? =
+        if (images === ALL) BY_ID[id] else images.firstOrNull { it.id == id }
 
     /**
      * Images earlier builds took and this one no longer sets up, for their

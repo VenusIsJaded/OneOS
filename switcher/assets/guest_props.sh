@@ -1125,8 +1125,8 @@ add)
     # Wi-Fi-only Galaxy (Tab S9 FE SM-X510: ro.radio.noril=yes, ro.carrier=wifi-only): phone images ship
     # ro.telephony.sim_slots.count=2 (OxygenOS 16); clear it to 0 for the session so telephony queries do not
     # assume active SIM slots on a device with no modem.
-    if [ "$(getprop ro.radio.noril)" = yes ] || [ "$(getprop ro.radio.noril)" = true ] || [ "$(getprop ro.radio.noril)" = 1 ] || \
-       [ "$(getprop ro.carrier)" = wifi-only ]; then
+    if oneos_radio_noril=$(getprop ro.radio.noril); oneos_radio_carrier=$(getprop ro.carrier); \
+       case "$oneos_radio_noril" in yes|true|1) : ;; *) [ "$oneos_radio_carrier" = wifi-only ] ;; esac; then
         if grep -q '^ro\.telephony\.sim_slots\.count=' "$NEW"; then
             sed -i 's/^ro\.telephony\.sim_slots\.count=.*/ro.telephony.sim_slots.count=0/' "$NEW" &&
                 echo "guest_props: ro.telephony.sim_slots.count=0 for the session (Wi-Fi-only device)"
