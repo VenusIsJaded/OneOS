@@ -403,7 +403,9 @@ class StageAuditTest {
         val mine = Regex("""^BRIDGE_HOSTS="([^"]*)"""", RegexOption.MULTILINE).find(script)!!.groupValues[1].split(' ')
         assertTrue("bridges.sh has ${hosts - mine.toSet()} that oneos_root.sh does not check", mine.containsAll(hosts))
         val status = File(Shipped.fullAssets, "root/status.list").readText()
-        for (h in hosts) assertTrue("status.list does not check /data/$h", Regex("""(^|\s)${Regex.escape(h)}(\s|;)""").containsMatchIn(status))
+        val listed = Regex("""^B="([^"]*)"""", RegexOption.MULTILINE).find(status)!!.groupValues[1]
+            .split(' ').filter { it.isNotBlank() }
+        assertEquals("status.list's stage.bridges differs from bridges.sh", hosts.toSet(), listed.toSet())
     }
 
     /**
