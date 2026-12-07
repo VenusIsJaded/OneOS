@@ -124,9 +124,13 @@ class Redactor(private val salt: ByteArray) {
     val log = RedactionLog()
 
     /** A value removed by name: its kind and the spelling its token is made from. */
-    private class Known(val kind: RedactionKind, val canonical: String) {
+    private class Known(val kind: RedactionKind, val canonical: String, spelling: String) {
         /** Identifiers match in any letter case; names only as written. */
-        val ignoreCase: Boolean get() = kind in CASE_FREE
+        val ignoreCase: Boolean = kind in CASE_FREE
+
+        /** The spelling in lower case and whether it is ASCII, computed once, not for every line. */
+        val lowerSpelling: String = spelling.lowercase(Locale.ROOT)
+        val asciiSpelling: Boolean = spelling.all { it.code < 0x80 }
     }
 
     /**
@@ -359,7 +363,7 @@ class Redactor(private val salt: ByteArray) {
             if (shape.s !== s) shape = Shape(s)
             val present = when {
                 !k.ignoreCase -> s.contains(value)
-                shape.ascii && value.all { it.code < 0x80 } -> shape.hasAnyCase(value.lowercase(Locale.ROOT))
+                shape.ascii && k.asciiSpelling -> shape.hasAnyCase(k.lowerSpelling)
                 else -> s.contains(value, ignoreCase = true)
             }
             if (!present) continue
@@ -421,7 +425,7 @@ class Redactor(private val salt: ByteArray) {
             if (p.toSet().size < MIN_KNOWN_DISTINCT) continue
             for (spelling in spellings(kind, p)) {
                 if (spelling.length < MIN_KNOWN_LENGTH) continue
-                if (known.putIfAbsent(spelling, Known(kind, p)) == null) knownSorted = null
+                if (known.putIfAbsent(spelling, Known(kind, p, spelling)) == null) knownSorted = null
             }
         }
     }
