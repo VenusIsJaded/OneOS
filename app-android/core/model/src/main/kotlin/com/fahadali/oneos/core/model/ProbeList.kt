@@ -304,6 +304,7 @@ object ProbeAudit {
 
     /** One framework resource by name: `cmd overlay lookup` only reads it. */
     private val CMD_LOOKUP_RESOURCE = Regex("^android:(string|dimen|bool|integer)/[A-Za-z0-9_]+$")
+    private val REDIRECT_TOKENS = java.util.concurrent.ConcurrentHashMap<String, Regex>()
     private val AWK_BAD = listOf("system", "|", ">", "getline", "close(", "fflush")
 
     private fun unquote(s: String): String = s.replace("\"", "")
@@ -314,7 +315,7 @@ object ProbeAudit {
      */
     private fun redirectProblems(text: String, allowed: List<String>): List<String> {
         var t = text
-        for (r in allowed.sortedByDescending { it.length }) t = t.replace(Regex(Regex.escape(r) + """(?=[\s;&|)]|$)"""), " ")
+        for (r in allowed.sortedByDescending { it.length }) t = t.replace(REDIRECT_TOKENS.getOrPut(r) { Regex(Regex.escape(r) + """(?=[\s;&|)]|$)""") }, " ")
         return if (t.contains('>')) listOf("output redirection other than ${allowed.joinToString(", ")}") else emptyList()
     }
 
