@@ -68,6 +68,10 @@ def stage_override(path, output):
             if not 0 < size <= MAX_OVERRIDE_BYTES:
                 raise ValueError(f'{path.name} exceeds root receive limit or is empty')
             sha = digest.hexdigest()
+            # NamedTemporaryFile makes the file 0600; the old copy had the umask's mode.
+            umask = os.umask(0)
+            os.umask(umask)
+            temp.chmod(0o666 & ~umask)
             temp.replace(output / sha)
             return sha, size
         finally:
