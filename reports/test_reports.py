@@ -239,6 +239,9 @@ class UntrustedZipTest(unittest.TestCase):
             out2 = pull.collect(svc, n2, d, keep=False)
             self.assertTrue(out1.startswith("suspect enc-report-0001"))
             self.assertTrue(out2.startswith("new good-report-0002"))
+            # A suspect report is kept beside the inbox, but never counted in db/reports.jsonl
+            with open(os.path.join(d, "db", "reports.jsonl")) as f:
+                self.assertEqual([rid2], [json.loads(line)["reportId"] for line in f if line.strip()])
             # A10: archive named "report.json" must not be overwritten by metadata report.json
             folder2 = os.path.join(d, "inbox", "2026-11-19", rid2)
             with open(os.path.join(folder2, "logs.zip"), "rb") as f:

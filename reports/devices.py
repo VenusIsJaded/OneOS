@@ -134,7 +134,7 @@ def recent_reports(db, days):
             continue
         r = json.loads(line)
         c = r.get("checklist")
-        if not c or not r.get("sessionId") or (r.get("receivedAt") or "")[:10] < since:
+        if not c or not r.get("sessionId") or r.get("suspect") or (r.get("receivedAt") or "")[:10] < since:
             continue
         sid = r["sessionId"]
         if sid not in latest or (r.get("receivedAt") or "") >= (latest[sid].get("receivedAt") or ""):

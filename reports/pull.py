@@ -9,8 +9,8 @@ check the SHA-256 the app sent, then file it as
     DIR/inbox/<received date>/<report id>/report.json   (the record)
     DIR/inbox/<received date>/<report id>/<zip name>    (the logs or findings, if any)
 
-and add the record to DIR/db/reports.jsonl (every report ever collected, one
-line each: docs/compatibility.md is counted from it). Only then are the record
+and add the record to DIR/db/reports.jsonl (every report collected, one line
+each, except suspect ones: docs/compatibility.md is counted from it). Only then are the record
 and its parts deleted from the service (--keep leaves them). A report whose
 parts are missing or do not match is left in the service and tried again next
 time; the service drops anything after 30 days.
@@ -255,7 +255,7 @@ def collect(svc, name, dest, keep, seen=None):
     os.makedirs(os.path.dirname(db), exist_ok=True)
     if seen is None:
         seen = load_seen_ids(db)
-    if rid not in seen:
+    if rid not in seen and not record.get("suspect"):
         with open(db, "a") as f:
             f.write(json.dumps(record, separators=(",", ":")) + "\n")
         seen.add(rid)

@@ -56,7 +56,7 @@ def table(records):
     for r in records:
         c = r.get("checklist")
         # A session's report only: OneOS Probe's phone reports have no session and no answers.
-        if not c or not r.get("sessionId"):
+        if not c or not r.get("sessionId") or r.get("suspect"):
             continue
         v = ran_on(r)
         codes[v] = max(codes.get(v, 0), r.get("app", {}).get("versionCode", 0))

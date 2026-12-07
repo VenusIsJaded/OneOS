@@ -169,7 +169,8 @@ if [ "$1" != "--scripts-only" ]; then
     # ext4 only: guest_prepare.sh loop-mounts system.raw as ext4.
     file -L "$IMG" | grep -q "ext[234]" || { echo "$IMG is not an ext4 image" >&2; exit 1; }
     GZ="$IMG.gz"
-    [ -f "$GZ" ] || gzip -6 -c "$IMG" > "$GZ"
+    # Re-gzip when the image is newer than its .gz: a rebuilt image would otherwise push the old one's gz.
+    [ -f "$GZ" ] && [ -z "$(find "$IMG" -newer "$GZ")" ] || gzip -6 -c "$IMG" > "$GZ"
     want=$(sha256sum "$IMG" | cut -d' ' -f1)
     SRC_GZ="${ON_PHONE_GZ:-$INCOMING/system.raw.gz}"
     have_size=$(adb_ shell "stat -c %s $SRC_GZ 2>/dev/null" | tr -d '\r')
