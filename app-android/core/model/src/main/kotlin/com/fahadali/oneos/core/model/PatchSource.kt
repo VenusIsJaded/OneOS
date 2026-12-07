@@ -17,10 +17,10 @@ data class PatchSource(
             PackageSets.byId(set)?.imageId == image)
 
     fun check(): List<String> = buildList {
-        if (!Regex("[a-z0-9][a-z0-9-]{0,39}").matches(id)) add("Invalid patch source id")
+        if (!ID_RE.matches(id)) add("Invalid patch source id")
         if (label.isBlank() || label.length > 100) add("Invalid patch source label")
-        if (!Regex("[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9][A-Za-z0-9_.-]*").matches(repository)) add("Invalid patch repository")
-        if (!stable && (tag == null || !Regex("[a-z0-9][a-z0-9.-]{0,39}").matches(tag))) add("Invalid patch release tag")
+        if (!REPOSITORY_RE.matches(repository)) add("Invalid patch repository")
+        if (!stable && (tag == null || !TAG_RE.matches(tag))) add("Invalid patch release tag")
         if (!stable && !discover && targets.isEmpty()) add("A contributor needs explicit device/image targets")
         if (targets.distinct().size != targets.size) add("Duplicate patch target")
         for (target in targets) {
@@ -35,5 +35,8 @@ data class PatchSource(
     companion object {
         const val STABLE_ID = "oneos"
         val STABLE = PatchSource(STABLE_ID, "OneOS patches (Stable)", "fahadalijaved/OneOS-files", null)
+        private val ID_RE = Regex("[a-z0-9][a-z0-9-]{0,39}")
+        private val REPOSITORY_RE = Regex("[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9][A-Za-z0-9_.-]*")
+        private val TAG_RE = Regex("[a-z0-9][a-z0-9.-]{0,39}")
     }
 }

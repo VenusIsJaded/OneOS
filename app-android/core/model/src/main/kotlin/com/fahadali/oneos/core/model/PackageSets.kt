@@ -68,6 +68,8 @@ data class PackageFile(val name: String, val role: FileRole) {
     }
 }
 
+private val NON_WORD_RUNS = Regex("[^A-Za-z0-9_]+")
+
 /**
  * The patched files staged next to one image (AA6), as data: flat names and
  * roles only. The SHA-256 of each file is in the checked-in
@@ -146,7 +148,7 @@ data class PackageSet(
         if (file(PackageSets.GMS_PAYLOAD) != null) {
             // As the scripts read them: any comment line, whole words (grep -w).
             val words = guardsText.lineSequence().map { it.removeSuffix("\r") }.filter { it.startsWith("#") }
-                .flatMap { it.split(Regex("[^A-Za-z0-9_]+")) }.toSet()
+                .flatMap { it.split(NON_WORD_RUNS) }.toSet()
             for (t in PackageSets.GMS_GUARDS) if (t !in words) p += "guards.txt does not name the $t guard Google services need"
         }
         return p

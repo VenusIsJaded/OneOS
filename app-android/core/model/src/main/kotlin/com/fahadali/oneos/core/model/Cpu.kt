@@ -97,8 +97,10 @@ object CpuInfoParser {
         return CpuInfo(withGlobal, hardware)
     }
 
+    private val WHITESPACE = Regex("\\s+")
+
     private fun featureSet(v: String): Set<String> =
-        v.split(Regex("\\s+")).map { it.lowercase(Locale.ROOT) }.filter { it.isNotEmpty() }.toSet()
+        v.split(WHITESPACE).map { it.lowercase(Locale.ROOT) }.filter { it.isNotEmpty() }.toSet()
 
     fun implementerName(implementer: String): String? = when (implementer.lowercase(Locale.ROOT)) {
         "0x41" -> "Arm"

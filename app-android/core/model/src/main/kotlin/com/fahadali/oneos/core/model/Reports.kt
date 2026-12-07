@@ -33,7 +33,7 @@ object Reports {
         var s = raw.trim().removePrefix("https://").removePrefix("http://").removePrefix("www.")
         if (s.startsWith("t.me/", ignoreCase = true) || s.startsWith("telegram.me/", ignoreCase = true)) s = s.substringAfter('/')
         s = s.removePrefix("@").trimEnd('/')
-        return if (Regex("[A-Za-z][A-Za-z0-9_]{3,30}[A-Za-z0-9]").matches(s)) "@$s" else null
+        return if (TELEGRAM_NAME.matches(s)) "@$s" else null
     }
 
     /** Parts for a zip of [bytes] (0 for no zip). */
@@ -50,11 +50,16 @@ object Reports {
     /** What the service accepts as a report id (reports/worker.js checks the same). */
     val ID_PATTERN = Regex("^[a-z0-9]{1,32}-[0-9a-f]{4,8}$")
 
+    private val TELEGRAM_NAME = Regex("[A-Za-z][A-Za-z0-9_]{3,30}[A-Za-z0-9]")
+    private val CONTROL_CHARS = Regex("[\\p{Cntrl}&&[^\\n]]")
+    private val BLANK_RUNS = Regex("\\s+")
+    private val BLANK_LINES = Regex("\\n{3,}")
+
     /** Free text as sent: no control characters, one space for runs of blanks, at most [max] characters. */
     fun cleanText(s: String, max: Int): String =
-        s.replace(Regex("[\\p{Cntrl}&&[^\\n]]"), " ")
-            .lines().joinToString("\n") { it.replace(Regex("\\s+"), " ").trim() }
-            .replace(Regex("\\n{3,}"), "\n\n")
+        s.replace(CONTROL_CHARS, " ")
+            .lines().joinToString("\n") { it.replace(BLANK_RUNS, " ").trim() }
+            .replace(BLANK_LINES, "\n\n")
             .trim().take(max).trim()
 }
 

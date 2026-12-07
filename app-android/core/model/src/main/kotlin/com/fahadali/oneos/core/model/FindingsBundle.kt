@@ -412,7 +412,9 @@ class FindingsBuilder(private val redactor: Redactor) {
 
         private val BINARY_EXT = listOf(".dex", ".jar", ".apk", ".vdex", ".odex", ".art", ".so")
 
-        fun safeName(s: String): String = s.replace(Regex("[^A-Za-z0-9-]"), "_").take(40)
+        private val UNSAFE_NAME_CHARS = Regex("[^A-Za-z0-9-]")
+
+        fun safeName(s: String): String = s.replace(UNSAFE_NAME_CHARS, "_").take(40)
 
         /**
          * System binaries (dex, jars) are copied unchanged. Everything else is
