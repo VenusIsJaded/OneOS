@@ -825,4 +825,17 @@ class ProfilesTest {
         assertEquals(64, Profiles.BUILT_IN.count { it.choice(Images.ID_ONEUI95) != null }) // 0.5.51: + the au S25; + the Tab S10 FE+; + the Tab S11 Ultra 5G
         assertEquals(listOf(Images.ID_OXYGEN16), Profiles.A06.choices.map { it.imageId })
     }
+
+    /** A duplicate would silently win or lose in [Profiles.byId]'s map, and the tablet list sizes the form choice. */
+    @Test
+    fun builtInProfilesAndTabletsHaveUniqueIds() {
+        val builtIn = Profiles.BUILT_IN.map { it.id }
+        assertEquals(builtIn, builtIn.distinct())
+        assertEquals(Profiles.BUILT_IN.size, Profiles.BUILT_IN.mapTo(HashSet()) { it.id }.size)
+        val tablets = Profiles.TABLETS.map { it.id }
+        assertEquals(tablets, tablets.distinct())
+        assertTrue(Profiles.TABLETS.all { it in Profiles.BUILT_IN })
+        for (p in Profiles.TABLETS) assertEquals(p, Profiles.byId(p.id))
+        assertEquals(Profiles.TABLETS.mapTo(HashSet()) { it.id }, Profiles.TABLET_IDS)
+    }
 }

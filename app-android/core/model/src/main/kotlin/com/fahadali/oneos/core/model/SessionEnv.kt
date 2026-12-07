@@ -145,7 +145,7 @@ object SessionEnv {
     fun values(profile: PhoneProfile): LinkedHashMap<String, String> {
         val form = when (profile.form) {
             FormFactor.FOLD -> FOLD_FORM
-            FormFactor.BAR -> if (profile.id in Profiles.TABLETS.map { it.id }) TABLET_FORM else BAR_FORM
+            FormFactor.BAR -> if (profile.id in Profiles.TABLET_IDS) TABLET_FORM else BAR_FORM
             // 0.4.17, Galaxy Z Flip7: a phone on the main panel; no cover layout yet.
             FormFactor.FLIP -> BAR_FORM
         }
