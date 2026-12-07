@@ -167,7 +167,7 @@ object ProbeAudit {
     )
 
     /** Assignments that would change how later command names resolve (the runner sets PATH itself). */
-    private val ASSIGNMENT_REFUSED = Regex("""(^|[\s;&|(])(PATH|IFS|ENV|LD_[A-Z_]*)=""")
+    private val ASSIGNMENT_REFUSED = Regex("""(^|[\s;&|(])(PATH|IFS|ENV|TMPDIR|LD_[A-Z_]*)=""")
 
     private val FORBIDDEN_TEXT = listOf(
         "logcat", "telephony.registry", "setprop", "resetprop", "settings ", "service call", "/proc/sysrq", "<<",
@@ -281,9 +281,10 @@ object ProbeAudit {
                 if (a.any { s -> AWK_BAD.any { s.contains(it) } }) out += "awk program may write or run commands"
                 if (a.any { it.startsWith("-f") || it.startsWith("--f") }) out += "awk -f runs a program from a file"
             }
-            "sort" -> if (a.any { (it.startsWith("-") && !it.startsWith("--") && 'o' in it) || it.startsWith("--o") || it.startsWith("--co") }) {
-                // --co is --compress-program (any longer prefix): it runs a program, not just writes a file.
-                out += "sort -o writes a file, --compress-program runs a program"
+            "sort" -> if (a.any { (it.startsWith("-") && !it.startsWith("--") && ('o' in it || 'T' in it)) || it.startsWith("--o") || it.startsWith("--co") || it.startsWith("--t") }) {
+                // -o/--output writes a file; -T/--temporary-directory writes temporary ones;
+                // --co is --compress-program (any longer prefix): it runs a program.
+                out += "sort -o, -T or --compress-program writes a file or runs a program"
             }
             "uniq" -> if (a.count { !it.startsWith("-") } > 1) out += "uniq with an output file"
             "magisk", "/data/adb/ksud", "/data/adb/apd" ->
