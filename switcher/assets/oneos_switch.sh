@@ -138,6 +138,20 @@ done
 FP=$(getprop ro.build.fingerprint 2>/dev/null)
 [ -n "$FP" ] && [ "$("$RP" ro.build.fingerprint 2>/dev/null)" = "$FP" ] || refuse "$RP does not read properties"
 command -v sha256sum >/dev/null 2>&1 || refuse "no sha256sum"
+# The kernel must have the options the session cannot run without: mount
+# namespaces (CONFIG_NAMESPACES: the guest's pivot_root and the bind mounts)
+# and BPF syscalls (CONFIG_BPF_SYSCALL: the netd and ringbuf maps). Read from
+# /proc/config.gz (CONFIG_IKCONFIG_PROC, on in Samsung's GKI config). A kernel
+# that does not expose its config is not refused: the check cannot run there.
+KCFG=/proc/config.gz
+if [ -r "$KCFG" ] && command -v gzip >/dev/null 2>&1; then
+    kcfg=$(gzip -dc "$KCFG" 2>/dev/null)
+    for opt in CONFIG_NAMESPACES CONFIG_BPF_SYSCALL; do
+        case "$kcfg" in *"$opt=y"*) ;; *) refuse "the kernel lacks $opt=y, which a session needs: nothing was changed" ;; esac
+    done
+else
+    echo "preflight: $KCFG unreadable: the kernel config is not checked"
+fi
 command -v getevent >/dev/null 2>&1 || app_refuse "no getevent: Volume Up + Volume Down could not return to One UI"
 
 # init's mount namespace. One UI's installd and artd run there: binds made in
