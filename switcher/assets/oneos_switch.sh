@@ -5855,7 +5855,7 @@ if [ $HEAT_CAP = 1 ] || [ $GUEST_THERMAL_MAP = 1 ]; then
         for cg in background system-background; do
             for f in "/dev/cpuctl/$cg/cpu.uclamp.max" "/sys/fs/cgroup/cpuctl/$cg/cpu.uclamp.max"; do
                 [ -w "$f" ] || continue
-                old=$(cat "$f" 2>/dev/null | awk '{print $1}')
+                old=$(awk '{print $1}' "$f" 2>/dev/null)
                 [ -n "$old" ] || continue
                 target=50.00; [ "$cg" = system-background ] && target=65.00
                 if echo "$target" > "$f" 2>/dev/null; then
@@ -5865,7 +5865,7 @@ if [ $HEAT_CAP = 1 ] || [ $GUEST_THERMAL_MAP = 1 ]; then
             done
             for f in "/dev/cpuctl/$cg/cpu.uclamp.latency_sensitive" "/sys/fs/cgroup/cpuctl/$cg/cpu.uclamp.latency_sensitive"; do
                 [ -w "$f" ] || continue
-                old=$(cat "$f" 2>/dev/null | awk '{print $1}')
+                old=$(awk '{print $1}' "$f" 2>/dev/null)
                 [ "$old" = 1 ] || continue
                 if echo 0 > "$f" 2>/dev/null; then
                     echo "$f $old" >> "$STAGE/bg_uclamp.saved"

@@ -66,7 +66,9 @@ EOF
   identity='fixture-process'
   # Linux /proc is unavailable on macOS; keep the real guard and signals, only
   # replace its process identity lookup with the fixture's known identity.
-  thaw.write_text(thaw.read_text().replace('cat "/proc/$1/stat" 2>/dev/null | sed \'s/.*) //\' | awk \'{print $20}\'', 'echo fixture-process'))
+  stat_lookup='awk \'{ sub(/.*\\) /, ""); print $20 }\' "/proc/$1/stat" 2>/dev/null'
+  assert stat_lookup in thaw.read_text()
+  thaw.write_text(thaw.read_text().replace(stat_lookup, 'echo fixture-process'))
   (d/'held_composer').write_text(f'{sleeper.pid} {identity} return-test\n')
   os.kill(sleeper.pid,signal.SIGSTOP)
   subprocess.run(['/bin/sh',str(thaw),'thaw',str(sleeper.pid),identity,'return-test'],env=env,check=True,timeout=4,capture_output=True)

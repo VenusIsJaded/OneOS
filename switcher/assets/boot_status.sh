@@ -46,7 +46,7 @@ oneos_boot_wait_ready() {
 # exists. This retains only a display buffer, never a guest process or mount.
 # A separate, bounded guard thaws it even if the return script exits early.
 oneos_boot_composer_identity() {
-    cat "/proc/$1/stat" 2>/dev/null | sed 's/.*) //' | awk '{print $20}'
+    awk '{ sub(/.*\) /, ""); print $20 }' "/proc/$1/stat" 2>/dev/null
 }
 oneos_boot_composer_signal() {
     [ -n "$2" ] && [ -n "$3" ] || return 1

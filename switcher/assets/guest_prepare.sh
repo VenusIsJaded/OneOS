@@ -8790,7 +8790,7 @@ fi
 
 echo "=== 7. $(date +%T) Setting up Fresh APEX tmpfs ==="
 # Clean any stale submounts and ensure a clean, writable tmpfs
-for m in $(cat /proc/mounts 2>/dev/null | grep "$ROOTFS/apex" | awk '{print $2}' | sort -r); do
+for m in $(awk -v p="$ROOTFS/apex" 'index($0, p) { print $2 }' /proc/mounts 2>/dev/null | sort -r); do
     $BB umount -l "$m" 2>/dev/null || true
 done
 $BB umount -l "$ROOTFS/apex" 2>/dev/null || true
