@@ -76,9 +76,9 @@ busy() {
             [ -r "$b" ] && cat "$b" 2>/dev/null
         done | awk -v p="$1/" 'index($0, p) == 1' | head -n 3 | tr '\n' ' ')
     [ -z "$w" ] || { echo "a loop device uses a file in it: $w"; return 0; }
-    w=$(for pair in $BRIDGES; do
-            awk -v p="$T/data/${pair%%:*}" '$5 == p { print $5 }' "$PROC/1/mountinfo" 2>/dev/null
-        done | sort -u | head -n 3 | tr '\n' ' ')
+    w=$(awk -v list="$BRIDGES" -v d="$T/data" '
+            BEGIN { n = split(list, a, " "); for (i = 1; i <= n; i++) { h = a[i]; sub(/:.*/, "", h); want[d "/" h] = 1 } }
+            $5 in want { print $5 }' "$PROC/1/mountinfo" 2>/dev/null | sort -u | head -n 3 | tr '\n' ' ')
     [ -z "$w" ] || { echo "still bridged from a session: $w"; return 0; }
     now=$(cat "$PROC/sys/kernel/random/boot_id" 2>/dev/null)
     [ -n "$now" ] || { echo "this boot's id is unreadable"; return 0; }

@@ -101,9 +101,10 @@ backed_by_files_in() { # <path>
     done | awk -v p="$1/" 'index($0, p) == 1' | head -n 3
 }
 bridged() {
-    for h in $BRIDGE_HOSTS; do
-        awk -v p="$DATA/$h" '$5 == p { print $5 }' "$PROC/1/mountinfo" 2>/dev/null
-    done | sort -u
+    # One awk for every host: 14 processes per call, one per old copy, added up on a phone.
+    awk -v list="$BRIDGE_HOSTS" -v d="$DATA" '
+        BEGIN { n = split(list, a, " "); for (i = 1; i <= n; i++) want[d "/" a[i]] = 1 }
+        $5 in want { print $5 }' "$PROC/1/mountinfo" 2>/dev/null | sort -u
 }
 # A path as the phone names it (without the test root).
 show() { echo "${1#$T}"; }
