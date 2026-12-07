@@ -9,9 +9,10 @@ Only existing payload names can change; scripts and new payload roles need an AP
 import argparse
 import hashlib
 import json
+import os
 import re
+import tempfile
 from pathlib import Path
-import shutil
 import subprocess
 import urllib.request
 
@@ -42,6 +43,35 @@ def sums(path):
 def digest(path):
     with path.open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+MAX_OVERRIDE_BYTES = 256 * 1024 * 1024
+
+
+def stage_override(path, output):
+    """Hash the exact bytes written, without a second pass over the source."""
+    digest = hashlib.sha256()
+    size = 0
+    with path.open('rb') as stream:
+        if not 0 < os.fstat(stream.fileno()).st_size <= MAX_OVERRIDE_BYTES:
+            raise ValueError(f'{path.name} exceeds root receive limit or is empty')
+        pending = tempfile.NamedTemporaryFile(dir=output, prefix='.payload-', delete=False)
+        temp = Path(pending.name)
+        try:
+            with pending:
+                while chunk := stream.read(min(1 << 20, MAX_OVERRIDE_BYTES - size + 1)):
+                    size += len(chunk)
+                    if size > MAX_OVERRIDE_BYTES:
+                        break
+                    digest.update(chunk)
+                    pending.write(chunk)
+            if not 0 < size <= MAX_OVERRIDE_BYTES:
+                raise ValueError(f'{path.name} exceeds root receive limit or is empty')
+            sha = digest.hexdigest()
+            temp.replace(output / sha)
+            return sha, size
+        finally:
+            temp.unlink(missing_ok=True)
 
 
 def gh(repo, *args):
@@ -83,12 +113,7 @@ def prepare(sid, revision, overrides, output, source_id='that-josh-guy', profile
     files = []
     for name, sha in base.items():
         if name in provided:
-            path = provided[name]
-            sha = digest(path)
-            size = path.stat().st_size
-            if not 0 < size <= 268435456:
-                raise ValueError(f'{name} exceeds root receive limit')
-            shutil.copyfile(path, output / sha)
+            sha, size = stage_override(provided[name], output)
             source = f'gh:{repo}:{tag}'
         else:
             size = int(sizes[sha])

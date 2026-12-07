@@ -85,5 +85,22 @@ class HostSvcGuardTest(unittest.TestCase):
             self.assertIn("ctl.stop=audioserver", logged2)
 
 
+    def test_steady_dual_zygote_keeps_fast_checks_without_fast_slow_checks(self):
+        text = SWITCH.read_text(encoding="utf-8")
+        start = text.index("    ticks=0; fast_until=600")
+        body = text[start:text.index("' host_svc_guard", start)].replace('ticks=0;', 'ticks=600;', 1)
+        stub = """
+ZS2=1
+stop_fast_svcs() { acted=0; echo fast; }
+stop_slow_svcs() { echo slow; }
+sleep() { echo "sleep $1"; [ "$ticks" -lt 610 ] || exit 0; }
+"""
+        result = subprocess.run(["dash", "-c", stub + body], capture_output=True, text=True, check=True)
+        lines = result.stdout.splitlines()
+        self.assertEqual(10, lines.count('fast'))
+        self.assertEqual(10, lines.count('sleep 0.2'))
+        self.assertEqual(2, lines.count('slow'))
+
+
 if __name__ == "__main__":
     unittest.main()

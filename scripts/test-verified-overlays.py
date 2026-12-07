@@ -31,6 +31,34 @@ class OverlayVerification(unittest.TestCase):
     def test_refuses_changed_manifest(self):
         self.assertNotEqual(0, self.check(changed_manifest=True))
 
+
+class GuardedBootHashes(unittest.TestCase):
+    def test_one_batch_still_rejects_bad_guards(self):
+        source = SCRIPT.parents[1] / 'switcher/assets/guest_prepare.sh'
+        text = source.read_text()
+        block = text[text.index('if ! GUARD_SUMS='):text.index('echo "Guarded overlays verified"')]
+        digest = hashlib.sha256(b'guard data').hexdigest()
+        services = f'{digest}  services_patched.jar'
+        bluetooth = f'{digest}  service-bluetooth_patched.jar'
+        cases = [([services, bluetooth], True, False, 0),
+                 ([services, '# note', 'ignored  no-such-path'], False, False, 0),
+                 ([services, bluetooth], True, True, 3),
+                 ([services, bluetooth], False, False, 3),
+                 ([bluetooth], True, False, 3),
+                 ([services, services], False, False, 3),
+                 (['invalid  services_patched.jar'], False, False, 3)]
+        for lines, present, changed, expected in cases:
+            with self.subTest(lines=lines, present=present, changed=changed), tempfile.TemporaryDirectory() as tmp:
+                stage = Path(tmp)
+                (stage / 'guards.txt').write_text('\n'.join(lines) + '\n')
+                (stage / 'services_patched.jar').write_bytes(b'guard data')
+                if present:
+                    (stage / 'service-bluetooth_patched.jar').write_bytes(b'changed' if changed else b'guard data')
+                # Run with the same BusyBox entry point as the guest uses.
+                result = subprocess.run(['dash', '-c', block], env=dict(os.environ, STAGE=tmp, BB='busybox'),
+                                        capture_output=True, text=True)
+                self.assertEqual(expected, result.returncode, result.stdout + result.stderr)
+
 class GuestPathBoundary(unittest.TestCase):
     def test_parent_symlinks_cannot_escape_guest_data(self):
         text = SCRIPT.read_text()

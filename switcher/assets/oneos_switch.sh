@@ -891,7 +891,7 @@ esac
 # 0.5.59: One UI's own Dolby setting, while its audioserver still runs (S24 Ultra PixelOS 3ac668b3: One UI had Dolby
 # off, OneOS turned it on with the Auto profile in the guest and short videos "pumped"). guest_start.sh follows it.
 rm -f "$STAGE/data/oneos_host_dolby"
-HDOLBY=$(timeout 10 dumpsys media.audio_flinger 2>/dev/null | grep -o 'dolby_\(enable\|profile\)=[0-9]*' | tail -n 2 | tr '\n' ' ')
+HDOLBY=$(timeout 10 dumpsys media.audio_flinger 2>/dev/null | grep -oE 'dolby_(enable|profile)=[0-9]*' | tail -n 2 | tr '\n' ' ')
 case "$HDOLBY" in *dolby_enable=*) [ -d "$STAGE/data" ] && echo "$HDOLBY" > "$STAGE/data/oneos_host_dolby"; echo "One UI's Dolby: $HDOLBY" ;; *) echo "One UI's Dolby: not read (the guest keeps Dolby on, Auto)" ;; esac
 rm -f "$STAGE/host_display"
 echo "preflight: display reset done $(date +%T)"
@@ -1868,20 +1868,17 @@ nohup $BB sh -c '
     ticks=0; fast_until=600; n=0
     while true; do
         stop_fast_svcs
-        if [ "$ticks" -lt "$fast_until" ]; then
+        # On dual-zygote phones only the fast checks need the 200 ms cadence.
+        if [ "$ticks" -lt "$fast_until" ] || [ "$ZS2" = 1 ]; then
             n=$((n + 1))
             [ "$n" -ge 5 ] && { n=0; stop_slow_svcs; }
         else
+            n=0
             stop_slow_svcs
         fi
         ticks=$((ticks + 1))
         [ "$acted" = 1 ] && [ "$((ticks + 25))" -gt "$fast_until" ] && fast_until=$((ticks + 25))
-        if [ "$ticks" -lt "$fast_until" ]; then
-            sleep 0.2
-        elif [ "$ZS2" = 1 ]; then
-            # On zygote64_32 phones, keep watching zygote_secondary every 0.2 s so init
-            # never catches it in UPDATABLE_CRASHING between 1 s ticks.
-            n=$((n + 1))
+        if [ "$ticks" -lt "$fast_until" ] || [ "$ZS2" = 1 ]; then
             sleep 0.2
         else
             sleep 1
@@ -3511,11 +3508,13 @@ while true; do
                         $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/settings put global disable_window_blurs 0 2>/dev/null &&
                         $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/settings put system system_material_blur_enable 1 2>/dev/null &&
                         $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/settings put system system_material_stroke_enable 1 2>/dev/null &&
-                            touch $STAGE/data/oneos_glass_default && echo "[UI Activator] ColorOS full glass on once (window blur, material blur and edge)"
+                            rm -f $STAGE/data/oneos_glass_default &&
+                            ( set -C; : > $STAGE/data/oneos_glass_default ) && echo "[UI Activator] ColorOS full glass on once (window blur, material blur and edge)"
                     fi
                 elif [ ! -f $STAGE/data/oneos_blur_default ]; then
                         $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/settings put global disable_window_blurs 1 2>/dev/null &&
-                            touch $STAGE/data/oneos_blur_default && echo "[UI Activator] window blur off once (mid-range Galaxy; Developer options > Allow window-level blurs, or on Android 17 Accessibility > Color and motion > Reduce blur effects, turn it back on)"
+                            rm -f $STAGE/data/oneos_blur_default &&
+                            ( set -C; : > $STAGE/data/oneos_blur_default ) && echo "[UI Activator] window blur off once (mid-range Galaxy; Developer options > Allow window-level blurs, or on Android 17 Accessibility > Color and motion > Reduce blur effects, turn it back on)"
                 fi ;;
             esac
             # Nothing OS haptics at full strength once per guest data (0.5.15). Nothing hides Android's vibration
@@ -3876,8 +3875,8 @@ while true; do
             # 0.5.57: one per guest system_server. A second activator run in the same session (A36 ColorOS 12-02: 12:07 and
             # 13:13, both for system_server 16836) started a second copy; the two kept re-creating the Dolby chain (~45
             # AudioEffect log lines a second, logd at 14% CPU). Exact argv match, never a pattern the activator itself holds.
-            SFX_RUNNING=\$(ps -A -o ARGS 2>/dev/null | awk -v p="\$PID" '\$1 == "app_process" && \$3 == "OneOSSoundFx" && \$4 == p { n++ } END { print n + 0 }')
-            if [ "${ONEOS_GUEST_DOLBY:-1}" = 1 ] && [ "\$SFX_RUNNING" = 0 ] && { [ $HOST_TAB_S9_FE = 0 ] || [ -n "${ONEOS_GUEST_DOLBY:-}" ] || [ $GUEST_ONEUI = 0 ]; } && [ -f $STAGE/OneOSEdmStub.dex ] && [ ! -L $STAGE/OneOSEdmStub.dex ]; then
+            if [ "${ONEOS_GUEST_DOLBY:-1}" = 1 ] && { [ $HOST_TAB_S9_FE = 0 ] || [ -n "${ONEOS_GUEST_DOLBY:-}" ] || [ $GUEST_ONEUI = 0 ]; } && [ -f $STAGE/OneOSEdmStub.dex ] && [ ! -L $STAGE/OneOSEdmStub.dex ] &&
+               ! ps -A -o ARGS 2>/dev/null | awk -v p="\$PID" '\$1 == "app_process" && \$3 == "OneOSSoundFx" && \$4 == p { found=1; exit } END { exit !found }'; then
                 ($BB nohup $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/env CLASSPATH=/data/oneos_edm_stub.dex /system/bin/app_process /system/bin OneOSSoundFx \$PID > $STAGE/sound_fx.log 2>&1 </dev/null &)
                 sleep 3
                 echo "[UI Activator] sound fx: \$(head -n 3 $STAGE/sound_fx.log 2>/dev/null | tr '\n' ' ' || true)"

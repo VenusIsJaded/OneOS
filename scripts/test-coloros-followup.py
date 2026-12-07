@@ -26,10 +26,10 @@ class ColorOSFollowup(unittest.TestCase):
 
     def test_cover_camera_alignment_preserves_size_and_horizontal_position(self):
         text = (ROOT/'switcher/assets/guest_props.sh').read_text()
-        block = text.split('        aligned=', 1)[1].split('\n', 1)[0]
+        block = next(line.strip() for line in text.splitlines() if '126-($4-$2)' in line)
         for hole, result in [('589,0:659,104', '589,11:659,115'), ('580,4:650,104', '580,13:650,113'), ('invalid', '')]:
-            run = subprocess.run(['sh', '-ec', 'aligned='+block+'\nprintf "%s" "$aligned"'],
-                                 env=dict(os.environ, h=hole), capture_output=True, text=True, check=True)
+            run = subprocess.run(['sh', '-ec', block+'\nprintf "%s" "$h"'],
+                                 env=dict(os.environ, r=hole), capture_output=True, text=True, check=True)
             self.assertEqual(result, run.stdout)
 
     def test_personalisation_uses_window_width_and_keeps_cover_defaults(self):

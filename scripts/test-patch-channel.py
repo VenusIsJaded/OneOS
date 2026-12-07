@@ -84,5 +84,21 @@ class ChannelPublisherTests(unittest.TestCase):
                 publisher.prepare('lineage','wrong-device',inputs,root/'bad',profile='unknown')
 
 
+    def test_streamed_override_limit_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(publisher, 'MAX_OVERRIDE_BYTES', 4):
+            root = Path(tmp)
+            source = root / 'source'; output = root / 'output'; output.mkdir()
+            for data in (b'', b'12345'):
+                source.write_bytes(data)
+                with self.assertRaisesRegex(ValueError, 'receive limit'):
+                    publisher.stage_override(source, output)
+                self.assertEqual([], list(output.iterdir()))
+            source.write_bytes(b'1234')
+            sha, size = publisher.stage_override(source, output)
+            self.assertEqual((hashlib.sha256(b'1234').hexdigest(), 4), (sha, size))
+            self.assertEqual([output / sha], list(output.iterdir()))
+            self.assertEqual(b'1234', (output / sha).read_bytes())
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -179,9 +179,15 @@ rm -f "$CLASSPATH_FAST"
 # its own version for the decision, through derive_classpath's override flags: with One UI's REL and known
 # codenames (up to CinnamonBun) it left framework-location and the others out and the zygote died preloading.
 DERIVE_ARGS=""
-DV_CODE=$(sed -n 's/^ro.build.version.codename=//p' /system/build.prop 2>/dev/null | tail -n 1)
-DV_SDK=$(sed -n 's/^ro.build.version.sdk=//p' /system/build.prop 2>/dev/null | tail -n 1)
-DV_KNOWN=$(sed -n 's/^ro.build.version.known_codenames=//p' /system/build.prop 2>/dev/null | tail -n 1)
+# Scan once, with the last definition of each property winning as before.
+DV_VERSION=$(awk '
+    /^ro\.build\.version\.codename=/ { code = substr($0, index($0, "=") + 1) }
+    /^ro\.build\.version\.sdk=/ { sdk = substr($0, index($0, "=") + 1) }
+    /^ro\.build\.version\.known_codenames=/ { known = substr($0, index($0, "=") + 1) }
+    END { printf "%s|%s|%s", code, sdk, known }
+' /system/build.prop 2>/dev/null)
+DV_CODE=${DV_VERSION%%|*}; DV_REST=${DV_VERSION#*|}
+DV_SDK=${DV_REST%%|*}; DV_KNOWN=${DV_REST#*|}
 if [ -n "$DV_CODE" ] && [ "$DV_CODE" != REL ] && [ -n "$DV_SDK" ] && [ -n "$DV_KNOWN" ]; then
     DERIVE_ARGS="--override-device-sdk-version=$DV_SDK --override-device-codename=$DV_CODE --override-device-known-codenames=$DV_KNOWN"
     echo "[Pivoted Root] derive_classpath: the image's version (SDK $DV_SDK, codename $DV_CODE)"

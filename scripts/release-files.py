@@ -163,8 +163,9 @@ def main():
     if lost:
         sys.exit(f"{REMOTE_DIR}: {len(lost)} files missing or of another size after the upload, e.g. {lost[0]}")
     ids = {s: [have[s][0]] for s in want}
+    mirror_names = drive_folders(REMOTE_DIR.rsplit("/", 1)[0]) if MIRROR_DIRS else set()
     for folder in MIRROR_DIRS:
-        there = on_drive(folder) if folder_exists(folder) else {}
+        there = on_drive(folder) if folder.rsplit("/", 1)[1] in mirror_names else {}
         need = sorted(s for s in want if s not in there or there[s][1] != sizes[s])
         if need:
             print(f"{folder}: copying {len(need)} files on Drive")
@@ -181,7 +182,7 @@ def main():
     sf = ""
     if SF_ENABLED:
         if SF_REMOTE:
-            sf_upload(want)
+            sf_upload(want, sizes)
             sf = "sf,"
         else:
             print(f"no {SF_REMOTE_FILE}: SourceForge left out of remote.txt")
@@ -190,7 +191,7 @@ def main():
     else:
         print(f"no {HF_TOKEN_FILE} or {HF_PYTHON}: Hugging Face left out")
     if GH_ENABLED:
-        where = github_upload(want)
+        where = github_upload(want, sizes)
         lines = [f"{s} gh:{where[s]},{sf}{','.join(ids[s])}" for s in sorted(want)]
         head = f"the {GH_REPO} release named on each line ({', '.join(GH_TAGS)}), {'SourceForge oneos-mirror files/, ' if sf else ''}then Drive ids"
     else:
@@ -225,16 +226,16 @@ def github_assets(tag=None):
     return {a["name"]: a["size"] for a in json.loads(r.stdout)["assets"]}
 
 
-def github_upload(want):
+def github_upload(want, sizes):
     """Uploads what no tag has yet to the last tag of GH_TAGS; returns sha -> the tag that holds it."""
     where = {}
     for tag in GH_TAGS:
-        have = github_assets(tag) or {}
-        for s in want:
-            if s not in where and have.get(s) == os.path.getsize(want[s]):
-                where[s] = tag
+        have = github_assets(tag)
+        for s, size in (have or {}).items():
+            if sizes.get(s) == size:
+                where.setdefault(s, tag)
+    # Keep the destination tag's listing from the scan; re-list only after a write.
     tag = GH_TAGS[-1]
-    have = github_assets(tag)
     if have is None:
         gh("release", "create", tag, "--repo", GH_REPO, "--title", f"OneOS set files ({tag})", "--latest=false",
            "--notes", "Files the OneOS app downloads and checks by SHA-256 (each asset is named by it). "
@@ -247,7 +248,7 @@ def github_upload(want):
     if len(have) + len(need) > GH_MAX_ASSETS:
         sys.exit(f"{GH_REPO} {tag} would hold {len(have) + len(need)} assets: add the next tag to GH_TAGS")
     if need:
-        size = sum(os.path.getsize(want[s]) for s in need)
+        size = sum(sizes[s] for s in need)
         print(f"{GH_REPO} {tag}: uploading {len(need)} files ({size / 1e9:.2f} GB)")
         with tempfile.TemporaryDirectory(dir=os.path.join(ROOT, "out")) as tmp:
             for s in need:
@@ -255,7 +256,7 @@ def github_upload(want):
             for i in range(0, len(need), 10):
                 gh("release", "upload", tag, *[os.path.join(tmp, s) for s in need[i:i + 10]], "--repo", GH_REPO)
         have = github_assets(tag) or {}
-    short = [s for s in need if have.get(s) != os.path.getsize(want[s])]
+    short = [s for s in need if have.get(s) != sizes[s]]
     if short:
         sys.exit(f"{GH_REPO} {tag}: {len(short)} files missing after the upload, e.g. {short[0]}")
     for s in need:
@@ -273,11 +274,11 @@ def sf_files():
     return {e["Name"]: e["Size"] for e in json.loads(r.stdout or "[]")}
 
 
-def sf_upload(want):
+def sf_upload(want, sizes):
     have = sf_files()
-    need = sorted(s for s in want if have.get(s) != os.path.getsize(want[s]))
+    need = sorted(s for s in want if have.get(s) != sizes[s])
     if need:
-        size = sum(os.path.getsize(want[s]) for s in need)
+        size = sum(sizes[s] for s in need)
         print(f"SourceForge oneos-mirror files/: uploading {len(need)} files ({size / 1e9:.2f} GB)", flush=True)
         with tempfile.TemporaryDirectory(dir=os.path.join(ROOT, "out")) as tmp:
             # Symbolic links, followed by rclone: a hard link to another account's file is refused.
@@ -285,7 +286,7 @@ def sf_upload(want):
                 os.symlink(os.path.realpath(want[s]), os.path.join(tmp, s))
             rclone("copy", tmp, SF_REMOTE, "--copy-links", "--transfers", "4", "--retries", "5")
         have = sf_files()
-    short = [s for s in want if have.get(s) != os.path.getsize(want[s])]
+    short = [s for s in want if have.get(s) != sizes[s]]
     if short:
         sys.exit(f"SourceForge: {len(short)} files missing or of another size after the upload, e.g. {short[0]}")
 
@@ -308,12 +309,14 @@ def flush():
     batch, size = [], 0
 for s in need:
     p = a["files"][s]
-    if size + os.path.getsize(p) > 1_500_000_000:
+    file_size = os.path.getsize(p)
+    if size + file_size > 1_500_000_000:
         flush()
     batch.append(CommitOperationAdd(path_in_repo="files/" + s, path_or_fileobj=p))
-    size += os.path.getsize(p)
+    size += file_size
 flush()
-have = {p[len("files/"):] for p in api.list_repo_files(a["repo"], repo_type="dataset") if p.startswith("files/")}
+if need:
+    have = {p[len("files/"):] for p in api.list_repo_files(a["repo"], repo_type="dataset") if p.startswith("files/")}
 print("missing", sum(1 for s in a["files"] if s not in have))
 """
 
@@ -330,10 +333,9 @@ def hf_upload(want):
         sys.exit(f"Hugging Face upload failed: {(r.stderr or r.stdout).strip()[-400:]}")
 
 
-def folder_exists(folder):
-    parent, name = folder.rsplit("/", 1)
+def drive_folders(parent):
     listing = json.loads(rclone("lsjson", parent, "--dirs-only") or "[]")
-    return any(e["Name"] == name for e in listing)
+    return {e["Name"] for e in listing}
 
 
 if __name__ == "__main__":

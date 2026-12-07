@@ -115,24 +115,30 @@ fi
 # vold_patched and service.incremental_patched.so (the guest vold as "gvld"),
 # HyperOS's miui-services_patched.jar and apprecovery.proinstaller_patched.jar,
 # and the Pixel camera client libraries.
-GUARD_NEEDS="services_patched.jar $(awk '$2 == "oplus-services_patched.jar" || $2 == "vold_patched" || $2 == "service.incremental_patched.so" ||
-                                        $2 == "miui-services_patched.jar" || $2 == "apprecovery.proinstaller_patched.jar" ||
-                                        $2 == "framework_patched.jar" || $2 == "miui-wifi-service_patched.jar" || $2 == "miui-telephony-common_patched.jar" ||
-                                        $2 == "libcamera_client_patched.so" || $2 == "libcameracompatbilityinfo_patched.so" ||
-                                        $2 == "framework_patched_oneui95.jar" || $2 == "libcamera_client_patched_oneui95.so" ||
-                                        $2 == "framework_patched_oneui8.jar" || $2 == "framework_patched_oneui85.jar" ||
-                                        $2 == "service-bluetooth_patched.jar" ||
-                                        $2 == "libsurfaceflinger_patched.so" || $2 == "telephony-common_patched.jar" ||
-                                        $2 == "vivo-services_patched.jar" || $2 == "vivo-telephony-common-platform-ex_patched.jar" ||
-                                        $2 == "oplus-framework_patched.jar" { print $2 }' "$STAGE/guards.txt")"
-for need in $GUARD_NEEDS; do
-    sum=$(awk -v n="$need" '$2 == n {print $1}' "$STAGE/guards.txt")
-    if [ -z "$sum" ] || [ "$(sha256sum "$STAGE/$need" 2>/dev/null | cut -d' ' -f1)" != "$sum" ]; then
-        echo "ERROR: $STAGE/$need missing or not the guarded build in guards.txt; not starting the guest"
-        exit 3
-    fi
-done
-echo "Guarded overlays verified: $(grep -v '^#' "$STAGE/guards.txt" | awk '{print $2}' | tr '\n' ' ')"
+# Build a checksum list in one pass; the names are a fixed allowlist, not paths from the table.
+if ! GUARD_SUMS=$(awk '
+    BEGIN {
+        split("services_patched.jar oplus-services_patched.jar vold_patched service.incremental_patched.so " \
+              "miui-services_patched.jar apprecovery.proinstaller_patched.jar framework_patched.jar miui-wifi-service_patched.jar " \
+              "miui-telephony-common_patched.jar libcamera_client_patched.so libcameracompatbilityinfo_patched.so framework_patched_oneui95.jar " \
+              "libcamera_client_patched_oneui95.so framework_patched_oneui8.jar framework_patched_oneui85.jar service-bluetooth_patched.jar " \
+              "libsurfaceflinger_patched.so telephony-common_patched.jar vivo-services_patched.jar vivo-telephony-common-platform-ex_patched.jar oplus-framework_patched.jar", names)
+        for (i in names) allowed[names[i]] = 1
+    }
+    $2 in allowed {
+        if (length($1) != 64 || $1 !~ /^[0-9a-f]+$/ || seen[$2]++) bad = 1
+        print $1 "  " $2
+    }
+    END { if (bad || !seen["services_patched.jar"]) exit 1 }
+' "$STAGE/guards.txt"); then
+    echo "ERROR: $STAGE/guards.txt is missing required hashes or has invalid or duplicate entries; not starting the guest"
+    exit 3
+fi
+if ! (cd "$STAGE" && printf '%s\n' "$GUARD_SUMS" | "$BB" sha256sum -c -); then
+    echo "ERROR: a guarded overlay is missing or not the guarded build in $STAGE/guards.txt; not starting the guest"
+    exit 3
+fi
+echo "Guarded overlays verified"
 # One UI's charging values saved by an earlier session that never returned in place (guest_start.sh saves them afresh).
 rm -f "$STAGE/data/oneos_charge_orig"
 # 0.5.37, a One UI 9.5 phone (LineageOS on the S26 Ultra 3e83bb78: system_server died at once in

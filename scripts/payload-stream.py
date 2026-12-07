@@ -145,7 +145,10 @@ def payload_offset(url, size):
         if name == "payload.bin":
             if comp != 0:
                 sys.exit("payload.bin is compressed in the zip: download the zip instead")
-            head = fetch(url, lho, lho + 29, size=size)
+            # The EOCD read already has the local header for a small archive
+            # (or if the stored member starts near the central directory).
+            i = lho - base
+            head = tail[i:i + 30] if 0 <= i <= len(tail) - 30 else fetch(url, lho, lho + 29, size=size)
             hnl, hel = struct.unpack_from("<HH", head, 26)
             return lho + 30 + hnl + hel
         p += 46 + nl + el + cl
