@@ -281,8 +281,9 @@ object ProbeAudit {
                 if (a.any { s -> AWK_BAD.any { s.contains(it) } }) out += "awk program may write or run commands"
                 if (a.any { it.startsWith("-f") || it.startsWith("--f") }) out += "awk -f runs a program from a file"
             }
-            "sort" -> if (a.any { (it.startsWith("-") && !it.startsWith("--") && 'o' in it) || it.startsWith("--o") }) {
-                out += "sort -o writes a file"
+            "sort" -> if (a.any { (it.startsWith("-") && !it.startsWith("--") && 'o' in it) || it.startsWith("--o") || it.startsWith("--co") }) {
+                // --co is --compress-program (any longer prefix): it runs a program, not just writes a file.
+                out += "sort -o writes a file, --compress-program runs a program"
             }
             "uniq" -> if (a.count { !it.startsWith("-") } > 1) out += "uniq with an output file"
             "magisk", "/data/adb/ksud", "/data/adb/apd" ->
@@ -521,6 +522,8 @@ object ProbeAudit {
         private fun braces(sb: StringBuilder) {
             val end = s.indexOf('}', i)
             val stop = if (end < 0) s.length else end + 1
+            val inner = s.substring(i + 2, if (end < 0) s.length else end)
+            if (inner.contains("$(") || inner.contains('`')) problems += "command substitution inside \${...}"
             sb.append(s, i, stop)
             i = stop
         }

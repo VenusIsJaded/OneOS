@@ -129,6 +129,10 @@ class ProbeListTest {
             "sort -o /data/local/tmp/x /proc/cpuinfo",
             "sort -uo /data/local/tmp/x /proc/cpuinfo",
             "sort --output=/data/local/tmp/x /proc/cpuinfo",
+            "sort --compress-program=/data/local/tmp/x /proc/cpuinfo",
+            "sort --co=/data/local/tmp/x /proc/cpuinfo",
+            "printf \"%s\" \"\${x:-\$(rm -rf /x)}\"",
+            "printf \"%s\" \"\${x:-`rm -rf /x`}\"",
             "uniq /proc/cpuinfo /data/local/tmp/x",
             "sed -n \"1w /data/local/tmp/x\" /proc/cpuinfo",
             "sed -n \"\$w /data/local/tmp/x\" /proc/cpuinfo",
@@ -159,6 +163,7 @@ class ProbeListTest {
             "dumpsys SurfaceFlinger --display-id",
             "dumpsys display",
             "getevent -pl",
+            "printf \"%s\" \"\${f#*/}\"",
             "x=\$(cat /y 2>/dev/null); cat /x >/dev/null 2>&1",
         )) {
             assertEquals("refused: $ok", emptyList<String>(), violations(ok))
