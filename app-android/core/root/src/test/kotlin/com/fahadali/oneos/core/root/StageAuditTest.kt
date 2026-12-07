@@ -406,6 +406,17 @@ class StageAuditTest {
         val listed = Regex("""^B="([^"]*)"""", RegexOption.MULTILINE).find(status)!!.groupValues[1]
             .split(' ').filter { it.isNotBlank() }
         assertEquals("status.list's stage.bridges differs from bridges.sh", hosts.toSet(), listed.toSet())
+        // The same table again where a drift is a leak: the return (it unmounts One UI's bridges) and the
+        // host cleaner (it deletes their folders after a session that never returned, scripts/remove-oneos-data.sh).
+        val root = Shipped.switcherAssets.parentFile.parentFile
+        val returnText = File(Shipped.switcherAssets, "return_to_oneui.sh").readText()
+        val returned = Regex("""^BRIDGES="([^"]*)"""", RegexOption.MULTILINE).find(returnText)!!.groupValues[1]
+            .split(' ').filter { it.isNotBlank() }.map { it.substringBefore(':') }
+        assertEquals("return_to_oneui.sh's bridges differ from bridges.sh", hosts, returned)
+        val cleaner = File(root, "scripts/remove-oneos-data.sh").readText()
+        val cleaned = Regex("""^BRIDGE_HOSTS="([^"]*)"""", RegexOption.MULTILINE).find(cleaner)!!.groupValues[1]
+            .split(' ').filter { it.isNotBlank() }
+        assertEquals("remove-oneos-data.sh's trees differ from bridges.sh", hosts, cleaned)
     }
 
     /**
