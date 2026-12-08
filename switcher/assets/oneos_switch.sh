@@ -238,7 +238,7 @@ done
 # vold_patched and service.incremental_patched.so (Pixel 17, and ColorOS 17
 # since 0.4.8) go with its guarded jars (the guest vold as "gvld", run 44), so
 # they are checked the same way.
-GUARD_JARS="services_patched.jar $(awk '$2 == "oplus-services_patched.jar" || $2 == "vold_patched" || $2 == "service.incremental_patched.so" ||
+GUARD_JARS="services_patched.jar $(awk '/^#/ { next } $2 == "oplus-services_patched.jar" || $2 == "vold_patched" || $2 == "service.incremental_patched.so" ||
                                        $2 == "miui-services_patched.jar" || $2 == "apprecovery.proinstaller_patched.jar" ||
                                        $2 == "framework_patched.jar" || $2 == "miui-wifi-service_patched.jar" || $2 == "miui-telephony-common_patched.jar" ||
                                        $2 == "telephony-common_patched.jar" || $2 == "framework_patched_oneui95.jar" || $2 == "framework_patched_oneui8.jar" || $2 == "service-bluetooth_patched.jar" { print $2 }' "$STAGE/guards.txt")"
@@ -392,7 +392,7 @@ else
 fi
 # The guest vold as "gvld" takes both binaries (guest_prepare.sh refuses one
 # alone too, but only once One UI's framework is stopped).
-[ "$(awk '$2 == "vold_patched" { v = 1 } $2 == "service.incremental_patched.so" { i = 1 } END { print v + i }' "$STAGE/guards.txt")" = 1 ] &&
+[ "$(awk '/^#/ { next } $2 == "vold_patched" { v = 1 } $2 == "service.incremental_patched.so" { i = 1 } END { print v + i }' "$STAGE/guards.txt")" = 1 ] &&
     refuse "guards.txt lists only one of vold_patched and service.incremental_patched.so (a half-built set)"
 # The /data bridges (bridges.sh) and their floor, as guest_prepare.sh needs
 # them; nothing may be left mounted under the stage or bridged from a session
@@ -658,6 +658,10 @@ echo "Host state recorded: $(wc -l < "$STAGE/host_state.before") entries"
 # guest, but not before the rest of the preflight. One dumpsys in here has
 # blocked for 10 s on this phone (see the probes), and nothing below needs the
 # result, so the wait is just before [1/6].
+# The Galaxy Tab S9 FE (pull request #371): defined before the background display
+# subshell so the UI activator and setup-wizard checks inherit it too.
+HOST_TAB_S9_FE=0
+case "${ONEOS_PROFILE:-}:$(getprop ro.product.model)" in tab-s9-fe:*|tab-s9-fe-5g:*|*:SM-X51*) HOST_TAB_S9_FE=1 ;; esac
 (
 # cut_after <text> <marker> <end>: R = what follows the first <marker> in <text>, up to
 # the first <end>; nothing when the text has no such marker. (A bare ${text#*marker}
@@ -681,6 +685,8 @@ wait "$_dp1" "$_dp2" "$_dp3" 2>/dev/null
 echo "preflight: display id done $(date +%T)"
 grep -E 'activeMode=|[{]id=[0-9]+, hwcId=|peakRefreshRate=' "$STAGE/display_sf_host.txt" | head -n 120 | cut -c1-400 >> "$STAGE/display_modes_host.log"
 echo "preflight: display sf done $(date +%T)"
+timeout 10 dumpsys display 2>/dev/null > "$STAGE/display_host.txt"
+timeout 5 dumpsys vibrator_manager 2>/dev/null > "$STAGE/vibrator_host.txt"
 # Lines cut at 3000 characters; a longer DisplayDeviceInfo keeps its panel port and
 # brightnessMaximum at the end, which guest_props.sh and guest_prepare.sh read (0.5.11:
 # the S23 Ultra's 21 modes put them past 6000, and every system got the Fold's
@@ -728,6 +734,61 @@ for p in /sys/class/lcd/panel /sys/class/lcd/panel1; do
     [ -d "$p" ] || continue
     for n in vrr vrr_lfd; do echo "$p/$n (One UI): $(cat "$p/$n" 2>&1 | tr '\n' ' ' | cut -c1-600)"; done
 done >> "$STAGE/display_modes_host.log"
+# One UI's Privacy Display panel state ("on level"), set back at the return
+# (return_to_oneui.sh): a HyperOS guest writes the same node
+# (patches/hyperos_privacy_panel.py, docs/hyperos-privacy-display.md).
+rm -f "$STAGE/screen_mode.host"
+[ -r /sys/class/lcd/panel/screen_mode ] && head -c 16 /sys/class/lcd/panel/screen_mode > "$STAGE/screen_mode.host" 2>/dev/null
+# HyperOS's partial privacy regions nearer the panel's edge (hyperos_sf_privacy_regions, docs/hyperos-privacy-display.md):
+# Samsung's composer removes a region nearer to an edge than its offsets (2 px) plus the DimmingWidth of
+# /vendor/etc/display/privacy_regions_offsets.xml (12 on the S26 Ultra: the width the panel fades the area's border
+# over), so the guest's SurfaceFlinger kept 16 px free and a notification that ran off the screen left a readable
+# strip there (owner, 2026-12-03: "doesnt go till the edge like the notif"). Off unless ONEOS_PD_EDGE=1: Samsung's
+# file stays, and the strip with it. It ran in two sessions on that phone, with width 0 (the area reached 2 px from
+# the edge, its border hard everywhere: "cover shape is too instant looks off") together with other changes to the
+# regions that the owner did not keep; width 6 has not run. With ONEOS_PD_EDGE=1, for the session a copy with a
+# smaller DimmingWidth is bound over the file in init's mount namespace, before the composer is restarted for the
+# guest (guest_start.sh; it reads the file when it starts); the return takes it away before One UI's composer comes
+# back (return_to_oneui.sh), and a reboot drops it anyway. The width is ONEOS_PD_FADE, 6 unless set: the border
+# fades over 6 px and the area stops 8 px from the edge; 0 is the hard border, 2 px from the edge. guest_props.sh
+# then gives the guest's SurfaceFlinger that width + 2 instead of 16 (debug.oneos.pd_edge), from the width in
+# $STAGE/pd_edge_bound. Only for a HyperOS set whose SurfaceFlinger carries the regions patch, on a composer with
+# privacy areas on (1 or 2); never wider than Samsung's own.
+PDO=/vendor/etc/display/privacy_regions_offsets.xml
+PDF=${ONEOS_PD_FADE:-6}
+case "$PDF" in ''|*[!0-9]*) PDF=6 ;; esac
+[ "$PDF" -le 12 ] || PDF=12
+rm -f "$STAGE/pd_edge_bound"
+# A copy an earlier session left bound (a return that did not finish) goes first, also with the step off: this
+# session starts from Samsung's own file.
+if [ -f "$PDO" ] && $BB awk -v m="$PDO" '$5 == m { f = 1 } END { exit !f }' /proc/1/mountinfo 2>/dev/null; then
+    $BB nsenter -t 1 -m -- $BB umount -l "$PDO" 2>/dev/null
+    echo "preflight: privacy regions: a copy an earlier session left over $PDO taken away"
+fi
+case "$(getprop vendor.display.enable_privacy_layers)" in 1|2) PDL=1 ;; *) PDL=0 ;; esac
+if [ "${ONEOS_PD_EDGE:-0}" = 1 ] && [ $PDL = 1 ] && [ -e /sys/class/lcd/panel/screen_mode ] && [ -f "$PDO" ] &&
+   [ -f "$STAGE/miui-services_patched.jar" ] && [ -f "$STAGE/libsurfaceflinger_patched.so" ] && [ ! -L "$STAGE/libsurfaceflinger_patched.so" ] &&
+   grep -q -a -F debug.oneos.pd_edge "$STAGE/libsurfaceflinger_patched.so"; then
+    pd_width() { $BB nsenter -t 1 -m -- grep -o '<DimmingWidth>[0-9]*</DimmingWidth>' "$PDO" 2>/dev/null | head -n 1 | tr -cd '0-9'; }
+    PDW=$(pd_width)
+    case "$PDW" in
+        '') echo "preflight: privacy regions: $PDO names no DimmingWidth; left as it is" ;;
+        *)
+            if [ "$PDW" -le "$PDF" ]; then
+                echo "preflight: privacy regions: $PDO already has DimmingWidth $PDW"
+                echo "$PDW" > "$STAGE/pd_edge_bound"
+            else
+                rm -f "$STAGE/privacy_regions_offsets.xml"
+                $BB nsenter -t 1 -m -- sed "s|<DimmingWidth>[0-9]*</DimmingWidth>|<DimmingWidth>$PDF</DimmingWidth>|" "$PDO" > "$STAGE/privacy_regions_offsets.xml" &&
+                    chown 0:0 "$STAGE/privacy_regions_offsets.xml" && chmod 644 "$STAGE/privacy_regions_offsets.xml" &&
+                    chcon u:object_r:vendor_configs_file:s0 "$STAGE/privacy_regions_offsets.xml" &&
+                    $BB nsenter -t 1 -m -- $BB mount --bind "$STAGE/privacy_regions_offsets.xml" "$PDO" &&
+                    [ "$(pd_width)" = "$PDF" ] && echo "$PDF" > "$STAGE/pd_edge_bound"
+                if [ -f "$STAGE/pd_edge_bound" ]; then echo "preflight: privacy regions: DimmingWidth $PDF (Samsung's $PDW) bound over $PDO for the session"
+                else echo "preflight: privacy regions: could not bind a DimmingWidth $PDF copy over $PDO; regions keep 16 px from the edges"; fi
+            fi ;;
+    esac
+fi
 HLINE=$(grep 'DisplayDeviceInfo{' "$STAGE/display_host.txt" | grep 'type INTERNAL' | grep 'FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY')
 echo "preflight: display hline done $(date +%T)"
 # Shell globs, not sed: a greedy .* regex over the 6,849-byte DisplayDeviceInfo
@@ -819,10 +880,6 @@ fi
 # (the statusBars inset at One UI's resolution, scaled to the panel's like the
 # hole), from a phone with one default-capable internal display only (a fold's
 # two panels are left alone).
-# The Galaxy Tab S9 FE (pull request #371): what its support adds beyond the Wi-Fi-only telephony and the SM-X51*
-# model cases runs only here.
-HOST_TAB_S9_FE=0
-case "${ONEOS_PROFILE:-}:$(getprop ro.product.model)" in tab-s9-fe:*|tab-s9-fe-5g:*|*:SM-X51*) HOST_TAB_S9_FE=1 ;; esac
 rm -f "$STAGE/host_statusbar" "$STAGE/host_no_cutout"
 if [ "$(printf '%s\n' "$HLINE" | grep -c .)" = 1 ]; then
     cut_after "$HLINE" 'cutoutSpec={' '}'; HCS=$R
@@ -905,7 +962,7 @@ esac
 # 0.5.59: One UI's own Dolby setting, while its audioserver still runs (S24 Ultra PixelOS 3ac668b3: One UI had Dolby
 # off, OneOS turned it on with the Auto profile in the guest and short videos "pumped"). guest_start.sh follows it.
 rm -f "$STAGE/data/oneos_host_dolby"
-HDOLBY=$(timeout 10 dumpsys media.audio_flinger 2>/dev/null | grep -oE 'dolby_(enable|profile)=[0-9]*' | tail -n 2 | tr '\n' ' ')
+HDOLBY=$(timeout 10 dumpsys media.audio_flinger 2>/dev/null | grep -Eo 'dolby_(enable|profile)=[0-9]*' | tail -n 2 | tr '\n' ' ')
 case "$HDOLBY" in *dolby_enable=*) [ -d "$STAGE/data" ] && echo "$HDOLBY" > "$STAGE/data/oneos_host_dolby"; echo "One UI's Dolby: $HDOLBY" ;; *) echo "One UI's Dolby: not read (the guest keeps Dolby on, Auto)" ;; esac
 rm -f "$STAGE/host_display"
 echo "preflight: display reset done $(date +%T)"
@@ -1253,7 +1310,10 @@ if [ -r "$CHB/current_now" ]; then
         *) grep -q "charge_watch" "/proc/$chp/cmdline" 2>/dev/null && { kill -TERM -- -"$chp" 2>/dev/null; kill "$chp" 2>/dev/null; } ;;
     esac
     pkill -f "session \\(charge_watch\\)" 2>/dev/null || true
-    CHB="$CHB" STAGE="$STAGE" $BB setsid $BB timeout 7200 $BB sh -c '
+    if [ -f "$STAGE/charge_watch.log" ] && [ "$(stat -c %s "$STAGE/charge_watch.log" 2>/dev/null || echo 0)" -gt 262144 ]; then
+        tail -n 200 "$STAGE/charge_watch.log" > "$STAGE/charge_watch.log.tmp" 2>/dev/null && mv -f "$STAGE/charge_watch.log.tmp" "$STAGE/charge_watch.log" 2>/dev/null || true
+    fi
+    CHB="$CHB" FULL="${ONEOS_FULL_LOGS:-0}" STAGE="$STAGE" $BB setsid $BB timeout 7200 $BB sh -c '
         # The PID file holds the process GROUP id (setsid made timeout the leader),
         # not this shell: the stops do kill -- -<id>, which reaches the sleep too.
         _s=$(cat /proc/$$/stat 2>/dev/null); _s=${_s##*) }; set -- $_s
@@ -1265,7 +1325,11 @@ if [ -r "$CHB/current_now" ]; then
             dc=$(rf "$CHB/direct_charging_status"); cu=$(rf "$CHB/current_now")
             vo=$(rf "$CHB/voltage_now"); te=$(rf "$CHB/temp")
             echo "$(date +%T) $st ${ty:-?} direct=${dc:-?} $(( ${cu:-0} / 1000 )) $(( ${vo:-0} / 1000 )) ${te:-?}"
-            sleep 60
+            if [ "${FULL:-0}" != 1 ] && [ "$st" = Discharging ]; then
+                sleep 180
+            else
+                sleep 60
+            fi
         done' charge_watch </dev/null >> "$STAGE/charge_watch.log" 2>&1 &
     echo "Charge watch: $STAGE/charge_watch.log"
 fi
@@ -1518,15 +1582,14 @@ rm -f "$STAGE/guest_mntns" "$STAGE/guest_rootdev"
 # composer).
 rm -rf "$STAGE/return_keys"
 
-# OneOS: ColorOS components (the launcher, SurfaceControl, SystemUI,
-# ConnectivityManager, DigitalClock) check persist.sys.assert.panic to set
-# DEBUG_PANIC. Setting it to true flooded ~1,500 lines/s (118 MB in 7 minutes)
-# with per-frame new Throwable() stack formatting; setting it here also put it
-# into guest_props.sh's $HOST snapshot so guest_props.sh skipped its own false
-# default. Keep false unless ONEOS_GUEST_LOG_INFO=1 explicitly asks for it.
-if [ "${ONEOS_GUEST_LOG_INFO:-0}" = 1 ]; then
+# OneOS: persist.sys.assert.panic=true enables OPPO's engineering trace mode
+# (Debug.getCallers(10) stack walks on every SurfaceControl.setMatrix frame and
+# WindowManager transition, driving logd CPU burn and stalling Launcher's UI
+# thread on ColorOS 17). Off by default; ONEOS_GUEST_ASSERT_PANIC=1 enables it
+# for debug sessions. guest_props.sh restore-persist restores One UI on return.
+if [ "${ONEOS_GUEST_ASSERT_PANIC:-0}" = 1 ]; then
     setprop persist.sys.assert.panic true 2>/dev/null
-else
+elif [ "$(getprop persist.sys.assert.panic 2>/dev/null)" = true ]; then
     setprop persist.sys.assert.panic false 2>/dev/null
 fi
 # An app that crashes three times is moved to OPPO's zygote_ocomp, which nothing
@@ -1597,7 +1660,11 @@ LT_FILE="$STAGE/tmp/log_tags.props"
              PluginSeedling--CapsuleCard PluginSeedling--Base DigitalClock OplusSecurePayManager COUIVerticalSeekBar \
              GSLog.AppNameCutter metis_v2_AppConfigUtil OplusRequestedLayerState \
              OplusStartingWindowManager OplusAppStartupManager ULELite Athena \
-             UniRenderCanvasContext UAH-UahAdaptHelper OplusBatteryServiceFeature libprocessgroup; do
+             UniRenderCanvasContext UAH-UahAdaptHelper OplusBatteryServiceFeature libprocessgroup \
+             ANDR-PERF-CLIENT-SYS URCCFramework-lib-vendor QosScheduler AEC.AudioxService \
+             OplusUIFirst OplusUIFirst_TPD OplusUIFirst_FBA NullBinder HoraeProxyUtil OplusGcSupressionExtImpl \
+             DatabaseUtils System.err SemCarrierFeature OplusStorageManagerFeature OplusGtxController \
+             OplusTrafficStats OplusOptimizeRUSHelper; do
         printf 'log.tag.%s=SILENT\n' "$t"
     done
     if [ "${ONEOS_SOUND_VERBOSE:-0}" != 1 ]; then
@@ -1622,6 +1689,15 @@ if [ "${ONEOS_KEEP_DEBUG_TAGS:-0}" != 1 ]; then
         setprop "$k" I 2>/dev/null && n=$((n + 1))
     done
     echo "Log levels: $n of One UI's log.tag keys at D/V set to I for the session"
+    # 0.5.64 (S23 Infinity-X 8d9c330a, 0.5.61: the six keys were reset and the guest's InputReader still logged every
+    # raw touch event at D, 674 lines in 90 s; the only key left was One UI's global persist.log.tag=V): liblog reads
+    # log.tag before persist.log.tag, so a session log.tag=I overrides it. return_to_oneui.sh puts log.tag back.
+    case "$(getprop persist.log.tag)" in
+        V|D|v|d|VERBOSE|DEBUG)
+            if [ -z "$(getprop log.tag)" ]; then
+                setprop log.tag I 2>/dev/null && echo "Log levels: One UI's persist.log.tag=$(getprop persist.log.tag) overridden by log.tag=I for the session"
+            fi ;;
+    esac
     # 0.5.59 (S23 LineageOS bf53646b on 0.5.58: six keys reset, InputReader still dumped at D on every touch):
     # what is still at a debug level (persist.log.tag.*, the global log.tag, lower case) goes in the log.
     left=$(getprop | grep -iE '^\[(persist\.)?log\.tag[^]]*\]: \[(v|d|verbose|debug)\]$' | head -n 30 | tr '\n' ' ')
@@ -1644,6 +1720,13 @@ rm -f "$STAGE/host_device_name"
 # One UI's mobile data switch, for guest_prepare.sh (guest mobile data): it
 # can only be read while One UI's framework runs.
 HMD=$(settings get global mobile_data 2>/dev/null)
+# With two SIM slots Android keeps the switch per subscription (mobile_data<sub id>, DataSettingsManager) and the
+# plain key can be stale: A34 HyperOS c11d22dfefd314f4-2c384ccd logged "One UI: 0" with data on in One UI, so the
+# guest left mobile data off on the data SIM. One UI's data subscription's own switch decides when it is 1.
+HDDS=$(settings get global multi_sim_data_call 2>/dev/null)
+case "$HDDS" in
+    [0-9]*) [ "$(settings get global "mobile_data$HDDS" 2>/dev/null)" = 1 ] && HMD=1 ;;
+esac
 case "$HMD" in 0|1) echo "$HMD" ;; *) echo "" ;; esac > "$STAGE/host_mobile_data"
 # One UI's preferred (attach) APN per SIM slot, for guest_prepare.sh (guest
 # attach APN, a Pixel guest only: guards.txt without oplus-services_patched.jar).
@@ -1829,6 +1912,24 @@ kill -9 $(pidof zygote_exec) 2>/dev/null || true
 kill -9 $(pidof zygote64) 2>/dev/null || true
 kill -9 $(pidof zygote_secondary) 2>/dev/null || true
 kill -9 $(pidof system_server) 2>/dev/null || true
+rm -f "$STAGE/hyper_reset" "$STAGE/perfsdk_stopped"
+if [ "${ONEOS_GUEST_RESET_SAMSUNG_HYPER:-1}" = 1 ]; then
+    if [ "$(getprop init.svc.vendor.samsung.hardware.hyper-default)" = running ]; then
+        setprop ctl.restart vendor.samsung.hardware.hyper-default 2>/dev/null || true
+        : > "$STAGE/hyper_reset"
+        echo "HyPer: restarted vendor.samsung.hardware.hyper-default (cleared stale One UI locks)"
+    fi
+    if [ "$(getprop init.svc.vendor.samsung.power-default)" = running ]; then
+        setprop ctl.restart vendor.samsung.power-default 2>/dev/null || true
+        : > "$STAGE/hyper_reset"
+        echo "Power HAL: restarted vendor.samsung.power-default"
+    fi
+    if [ "$(getprop init.svc.perfsdkserver)" = running ]; then
+        setprop ctl.stop perfsdkserver 2>/dev/null || true
+        : > "$STAGE/perfsdk_stopped"
+        echo "PerfSDK: stopped perfsdkserver while One UI is down"
+    fi
+fi
 # Suppress the host zygote, so Samsung init does not resurrect it. OneOS: and
 # the host surfaceflinger: guest_start.sh restarts the vendor composer, whose
 # rc has "onrestart restart surfaceflinger", and the revived Samsung
@@ -1843,7 +1944,9 @@ kill -9 $(pidof system_server) 2>/dev/null || true
 # whose dumpstate dumps every service, One UI's vold among them. vold's DUMP permission check waited
 # 47 s for the guest's permission service, and init rebooted the phone right after ("reboot,vold-failed",
 # 0.4.69 A15 c2da41ee: dumpstate pid 10916, "Check passed after 47063ms", shutdown 0.3 s later).
-rm -f "$STAGE/data/guest_audio.flag"
+rm -f "$STAGE/data/guest_audio.flag" "$STAGE/guest_boot_done"
+# 0.5.18 (owner, A36: Nothing OS sluggish): 9 getprop processes every 0.2 s were about 9 % of a core all session.
+# Zygote and surfaceflinger still every 0.2 s; bootanim, audioserver and the dump services every second.
 # zygote64_32 phones (11-19 report 9edcee1b, S23 Ultra on Nothing OS, 0.5.24): One UI's 32-bit zygote
 # came back during the switch and, with ro.product.cpu.abilist32 blank for the session
 # (guest_props.sh), aborted at once ("app_process: Unable to determine ABI list from property
@@ -1875,6 +1978,9 @@ nohup $BB sh -c '
         if [ -f "$STAGE/data/guest_audio.flag" ] && [ "$(getprop init.svc.audioserver 2>/dev/null)" = running ]; then
             setprop ctl.stop audioserver; acted=1
         fi
+        if [ -f "$STAGE/perfsdk_stopped" ]; then
+            case "$(getprop init.svc.perfsdkserver 2>/dev/null)" in running|restarting) setprop ctl.stop perfsdkserver; acted=1 ;; esac
+        fi
     }
     # Keep literal "ctl.stop zygote" in this script argument so return_to_oneui.sh
     # pkill/pgrep -f "ctl.stop zygote" always finds and stops this guard loop.
@@ -1895,7 +2001,14 @@ nohup $BB sh -c '
         if [ "$ticks" -lt "$fast_until" ] || [ "$ZS2" = 1 ]; then
             sleep 0.2
         else
-            sleep 1
+            # Screen off: nothing to resurrect quickly, a 3 s check is enough.
+            on=0
+            for b in /sys/class/backlight/*/brightness; do
+                [ -r "$b" ] || continue
+                bv=0; read -r bv < "$b" 2>/dev/null
+                case "$bv" in ''|0|*[!0-9]*) ;; *) on=1; break ;; esac
+            done
+            if [ "$on" = 1 ]; then sleep 1; else sleep 3; fi
         fi
     done
 ' host_svc_guard "$STAGE" "$ZS2" </dev/null >/dev/null 2>&1 &
@@ -2129,29 +2242,46 @@ fi
 # APEX check every 5 minutes. net_fix.sh itself stops early when nothing changed,
 # and the guest's app loop runs it every 10 s once the guest has booted.
 NETFIX="$STAGE/data/local/tmp/net_fix.sh"
+for _wl in "$STAGE/net_watch.log" "$STAGE/apex_watch.log"; do
+    if [ -f "$_wl" ] && [ "$(stat -c %s "$_wl" 2>/dev/null || echo 0)" -gt 524288 ]; then
+        tail -n 200 "$_wl" > "$_wl.tmp" 2>/dev/null && mv -f "$_wl.tmp" "$_wl" 2>/dev/null || true
+    fi
+done
 $BB sh -c "
-    n=0
+    n=0; prev_net=''; prev_apex=''
     while [ -f $STAGE/rootfs/system/build.prop ]; do
         n=\$((n + 1))
         /system/bin/sh $NETFIX 2>&1 | sed \"s/^/\$(date +%T) /\"
-        [ \$n -le 18 ] || [ \$((n % 5)) -eq 0 ] || { sleep 60; continue; }
-        {
-            echo \"--- \$(date +%T)\"
+        gw=\$(ip route show table 4242 2>/dev/null | awk '/default/{print \$3; exit}')
+        net_cur=\$(
             ip -4 -o addr show wlan0 2>&1 | awk '{print \$4}'
             ip rule show 2>&1 | awk 'NR <= 6 || /^14999:/ || / iif [^l][^ ]* lookup /'
             ip route show table 4242 2>&1
             [ -d /sys/class/net/swlan0 ] && echo \"swlan0: \$(ip -4 -o addr show swlan0 2>/dev/null | awk '{print \$4}'), ip_forward \$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null)\"
-            ping -c 1 -W 2 \$(ip route show table 4242 2>/dev/null | awk '/default/{print \$3; exit}') >/dev/null 2>&1 && echo gateway: ok || echo gateway: unreachable
-        } 2>&1
+        )
+        if [ \"\$net_cur\" != \"\$prev_net\" ] || [ \$n -le 18 ] || [ \$((n % 10)) -eq 0 ]; then
+            echo \"--- \$(date +%T)\"
+            [ -n \"\$net_cur\" ] && printf '%s\\n' \"\$net_cur\"
+            if [ -n \"\$gw\" ] && { [ \"\$net_cur\" != \"\$prev_net\" ] || [ \$n -le 18 ]; }; then
+                ping -c 1 -W 2 \"\$gw\" >/dev/null 2>&1 && echo gateway: ok || echo gateway: unreachable
+            fi
+            prev_net=\$net_cur
+        fi
         # Watch One UI's APEX backing files: after earlier sessions One UI's
         # decompressed APEXes read back with dm-verity I/O errors.
-        {
-            echo \"--- \$(date +%T) apex\"
-            ls -l /data/apex/decompressed/ 2>&1 | awk '{print \$5, \$6, \$7, \$NF}'
-            for l in /sys/block/loop*/loop/backing_file; do
-                case \"\$(cat \$l 2>/dev/null)\" in /data/apex/*) echo \"\$(basename \$(dirname \$(dirname \$l))): \$(cat \$l)\";; esac
-            done
-        } >> $STAGE/apex_watch.log 2>&1
+        if [ \$n -le 18 ] || [ \$((n % 5)) -eq 0 ]; then
+            apex_cur=\$({
+                ls -l /data/apex/decompressed/ 2>&1 | awk '{print \$5, \$6, \$7, \$NF}'
+                $BB grep -H '^/data/apex/' /sys/block/loop*/loop/backing_file 2>/dev/null | $BB sed 's|^/sys/block/\([^/]*\)/loop/backing_file:|\1: |'
+            } 2>&1)
+            if [ \"\$apex_cur\" != \"\$prev_apex\" ] || [ \$((n % 10)) -eq 0 ]; then
+                {
+                    echo \"--- \$(date +%T) apex\"
+                    [ -n \"\$apex_cur\" ] && printf '%s\\n' \"\$apex_cur\"
+                } >> $STAGE/apex_watch.log 2>&1
+                prev_apex=\$apex_cur
+            fi
+        fi
         if [ \$n -le 18 ]; then sleep 10; else sleep 60; fi
     done
 " </dev/null >>"$STAGE/net_watch.log" 2>&1 &
@@ -2331,44 +2461,166 @@ if [ "${ONEOS_GUEST_AUDIO:-1}" = "1" ]; then
     rm -f "$STAGE/data/guest_audio.flag"
     touch "$STAGE/data/guest_audio.flag"
     AHAL=$(getprop | sed -n 's/^\[init\.svc\.\(vendor\.audio-hal[^]]*\)\]: \[running\]$/\1/p' | tr '\n' ' ')
+    # Snapshot other running audio companion services (e.g. Exynos AIDL
+    # Audio_ParameterParser_exynos / ISecAudioHal / audio-effect services) before
+    # stopping host audioserver: Samsung's init.rc stops companion services on
+    # init.svc.audioserver=stopped, and restarting only vendor.audio-hal* left
+    # IHalAdapterVendorExtension/default stopped for the entire guest session.
+    AUDIO_COMP_BEFORE=$(getprop | sed -n 's/^\[init\.svc\.\([^]]*\)\]: \[running\]$/\1/p' | grep -iE 'audio|param|parser|vendorext|hal-adapter' | grep -vxF 'audioserver' | grep -ivE 'bluetooth|btaudio|bt_audio' | tr '\n' ' ')
     echo "$AHAL" > "$STAGE/host_audio_hal_svcs"
+    # Mounted BEFORE the HAL is stopped (0.5.62 pr456test5, A36): between ctl.stop and ctl.start a client asked
+    # servicemanager for the effect factory, init started the HAL on demand 2 s before the mounts, the ctl.start
+    # below was a no-op and the guest had no SoundBoosterPlus (create failed -3). The running host HAL already
+    # read its configuration, so mounting under it changes nothing for it; every start after the stop sees ours.
+    # Samsung's speaker tuning for a guest on a Qualcomm Galaxy (0.5.62). There One UI's own audioserver runs
+    # SoundBoosterPlus in-process (libcorefx -> liblegacyeffects -> /system/lib64/libsamsungSoundbooster_plus_legacy.so,
+    # SoundBoosterPlus logs in pid audioserver on the A36); the vendor effect HAL (audiohalservice.qti) loads AIDL
+    # effects only and Samsung lists no SoundBooster in audio_effects_config_sec.xml. A guest's audioserver got Dolby at
+    # most: OneOSSoundFx "create SoundBoosterPlus failed: -3", untuned speakers (owner, A36 ColorOS 12-07: speakers and
+    # ringtones "super shit"). liboneos_sbaidl.so (switcher/native/sbaidl) is the vendor's own legacy SoundBoosterPlus
+    # (/vendor/lib64/soundfx/libsamsungSoundbooster_plus.so) as an AIDL effect: put next to it by a read-only overlay
+    # (its layer in /dev: overlayfs refuses the casefolded /data) and listed in a bound copy of the effect
+    # configuration, both before the HAL starts, so OneOSSoundFx's SoundBoosterPlus (type ee8aeac0) is created on the
+    # guest's speaker outputs. Probe through the wrapper on the A36 (-23 dB tones): 60 Hz -12 dB, 150 Hz +13.6 dB,
+    # 1 kHz +0.7 dB, 6 kHz +8 dB, left and right speakers apart. return_to_oneui.sh takes both mounts away before One
+    # UI's HAL restarts. ONEOS_GUEST_QTI_SOUNDBOOSTER=0: off.
+    QSB_XML=/vendor/etc/audio_effects_config_sec.xml
+    QSB_FX=/vendor/lib64/soundfx
+    QSB_L=/dev/oneos_sbfx
+    QSB_UUID=50de45f0-5d4c-11e5-a837-0800200c9a66
+    rm -f "$STAGE/qti_sb_mounts"
+    if [ "${ONEOS_GUEST_QTI_SOUNDBOOSTER:-1}" = 1 ] && [ -f "$STAGE/liboneos_sbaidl.so" ] && [ -f "$QSB_XML" ] &&
+       [ -f "$QSB_FX/libsamsungSoundbooster_plus.so" ] && [ ! -e "$QSB_FX/liboneos_sbaidl.so" ] &&
+       [ -f /vendor/lib64/android.hardware.audio.effect-V2-ndk.so ] && [ -f /vendor/lib64/android.media.audio.common.types-V3-ndk.so ] &&
+       grep -q '<libraries>' "$QSB_XML" && grep -q '<effects>' "$QSB_XML" && ! grep -qi "$QSB_UUID" "$QSB_XML"; then
+        rm -rf "$QSB_L"
+        awk -v u="$QSB_UUID" '{ print }
+            /<libraries>/ && !l { print "        <library name=\"oneos_soundbooster\" path=\"liboneos_sbaidl.so\"/>"; l = 1 }
+            /<effects>/ && !e { print "        <effect name=\"soundbooster_plus\" library=\"oneos_soundbooster\" uuid=\"" u "\"/>"; e = 1 }' \
+            "$QSB_XML" > "$STAGE/qti_sb_effects.xml"
+        if [ "$(grep -c 'oneos_soundbooster' "$STAGE/qti_sb_effects.xml" 2>/dev/null)" = 2 ] &&
+           mkdir -p "$QSB_L" && cp "$STAGE/liboneos_sbaidl.so" "$QSB_L/liboneos_sbaidl.so" &&
+           chmod 755 "$QSB_L" && chmod 644 "$QSB_L/liboneos_sbaidl.so" "$STAGE/qti_sb_effects.xml" &&
+           chcon u:object_r:vendor_file:s0 "$QSB_L" "$QSB_L/liboneos_sbaidl.so" &&
+           chcon u:object_r:vendor_configs_file:s0 "$STAGE/qti_sb_effects.xml" &&
+           mount -t overlay overlay -o "ro,lowerdir=$QSB_L:$QSB_FX" "$QSB_FX"; then
+            if mount -o bind,ro "$STAGE/qti_sb_effects.xml" "$QSB_XML"; then
+                printf '%s\n%s\n' "$QSB_XML" "$QSB_FX" > "$STAGE/qti_sb_mounts"
+                echo "Audio effects (Qualcomm): Samsung SoundBoosterPlus for the guest (liboneos_sbaidl.so in $QSB_FX, listed in $QSB_XML)"
+            else
+                umount -l "$QSB_FX" 2>/dev/null
+                rm -rf "$QSB_L"
+                echo "!!! Audio effects (Qualcomm): could not bind the effect configuration; no SoundBoosterPlus"
+            fi
+        else
+            rm -rf "$QSB_L"
+            echo "!!! Audio effects (Qualcomm): could not add liboneos_sbaidl.so to $QSB_FX; no SoundBoosterPlus"
+        fi
+    fi
     setprop ctl.stop audioserver
     n=0
     while [ $n -lt 25 ] && pidof audioserver >/dev/null; do n=$((n + 1)); sleep 0.2; done
     kill -9 $(pidof audioserver) 2>/dev/null || true
     for s in $AHAL; do setprop ctl.stop $s; done
     sleep 1
-    for s in $AHAL; do setprop ctl.start $s; done
-    # Stopping/starting vendor.audio-hal* triggers One UI init's
-    # "onrestart restart audioserver": stop any respawned host audioserver so it
-    # does not grab PRIMARY_PLAYBACK before guest_start.sh launches the guest's.
-    setprop ctl.stop audioserver
-    kill -9 $(pidof audioserver) 2>/dev/null || true
-    echo "Host audioserver: $(getprop init.svc.audioserver); audio HAL services restarted: ${AHAL:-none found}"
-    # The audio HAL adapter's vendor extension. The S25 series' One UI sets
-    # ro.audio.ihaladaptervendorextension_enabled=true, and with One UI's
-    # audioserver stopped nothing serves
-    # android.media.audio.IHalAdapterVendorExtension/default: a guest whose image
-    # has no value of its own (Infinity-X) took One UI's, and its audioserver
-    # waited for the extension for good, so no sound and no microphone at all
-    # (0.4.32 and 0.4.33 reports 3e9af08a, 72062bdf, f0fffbb5: "Waited one second"
-    # 60 times, media.audio_flinger never registered). guest_props.sh already
-    # gives an image's own value; when the key is still true and the
-    # extension is not there a few seconds after the HAL restart, false for
-    # the session (put back on the return with the other overrides).
-    AVX=ro.audio.ihaladaptervendorextension_enabled
-    if [ "$(getprop $AVX)" = true ] && [ -n "$RP" ]; then
-        # Only One UI's audioserver registers android.media.audio.IHalAdapterVendorExtension
-        # unless a vendor VINTF manifest declares a standalone vendor service for it.
-        # Skip the 5 s poll when no vendor manifest names IHalAdapterVendorExtension.
-        if grep -rqs 'IHalAdapterVendorExtension' /vendor/etc/vintf/ /odm/etc/vintf/ 2>/dev/null; then
-            n=0
-            while [ $n -lt 25 ] && ! timeout 5 service check android.media.audio.IHalAdapterVendorExtension/default 2>/dev/null | grep -q ": found"; do n=$((n + 1)); sleep 0.2; done
+    EX_PRI_XML=/vendor/etc/primary_audio_policy_configuration_sec_on_gsi.xml
+    rm -f "$STAGE/exynos_a2dp_sw_xml"
+    [ -e "$EX_PRI_XML" ] && $BB umount -l "$EX_PRI_XML" 2>/dev/null || true
+    if [ "${ONEOS_GUEST_BT_OFFLOAD:-0}" = 0 ] &&
+       [ "$(cat "$STAGE/guest_bt_sw" 2>/dev/null)" = exynos_aidl ] &&
+       [ -s "$STAGE/oneos_primary_a2dp_sw.xml" ] && [ -f "$EX_PRI_XML" ]; then
+        chmod 644 "$STAGE/oneos_primary_a2dp_sw.xml"
+        chcon u:object_r:vendor_configs_file:s0 "$STAGE/oneos_primary_a2dp_sw.xml" 2>/dev/null || true
+        if $BB mount -o bind,ro "$STAGE/oneos_primary_a2dp_sw.xml" "$EX_PRI_XML"; then
+            echo "$EX_PRI_XML" > "$STAGE/exynos_a2dp_sw_xml"
+            echo "Audio policy (Exynos AIDL): bound A2DP-free primary GSI config over $EX_PRI_XML (A2DP routes via IModule/bluetooth software datapath)"
+        else
+            echo "!!! WARNING: Audio policy (Exynos AIDL): could not bind $STAGE/oneos_primary_a2dp_sw.xml over $EX_PRI_XML"
         fi
-        if ! timeout 5 service check android.media.audio.IHalAdapterVendorExtension/default 2>/dev/null | grep -q ": found"; then
+    fi
+    for s in $AHAL; do setprop ctl.start $s; done
+    AUDIO_COMP_RESTARTED=""
+    for s in $AUDIO_COMP_BEFORE; do
+        case " $AHAL " in *" $s "*) continue ;; esac
+        case "$(getprop "init.svc.$s")" in
+            stopped|stopping)
+                setprop ctl.start "$s"
+                AUDIO_COMP_RESTARTED="$AUDIO_COMP_RESTARTED$s " ;;
+        esac
+    done
+    # Also start any stopped audio parameter-parser / vendor-extension service
+    # (e.g. if it was already stopped before the switch or stopped asynchronously).
+    for s in $(getprop | sed -n 's/^\[init\.svc\.\([^]]*\)\]: \[stopped\]$/\1/p' | grep -iE 'param|parser|vendorext|hal-adapter' | grep -i 'audio' | tr '\n' ' '); do
+        case " $AHAL $AUDIO_COMP_RESTARTED " in *" $s "*) continue ;; esac
+        setprop ctl.start "$s"
+        AUDIO_COMP_RESTARTED="$AUDIO_COMP_RESTARTED$s "
+    done
+    echo "Host audioserver: $(getprop init.svc.audioserver); audio HAL services restarted: ${AHAL:-none found}${AUDIO_COMP_RESTARTED:+; companions restarted: $AUDIO_COMP_RESTARTED}"
+    # The audio HAL adapter's vendor extension. Some phones (S25 QTI, S24 FE HIDL)
+    # set ro.audio.ihaladaptervendorextension_enabled=true while no standalone
+    # IHalAdapterVendorExtension/default runs once One UI's audioserver is stopped
+    # (forcing false prevents guest audioserver from waiting forever). Conversely,
+    # Exynos AIDL phones such as Galaxy A56 run Audio_ParameterParser_exynos as a
+    # standalone vendor service while leaving the property unset: libaudiohal@aidl.so
+    # defaults property_get_bool(..., false) and drops every vendor setParameters call
+    # (Dolby KVPs, amp temperature, stereo earpiece amp, A2DP offload connect/format).
+    # Probe (and wake if lazy via PING_TRANSACTION) IHalAdapterVendorExtension/default
+    # after HAL/companion restart, align the session property to match reality, and
+    # record the host state for clean restore on return.
+    AVX=ro.audio.ihaladaptervendorextension_enabled
+    if [ -n "$RP" ]; then
+        avx_cur=$(getprop "$AVX")
+        avx_decl=0
+        if [ -x "$STAGE/oneos_btaudio" ] && [ "$("$STAGE/oneos_btaudio" --declared android.media.audio.IHalAdapterVendorExtension/default 2>/dev/null)" = 1 ]; then
+            avx_decl=1
+        elif grep -rqs 'IHalAdapterVendorExtension' /vendor/etc/vintf/ /odm/etc/vintf/ /system_ext/etc/vintf/ /apex/*/etc/vintf/ 2>/dev/null; then
+            avx_decl=1
+        fi
+        avx_found=0
+        if timeout 3 service check android.media.audio.IHalAdapterVendorExtension/default 2>/dev/null | grep -q ": found"; then
+            avx_found=1
+        fi
+        # service check never wakes a lazy HAL; service call uses getService() and
+        # wakes lazy services on AIDL/declared phones with a 2 s cap (INTERFACE = 1598968902).
+        if [ "$avx_found" = 0 ]; then
+            avx_try_wake=0
+            if [ "$avx_decl" = 1 ] || [ "$avx_cur" = true ] || [ -n "$AUDIO_COMP_RESTARTED" ]; then
+                avx_try_wake=1
+            else
+                case "$AHAL" in *aidl*) avx_try_wake=1 ;; esac
+            fi
+            if [ "$avx_try_wake" = 1 ]; then
+                timeout 2 service call android.media.audio.IHalAdapterVendorExtension/default 1598968902 >/dev/null 2>&1 || true
+            fi
+        fi
+        avx_max=10
+        if [ "$avx_cur" != true ]; then
+            case "$AHAL" in *aidl*) avx_max=6 ;; *) avx_max=1 ;; esac
+        fi
+        n=0
+        while [ "$avx_found" = 0 ] && [ $n -lt $avx_max ]; do
+            if timeout 5 service check android.media.audio.IHalAdapterVendorExtension/default 2>/dev/null | grep -q ": found"; then
+                avx_found=1; break
+            fi
+            n=$((n + 1))
+            [ $n -lt $avx_max ] && sleep 0.5
+        done
+        if [ "$avx_found" = 1 ] && [ "$avx_cur" != true ]; then
+            if [ -n "$avx_cur" ]; then
+                grep -q "^$AVX=" "$STAGE/guest_props.overridden" 2>/dev/null || echo "$AVX=$avx_cur" >> "$STAGE/guest_props.overridden"
+            else
+                grep -qxF "$AVX" "$STAGE/guest_props.added" 2>/dev/null || echo "$AVX" >> "$STAGE/guest_props.added"
+            fi
+            "$RP" -n "$AVX" true 2>/dev/null &&
+                echo "Audio: $AVX=true for the session (IHalAdapterVendorExtension/default found after HAL restart; host had '${avx_cur:-unset}', declared=$avx_decl)"
+        elif [ "$avx_found" = 0 ] && [ "$avx_cur" = true ]; then
             grep -q "^$AVX=" "$STAGE/guest_props.overridden" 2>/dev/null || echo "$AVX=true" >> "$STAGE/guest_props.overridden"
             "$RP" -n "$AVX" false 2>/dev/null &&
-                echo "Audio: $AVX=false for the session (no IHalAdapterVendorExtension with One UI's audioserver stopped)"
+                echo "Audio: $AVX=false for the session (no IHalAdapterVendorExtension with One UI's audioserver stopped; declared=$avx_decl)"
+        else
+            case "$AHAL" in *aidl*)
+                echo "Audio: $AVX kept at '${avx_cur:-unset}' (IHalAdapterVendorExtension found=$avx_found, declared=$avx_decl)" ;;
+            esac
         fi
     fi
 else
@@ -2572,6 +2824,95 @@ rm -f "$STAGE/data/oneos_edm_stub.dex"
 if [ -f "$STAGE/OneOSEdmStub.dex" ] && [ ! -L "$STAGE/OneOSEdmStub.dex" ]; then
     cp -f "$STAGE/OneOSEdmStub.dex" "$STAGE/data/oneos_edm_stub.dex" && chmod 644 "$STAGE/data/oneos_edm_stub.dex"
 fi
+# ColorOS URCC/UAH bridge (OneOSUrccBridge in OneOSEdmStub.dex): declares and serves
+# vendor.oplus.hardware.urcc.IUrcc/default backed by Samsung's ISehHyPer/default HAL
+# so ColorOS launch, parallel animation, swipe and scroll boosts drive Exynos clocks/EMS/LPM.
+# Declared before guest_start.sh launches guest daemons; return_to_oneui.sh restores VINTF.
+# ONEOS_GUEST_URCC_BRIDGE=0 leaves it off (guest_prepare.sh falls back to stubbing the client).
+rm -f "$STAGE/urcc_bridge_vintf"
+URCC_SVC=vendor.oplus.hardware.urcc.IUrcc/default
+URCC_HYPER=vendor.samsung.hardware.hyper.ISehHyPer/default
+URCC_WHY=""
+URCC_FRAG=$(grep -l -s "vendor.samsung.hardware.hyper" /vendor/etc/vintf/manifest/*.xml | head -n 1)
+[ -n "$URCC_FRAG" ] || URCC_FRAG=$(grep -l -s "vendor.samsung.hardware.hyper" /vendor/etc/vintf/manifest.xml)
+if [ "${ONEOS_GUEST_URCC_BRIDGE:-1}" != 1 ]; then
+    URCC_WHY="off (ONEOS_GUEST_URCC_BRIDGE=$ONEOS_GUEST_URCC_BRIDGE)"
+elif [ ! -e "$STAGE/rootfs/system/framework/oplus-services.jar" ] && [ ! -L "$STAGE/rootfs/system/framework/oplus-services.jar" ]; then
+    URCC_WHY="not needed (non-ColorOS guest)"
+elif [ ! -f "$STAGE/OneOSEdmStub.dex" ] || [ -L "$STAGE/OneOSEdmStub.dex" ]; then
+    URCC_WHY="no OneOSEdmStub.dex in the stage"
+elif $BB grep -qF "vendor.oplus.hardware.urcc" /vendor/etc/vintf/manifest.xml /vendor/etc/vintf/manifest/*.xml /odm/etc/vintf/manifest.xml /odm/etc/vintf/manifest/*.xml 2>/dev/null; then
+    URCC_WHY="not needed (vendor already declares vendor.oplus.hardware.urcc)"
+elif [ -z "$URCC_FRAG" ] || [ "$(grep -c '</manifest>' "$URCC_FRAG")" != 1 ]; then
+    URCC_WHY="no single-manifest hyper VINTF fragment to piggyback on"
+else
+    n=0
+    while [ $n -lt 15 ] && ! timeout 5 service check "$URCC_HYPER" 2>/dev/null | grep -q ": found"; do n=$((n + 1)); sleep 0.2; done
+    timeout 5 service check "$URCC_HYPER" 2>/dev/null | grep -q ": found" || URCC_WHY="Samsung HyPer HAL ($URCC_HYPER) not registered"
+fi
+URCC_COPY="$STAGE/oneos_urcc_vintf.xml"
+CHARGER_VINTF=0
+if [ "${ONEOS_GUEST_CHARGER_BRIDGE:-1}" = 1 ] &&
+   ! $BB grep -qF "vendor.oplus.hardware.charger" /vendor/etc/vintf/manifest.xml /vendor/etc/vintf/manifest/*.xml /odm/etc/vintf/manifest.xml /odm/etc/vintf/manifest/*.xml 2>/dev/null; then
+    CHARGER_VINTF=1
+fi
+PERF_VINTF=0
+if [ $GUEST_OPLUS = 1 ] && [ "${ONEOS_GUEST_PERF_STUB:-1}" = 1 ] &&
+   ! $BB grep -qF "vendor.oplus.hardware.performance" /vendor/etc/vintf/manifest.xml /vendor/etc/vintf/manifest/*.xml /odm/etc/vintf/manifest.xml /odm/etc/vintf/manifest/*.xml 2>/dev/null; then
+    PERF_VINTF=1
+fi
+if [ -n "$URCC_WHY" ]; then
+    echo "URCC bridge: $URCC_WHY"
+else
+    $BB awk -v add_chg="$CHARGER_VINTF" '/<\/manifest>/ {
+        print "    <hal format=\"aidl\">"
+        print "        <name>vendor.oplus.hardware.urcc</name>"
+        print "        <version>1</version>"
+        print "        <fqname>IUrcc/default</fqname>"
+        print "    </hal>"
+        if (add_chg == 1) {
+            print "    <hal format=\"aidl\">"
+            print "        <name>vendor.oplus.hardware.charger</name>"
+            print "        <version>12</version>"
+            print "        <fqname>ICharger/default</fqname>"
+            print "    </hal>"
+        }
+    } { print }' "$URCC_FRAG" > "$URCC_COPY"
+    chmod 644 "$URCC_COPY"
+    if [ "$PERF_VINTF" = 1 ]; then
+        $BB awk '/<\/manifest>/ {
+            print "    <hal format=\"aidl\">"
+            print "        <name>vendor.oplus.hardware.performance</name>"
+            print "        <version>1</version>"
+            print "        <fqname>IPerformance/default</fqname>"
+            print "    </hal>"
+        } { print }' "$URCC_COPY" > "$URCC_COPY.tmp" && mv -f "$URCC_COPY.tmp" "$URCC_COPY" && chmod 644 "$URCC_COPY"
+    fi
+    chcon u:object_r:vendor_configs_file:s0 "$URCC_COPY" 2>/dev/null || true
+    if grep -q "IUrcc/default" "$URCC_COPY" && $BB mount -o bind,ro "$URCC_COPY" "$URCC_FRAG"; then
+        echo "$URCC_FRAG" > "$STAGE/urcc_bridge_vintf"
+        touch /apex/apex-info-list.xml
+        pkill -9 -f "OneOSUrccBridge" 2>/dev/null || true
+        URCC_APP=/system/bin/app_process64
+        [ -x "$URCC_APP" ] || URCC_APP=/system/bin/app_process
+        (umask 027; ONEOS_GUEST_CHARGER_BRIDGE="${ONEOS_GUEST_CHARGER_BRIDGE:-1}" CLASSPATH="$STAGE/OneOSEdmStub.dex" $BB nohup "$URCC_APP" /system/bin OneOSUrccBridge "$STAGE/data/oneos_rec_stop" > "$STAGE/urcc_bridge.log" 2>&1 </dev/null &)
+        n=0
+        while [ $n -lt 60 ] && ! timeout 5 service check "$URCC_SVC" 2>/dev/null | grep -q ": found"; do n=$((n + 1)); sleep 0.2; done
+        if timeout 5 service check "$URCC_SVC" 2>/dev/null | grep -q ": found"; then
+            echo "URCC bridge: active (manifest: $URCC_FRAG; charger_vintf=$CHARGER_VINTF; $(head -n 1 "$STAGE/urcc_bridge.log" 2>/dev/null))"
+        else
+            echo "URCC bridge: $URCC_SVC did not register in 12 s ($(head -n 2 "$STAGE/urcc_bridge.log" 2>/dev/null | tr '\n' ' ')); rolling back manifest"
+            pkill -9 -f "OneOSUrccBridge" 2>/dev/null || true
+            $BB umount -l "$URCC_FRAG" 2>/dev/null || true
+            touch /apex/apex-info-list.xml
+            rm -f "$STAGE/urcc_bridge_vintf" "$URCC_COPY"
+            [ -f "$STAGE/liboplus-uah-client_patched.so" ] && [ ! -L "$STAGE/liboplus-uah-client_patched.so" ] && \
+                $BB mount -o bind,ro "$STAGE/liboplus-uah-client_patched.so" "$STAGE/rootfs/system/system_ext/lib64/liboplus-uah-client.so" 2>/dev/null || true
+        fi
+    else
+        echo "URCC bridge: could not declare IUrcc over $URCC_FRAG; not started"
+    fi
+fi
 # The dimension overlay helper the UI activator runs in the guest (0.4.33).
 rm -f "$STAGE/data/oneos_overlay_dimen.dex"
 if [ -f "$STAGE/OneOSOverlayDimen.dex" ] && [ ! -L "$STAGE/OneOSOverlayDimen.dex" ]; then
@@ -2599,10 +2940,12 @@ if ! /system/bin/sh "$STAGE/libsec-ril-patch.sh" apply; then
     echo "!!! inbound SMS: libsec-ril.so was not patched; the guest will not receive SMS"
 fi
 
-# Proximity sensor on devices without IR hardware (Galaxy S24 FE ProToS / TSP Hover Proximity):
+# Proximity sensor on devices without IR hardware (Galaxy S24 FE / S24U / A56 / A36 ProToS / TSP Hover Proximity):
 # Expose /vendor/lib64/sensors.inputvirtual.so's Hover Proximity sensor (65599, SSENSOR perm)
-# as standard android.sensor.proximity (8, 0.0f NEAR for hover 1..4 / 5.0f FAR for hover 0,5..9,
-# maxRange=5.0f, perm=n/a) for the guest session, then restart vendor.sensors-hal-multihal.
+# as standard android.sensor.proximity (8, 0.0f NEAR for Samsung EARPROXIMITY hover 1..3 including angled ear/cheek contact,
+# 5.0f FAR for hover 0, 5..9, SKIP for hover 4 hysteresis and >9, maxRange=5.0f, perm=n/a),
+# upgrade TSP ear_detect_enable from mode 1 to call-mode 3 only if the live TSP driver confirms OK for mode 3,
+# and restart whichever Sensors Multi-HAL init service is running on this host.
 apply_hover_prox_patch() {
     HPROX_LIB=/vendor/lib64/sensors.inputvirtual.so
     HPROX_PATCHED="$STAGE/session/sensors.inputvirtual.session.so"
@@ -2611,7 +2954,7 @@ apply_hover_prox_patch() {
     [ ! -e /sys/class/sensors/proximity_sensor ] || return 0
 
     hreadn() {
-        "$BB" dd if="$1" bs=1 skip="$2" count="$3" 2>/dev/null | "$BB" od -An -tx1 | "$BB" tr -d ' \n'
+        "$BB" dd if="$1" bs=1 skip="$2" count="$3" 2>/dev/null | "$BB" od -v -An -tx1 | "$BB" tr -d ' \n'
     }
     if "$BB" grep -Fq " $HPROX_LIB " /proc/1/mountinfo 2>/dev/null; then
         msrc=$("$BB" awk -v mp="$HPROX_LIB" '$5 == mp { print $4; exit }' /proc/1/mountinfo 2>/dev/null)
@@ -2648,26 +2991,325 @@ apply_hover_prox_patch() {
     done
     [ "$m_rng" = 1 ] || { echo "Proximity: (9.0f,1.0f) range pair count=$m_rng; left alone"; return 1; }
 
+    # Mask PC-relative linker immediates (adrp/adr x1, add x1 #imm12, adrp/adr x2, add x2 #imm12, bl)
+    # so builds with different .rodata/.text/.plt offsets (e.g. One UI 9.0 Galaxy A56) still match strictly.
     ctor_pat=$("$BB" printf '\344\007\200\122\345\003')
     off_ctor=""; m_ctor=0
     for c in $(LC_ALL=C /system/bin/grep -aobF "$ctor_pat" "$HPROX_LIB" 2>/dev/null | "$BB" cut -d: -f1); do
         case "$c" in ''|*[!0-9]*) continue ;; esac
-        if [ "$(hreadn "$HPROX_LIB" "$c" 52)" = "e4078052e50302aae303012a81fffff021781a9182fffff042901f912400a07226008052f4078052f30300aa3400a07298040094" ]; then
-            off_ctor=$c; m_ctor=$((m_ctor + 1))
-        fi
+        case "$(hreadn "$HPROX_LIB" "$c" 52)" in
+            e4078052e50302aae303012a[02468ace]1????[13579bdf]021?[048c][0-3]?91[02468ace]2????[13579bdf]042?[048c][0-3]?912400a07226008052f4078052f30300aa3400a072??????9[4-7])
+                off_ctor=$c; m_ctor=$((m_ctor + 1)) ;;
+        esac
     done
-    [ "$m_ctor" = 1 ] || { echo "Proximity: HoverProximitySensor ctor count=$m_ctor; left alone"; return 1; }
+    if [ "$m_ctor" != 1 ]; then
+        hsz=$("$BB" wc -c < "$HPROX_LIB" 2>/dev/null | "$BB" tr -d ' ')
+        echo "Proximity: HoverProximitySensor ctor count=$m_ctor (size=${hsz:-?}); left alone"
+        _dn=0
+        for c in $(LC_ALL=C /system/bin/grep -aobF "$("$BB" printf '\240\162')" "$HPROX_LIB" 2>/dev/null | "$BB" cut -d: -f1); do
+            case "$c" in ''|*[!0-9]*) continue ;; esac
+            [ "$c" -ge 30 ] || continue
+            case "$(hreadn "$HPROX_LIB" $((c - 2)) 4)" in
+                ??00a072)
+                    echo "Proximity diag: movk w*,#1<<16 at $((c - 2)): $(hreadn "$HPROX_LIB" $((c - 30)) 52)"
+                    _dn=$((_dn + 1)); [ "$_dn" -ge 4 ] && break ;;
+            esac
+        done
+        return 1
+    fi
 
+    hwrite_hex() { # <file> <seek> <lowercase hex>
+        _ho=$("$BB" awk -v h="$3" 'BEGIN {
+            s = "0123456789abcdef"; n = length(h); o = ""
+            for (i = 1; i <= n; i += 2) {
+                v = (index(s, substr(h, i, 1)) - 1) * 16 + (index(s, substr(h, i + 1, 1)) - 1)
+                o = o sprintf("\\%03o", v)
+            }
+            printf "%s", o
+        }')
+        [ -n "$_ho" ] && "$BB" printf "$_ho" | "$BB" dd of="$1" bs=1 seek="$2" conv=notrunc 2>/dev/null
+    }
+    a64_b_hex() { # <signed delta bytes, multiple of 4>
+        _w=$(( 0x14000000 | (($1 / 4) & 0x03ffffff) ))
+        "$BB" printf '%02x%02x%02x%02x' $((_w & 255)) $(((_w >> 8) & 255)) $(((_w >> 16) & 255)) $(((_w >> 24) & 255))
+    }
+
+    hsz=$("$BB" wc -c < "$HPROX_LIB" 2>/dev/null | "$BB" tr -d ' ')
     read_pat=$("$BB" printf '\011\045\100\171\077\371')
-    off_read=""; m_read=0
+    off_read=""; read_gt_rel=""; read_cave=""; read_strb=""; m_read=0
     for c in $(LC_ALL=C /system/bin/grep -aobF "$read_pat" "$HPROX_LIB" 2>/dev/null | "$BB" cut -d: -f1); do
         case "$c" in ''|*[!0-9]*) continue ;; esac
-        if [ "$(hreadn "$HPROX_LIB" "$c" 48)" = "092540793ff9007161feff54041540b99f240071ac0300542900805289030039001540bd00d8215e602a00bdeaffff17" ] &&
-           [ "$(hreadn "$HPROX_LIB" $((c + 136)) 24)" = "80008052e10315aae2031aaae30317aa8b030094ceffff17" ]; then
-            off_read=$c; m_read=$((m_read + 1))
+        [ "$((c % 4))" = 0 ] || continue
+        h48=$(hreadn "$HPROX_LIB" "$c" 48)
+        case "$h48" in
+            092540793ff9007161feff54041540b99f240071????????29008052????????001540bd00d8215e602a00bdeaffff17) ;;
+            *) continue ;;
+        esac
+        # Decode forward b.gt target (off_gt = c + 20 + imm19*4) and validate the cold
+        # if (val > 9) ALOG block + original strb w9, [...] instruction (handles both
+        # S24 FE's +136 / strb [x28] and A56's +256 / strb [x19, x28] layouts safely).
+        _ws=$(( ((c > 512 ? c - 512 : 0) / 4) * 4 ))
+        _we=$(( c + 4608 ))
+        case "$hsz" in ''|*[!0-9]*) ;; *) [ "$_we" -le "$hsz" ] || _we=$hsz ;; esac
+        _we=$(( (_we / 4) * 4 ))
+        [ "$_we" -gt $((c + 64)) ] || continue
+        _res=$({ hreadn "$HPROX_LIB" "$_ws" $((_we - _ws)); printf '\n'; } | "$BB" awk -v c="$c" -v ws="$_ws" '
+            function hb(s, p) {
+                return (index("0123456789abcdef", substr(s, p, 1)) - 1) * 16 + (index("0123456789abcdef", substr(s, p + 1, 1)) - 1)
+            }
+            function u32(s, off,   p) {
+                p = (off - ws) * 2 + 1
+                if (p < 1 || p + 7 > len) return -1
+                return hb(s, p) + hb(s, p + 2) * 256 + hb(s, p + 4) * 65536 + hb(s, p + 6) * 16777216
+            }
+            function is_br(w) { return int(w / 67108864) % 8 == 5 }
+            function is_b(w) { return int(w / 67108864) == 5 }
+            function is_bl(w) { return int(w / 67108864) == 37 }
+            function b_tgt(pc, w,   imm) {
+                imm = w % 67108864
+                if (imm >= 33554432) imm -= 67108864
+                return pc + imm * 4
+            }
+            function i19_tgt(pc, w,   imm) {
+                imm = int(w / 32) % 524288
+                if (imm >= 262144) imm -= 524288
+                return pc + imm * 4
+            }
+            function i14_tgt(pc, w,   imm) {
+                imm = int(w / 32) % 16384
+                if (imm >= 8192) imm -= 16384
+                return pc + imm * 4
+            }
+            function is_strb_w9(w,   rn, rm) {
+                if ((w % 32) != 9) return 0
+                rn = int(w / 32) % 32
+                if (rn == 9) return 0
+                if (int(w / 4194304) == 228) return 1
+                if (int(w / 2097152) == 449 && (int(w / 1024) % 4) == 2) {
+                    rm = int(w / 65536) % 32
+                    return (rm != 9)
+                }
+                if (int(w / 2097152) == 448 && (int(w / 1024) % 4) == 0) return 1
+                return 0
+            }
+            function is_log_tail(s, pc, cont,   j, w, wn) {
+                for (j = 0; j <= 6; j++) {
+                    w = u32(s, pc + j * 4)
+                    if (w < 0) return 0
+                    if (is_bl(w)) {
+                        wn = u32(s, pc + j * 4 + 4)
+                        return (wn >= 0 && is_b(wn) && b_tgt(pc + j * 4 + 4, wn) == cont)
+                    }
+                    if (is_br(w)) return 0
+                }
+                return 0
+            }
+            {
+                s = $0; len = length(s)
+                wbgt = u32(s, c + 20)
+                if (wbgt < 0 || int(wbgt / 16777216) != 84 || (wbgt % 32) != 12) exit 0
+                imm19 = int(wbgt / 32) % 524288
+                if (imm19 < 12 || imm19 > 1024) exit 0
+                gt_rel = 20 + imm19 * 4
+                off_gt = c + gt_rel
+                wstrb = u32(s, c + 28)
+                if (wstrb < 0 || !is_strb_w9(wstrb)) exit 0
+                strb_hex = substr(s, (c + 28 - ws) * 2 + 1, 8)
+                cont = c - 44
+                cave = 0
+                for (i = 0; i <= 15; i++) {
+                    pc = off_gt + i * 4
+                    w = u32(s, pc)
+                    if (w < 0) break
+                    if (is_bl(w)) {
+                        wn = u32(s, pc + 4)
+                        if (wn >= 0 && is_b(wn) && b_tgt(pc + 4, wn) == cont) cave = (i + 2) * 4
+                        break
+                    }
+                    if (is_b(w)) {
+                        if (is_log_tail(s, b_tgt(pc, w), cont)) cave = (i + 1) * 4
+                        break
+                    }
+                    if (is_br(w)) break
+                }
+                if (cave < 12) exit 0
+                wend = ws + int(len / 2)
+                for (pc = ws; pc + 4 <= wend; pc += 4) {
+                    if (pc == c + 20) continue
+                    w = u32(s, pc)
+                    if (w < 0) continue
+                    tgt = -1
+                    if (is_b(w) || is_bl(w)) {
+                        tgt = b_tgt(pc, w)
+                    } else {
+                        b3 = int(w / 16777216)
+                        if (b3 == 84 && int(w / 16) % 2 == 0) tgt = i19_tgt(pc, w)
+                        else if (b3 == 52 || b3 == 53 || b3 == 180 || b3 == 181) tgt = i19_tgt(pc, w)
+                        else if (b3 == 54 || b3 == 55 || b3 == 182 || b3 == 183) tgt = i14_tgt(pc, w)
+                    }
+                    if (tgt >= off_gt && tgt < off_gt + cave) {
+                        cave = tgt - off_gt
+                        if (cave < 12) break
+                    }
+                }
+                if (cave >= 12) printf "%d %d %s\n", gt_rel, cave, strb_hex
+            }
+        ')
+        if [ -n "$_res" ]; then
+            read_gt_rel=${_res%% *}
+            _r2=${_res#* }
+            read_cave=${_r2%% *}
+            read_strb=${_r2#* }
+            off_read=$c
+            m_read=$((m_read + 1))
         fi
     done
-    [ "$m_read" = 1 ] || { echo "Proximity: HoverProximitySensor readEvents count=$m_read; left alone"; return 1; }
+    if [ "$m_read" != 1 ]; then
+        echo "Proximity: HoverProximitySensor readEvents count=$m_read (size=${hsz:-?}); left alone"
+        _dn=0
+        for c in $(LC_ALL=C /system/bin/grep -aobF "$("$BB" printf '\045\100\171')" "$HPROX_LIB" 2>/dev/null | "$BB" cut -d: -f1); do
+            case "$c" in ''|*[!0-9]*) continue ;; esac
+            [ "$c" -ge 1 ] || continue
+            case "$(hreadn "$HPROX_LIB" $((c + 3)) 4)" in
+                [13579bdf]ff[89ab]0071)
+                    _dh=$(hreadn "$HPROX_LIB" $((c - 1)) 48)
+                    _dg=""
+                    _bgt_h=$(hreadn "$HPROX_LIB" $((c + 19)) 4)
+                    case "$_bgt_h" in
+                        ?[cC]????54)
+                            _dgt=$("$BB" awk -v h="$_bgt_h" 'BEGIN { s="0123456789abcdef"; w=(index(s,substr(h,1,1))-1)*16+(index(s,substr(h,2,1))-1)+((index(s,substr(h,3,1))-1)*16+(index(s,substr(h,4,1))-1))*256+((index(s,substr(h,5,1))-1)*16+(index(s,substr(h,6,1))-1))*65536; imm=int(w/32)%524288; if (imm<262144) print 20+imm*4 }')
+                            [ -n "$_dgt" ] && _dg=" gt+$_dgt=$(hreadn "$HPROX_LIB" $((c - 1 + _dgt)) 48)" ;;
+                    esac
+                    echo "Proximity diag: cmp #62 at $((c - 1)): head=$_dh tail=$(hreadn "$HPROX_LIB" $((c + 135)) 24)$_dg"
+                    _dn=$((_dn + 1)); [ "$_dn" -ge 4 ] && break ;;
+            esac
+        done
+        return 1
+    fi
+
+    off_ede=""
+    n_ede=$(LC_ALL=C /system/bin/grep -aobF "ear_detect_enable,1" "$HPROX_LIB" 2>/dev/null | "$BB" wc -l)
+    if [ "$n_ede" = 1 ]; then
+        cand_ede=$(LC_ALL=C /system/bin/grep -aobF "ear_detect_enable,1" "$HPROX_LIB" 2>/dev/null | "$BB" cut -d: -f1)
+        if [ "$(hreadn "$HPROX_LIB" $((cand_ede + 19)) 1)" = "00" ]; then
+            off_ede=$cand_ede
+        fi
+    fi
+
+    off_act=""
+    act_pat=$("$BB" printf '\141\042\004\221\340\003\023\252\342\003\025\052')
+    m_act=0
+    for c in $(LC_ALL=C /system/bin/grep -aobF "$act_pat" "$HPROX_LIB" 2>/dev/null | "$BB" cut -d: -f1); do
+        case "$c" in ''|*[!0-9]*) continue ;; esac
+        if [ "$(hreadn "$HPROX_LIB" "$c" 24)" = "61220491e00313aae203152af44f42a9f50b40f9fd7bc3a8" ]; then
+            off_act=$c; m_act=$((m_act + 1))
+        fi
+    done
+    [ "$m_act" = 1 ] || off_act=""
+
+    # Probe live TSP driver before upgrading ear_detect_enable from mode 1 to call-mode 3.
+    # Goodix / A-series TSP drivers (e.g. Galaxy A56 goodix_i2c) may reject mode 3 with NG/FAIL
+    # or -EINVAL, leaving ear detection completely disabled if mode 3 is forced unconditionally.
+    use_mode3=0
+    tsp_cmd=""
+    if [ -w /sys/class/sec/tsp/cmd ]; then
+        tsp_cmd=/sys/class/sec/tsp
+    elif [ -w /sys/class/sec/tsp1/cmd ]; then
+        tsp_cmd=/sys/class/sec/tsp1
+    fi
+    if [ -n "$tsp_cmd" ] && [ -r "$tsp_cmd/cmd_result" ]; then
+        ede_st=""; ede_res=""
+        if echo "ear_detect_enable,3" > "$tsp_cmd/cmd" 2>/dev/null; then
+            if [ -r "$tsp_cmd/cmd_status" ]; then
+                _pi=0
+                while [ "$_pi" -lt 10 ]; do
+                    _st=$(cat "$tsp_cmd/cmd_status" 2>/dev/null | "$BB" tr -d '\r\n')
+                    case "$_st" in
+                        RUNNING) "$BB" usleep 50000 2>/dev/null || sleep 0.05 ;;
+                        WAITING) [ "$_pi" -eq 0 ] && { "$BB" usleep 50000 2>/dev/null || sleep 0.05; } || break ;;
+                        *) break ;;
+                    esac
+                    _pi=$((_pi + 1))
+                done
+            else
+                "$BB" usleep 50000 2>/dev/null || sleep 0.05
+            fi
+            ede_st=$(cat "$tsp_cmd/cmd_status" 2>/dev/null | "$BB" tr -d '\r\n')
+            ede_res=$(cat "$tsp_cmd/cmd_result" 2>/dev/null | "$BB" tr -d '\r\n')
+            case "$ede_res" in
+                *ear_detect_enable*:OK|*ear_detect_enable*:OK[!A-Za-z]*)
+                    case "$ede_st" in ''|OK|WAITING) use_mode3=1 ;; esac ;;
+                OK)
+                    case "$ede_st" in ''|OK) use_mode3=1 ;; esac ;;
+            esac
+        fi
+        echo "Proximity: TSP $tsp_cmd/cmd ear_detect_enable,3 probe -> status='${ede_st:-?}' result='${ede_res:-?}' (use_mode3=$use_mode3)"
+        if [ "$use_mode3" = 0 ]; then
+            ede1_st=""; ede1_res=""
+            if echo "ear_detect_enable,1" > "$tsp_cmd/cmd" 2>/dev/null; then
+                if [ -r "$tsp_cmd/cmd_status" ]; then
+                    _pi=0
+                    while [ "$_pi" -lt 10 ]; do
+                        _st=$(cat "$tsp_cmd/cmd_status" 2>/dev/null | "$BB" tr -d '\r\n')
+                        case "$_st" in
+                            RUNNING) "$BB" usleep 50000 2>/dev/null || sleep 0.05 ;;
+                            WAITING) [ "$_pi" -eq 0 ] && { "$BB" usleep 50000 2>/dev/null || sleep 0.05; } || break ;;
+                            *) break ;;
+                        esac
+                        _pi=$((_pi + 1))
+                    done
+                else
+                    "$BB" usleep 50000 2>/dev/null || sleep 0.05
+                fi
+                ede1_st=$(cat "$tsp_cmd/cmd_status" 2>/dev/null | "$BB" tr -d '\r\n')
+                ede1_res=$(cat "$tsp_cmd/cmd_result" 2>/dev/null | "$BB" tr -d '\r\n')
+            fi
+            echo "Proximity: TSP $tsp_cmd/cmd ear_detect_enable,1 fallback probe -> status='${ede1_st:-?}' result='${ede1_res:-?}'"
+        fi
+        echo "ear_detect_enable,0" > "$tsp_cmd/cmd" 2>/dev/null || true
+        if [ -r "$tsp_cmd/cmd_status" ]; then
+            _pi=0
+            while [ "$_pi" -lt 5 ]; do
+                _st=$(cat "$tsp_cmd/cmd_status" 2>/dev/null | "$BB" tr -d '\r\n')
+                case "$_st" in
+                    RUNNING) "$BB" usleep 20000 2>/dev/null || sleep 0.02 ;;
+                    WAITING) [ "$_pi" -eq 0 ] && { "$BB" usleep 20000 2>/dev/null || sleep 0.02; } || break ;;
+                    *) break ;;
+                esac
+                _pi=$((_pi + 1))
+            done
+        fi
+    elif [ -w /sys/class/sec/tsp/ear_detect_enable ]; then
+        ede_val=""
+        if echo "3" > /sys/class/sec/tsp/ear_detect_enable 2>/dev/null; then
+            if [ -r /sys/class/sec/tsp/ear_detect_enable ]; then
+                ede_val=$(cat /sys/class/sec/tsp/ear_detect_enable 2>/dev/null | "$BB" tr -d ' \r\n')
+                [ "$ede_val" = 3 ] && use_mode3=1
+            else
+                use_mode3=1
+            fi
+            echo "0" > /sys/class/sec/tsp/ear_detect_enable 2>/dev/null || true
+        fi
+        echo "Proximity: TSP ear_detect_enable node probe -> val='${ede_val:-err}' (use_mode3=$use_mode3)"
+    fi
+
+    # Build dynamic head (28 bytes at off_read+20) and cave (20 or 12 bytes at off_read+read_gt_rel),
+    # preserving the binary's own strb w9,[...] instruction and adjusting branches to read_gt_rel.
+    off_gt=$((off_read + read_gt_rel))
+    b_to_gt=$(a64_b_hex $((read_gt_rel - 44)))
+    if [ "$read_cave" -ge 20 ]; then
+        # Full Schmitt-trigger hysteresis: 1..3->0.0f, 4->SKIP, 0&5..9->5.0f, >9->SKIP (20B cave).
+        b_back=$(a64_b_hex $((-60 - read_gt_rel)))
+        exp_head="08feff549f100071c0fdff54890400513f0900710914a852${b_to_gt}"
+        exp_cave="e993891a692a00b929008052${read_strb}${b_back}"
+        cave_len=20
+    else
+        # Compact threshold fallback for tail-merged 12..16B log caves: 1..3->0.0f, 0&4..9->5.0f, >9->SKIP.
+        b_back=$(a64_b_hex $((-52 - read_gt_rel)))
+        exp_head="08feff54890400513f0900710914a852e993891a692a00b9${b_to_gt}"
+        exp_cave="29008052${read_strb}${b_back}"
+        cave_len=12
+    fi
 
     "$BB" mkdir -p "$STAGE/session" || return 1
     rm -f "$HPROX_PATCHED"
@@ -2680,13 +3322,23 @@ apply_hover_prox_patch() {
     "$BB" printf '\037\040\003\325' | "$BB" dd of="$HPROX_PATCHED" bs=1 seek=$((off_ctor + 28)) conv=notrunc 2>/dev/null || { rm -f "$HPROX_PATCHED"; return 1; }
     "$BB" printf '\024\001\200\122' | "$BB" dd of="$HPROX_PATCHED" bs=1 seek=$((off_ctor + 36)) conv=notrunc 2>/dev/null || { rm -f "$HPROX_PATCHED"; return 1; }
     "$BB" printf '\037\040\003\325' | "$BB" dd of="$HPROX_PATCHED" bs=1 seek=$((off_ctor + 44)) conv=notrunc 2>/dev/null || { rm -f "$HPROX_PATCHED"; return 1; }
-    "$BB" printf '\010\376\377\124\034\000\000\024\051\000\200\122\211\003\000\071\354\377\377\027\037\040\003\325' | "$BB" dd of="$HPROX_PATCHED" bs=1 seek=$((off_read + 20)) conv=notrunc 2>/dev/null || { rm -f "$HPROX_PATCHED"; return 1; }
-    "$BB" printf '\211\004\000\121\077\015\000\161\011\024\250\122\351\223\211\032\151\052\000\271\340\377\377\027' | "$BB" dd of="$HPROX_PATCHED" bs=1 seek=$((off_read + 136)) conv=notrunc 2>/dev/null || { rm -f "$HPROX_PATCHED"; return 1; }
+    hwrite_hex "$HPROX_PATCHED" $((off_read + 20)) "$exp_head" || { rm -f "$HPROX_PATCHED"; return 1; }
+    hwrite_hex "$HPROX_PATCHED" "$off_gt" "$exp_cave" || { rm -f "$HPROX_PATCHED"; return 1; }
+    if [ "$use_mode3" = 1 ]; then
+        if [ -n "$off_ede" ]; then
+            "$BB" printf '3' | "$BB" dd of="$HPROX_PATCHED" bs=1 seek=$((off_ede + 18)) conv=notrunc 2>/dev/null || { rm -f "$HPROX_PATCHED"; return 1; }
+        fi
+        if [ -n "$off_act" ]; then
+            "$BB" printf '\242\006\025\052' | "$BB" dd of="$HPROX_PATCHED" bs=1 seek=$((off_act + 8)) conv=notrunc 2>/dev/null || { rm -f "$HPROX_PATCHED"; return 1; }
+        fi
+    fi
 
     if [ "$(hreadn "$HPROX_PATCHED" "$off_str" 25)" != "616e64726f69642e73656e736f722e70726f78696d69747900" ] ||
        [ "$(hreadn "$HPROX_PATCHED" "$off_ctor" 4)" != "04018052" ] ||
-       [ "$(hreadn "$HPROX_PATCHED" $((off_read + 20)) 24)" != "08feff541c0000142900805289030039ecffff171f2003d5" ] ||
-       [ "$(hreadn "$HPROX_PATCHED" $((off_read + 136)) 24)" != "890400513f0d00710914a852e993891a692a00b9e0ffff17" ]; then
+       [ "$(hreadn "$HPROX_PATCHED" $((off_read + 20)) 28)" != "$exp_head" ] ||
+       [ "$(hreadn "$HPROX_PATCHED" "$off_gt" "$cave_len")" != "$exp_cave" ] ||
+       { [ "$use_mode3" = 1 ] && [ -n "$off_ede" ] && [ "$(hreadn "$HPROX_PATCHED" "$off_ede" 20)" != "6561725f6465746563745f656e61626c652c3300" ]; } ||
+       { [ "$use_mode3" = 1 ] && [ -n "$off_act" ] && [ "$(hreadn "$HPROX_PATCHED" $((off_act + 8)) 4)" != "a206152a" ]; }; then
         echo "Proximity: patched verification mismatch; left alone"
         rm -f "$HPROX_PATCHED"
         return 1
@@ -2700,10 +3352,10 @@ apply_hover_prox_patch() {
         rm -f "$HPROX_PATCHED"
         return 1
     fi
-    printf 'session %s %s\n' "$off_ctor" "$off_read" > "$HPROX_MARKER"
+    printf 'session %s %s %s %s %s\n' "$off_ctor" "$off_read" "$off_gt" "$cave_len" "$use_mode3" > "$HPROX_MARKER"
     chmod 600 "$HPROX_MARKER"
     SENSORS_HAL_RESTART=1
-    echo "Proximity (Hover -> TYPE_PROXIMITY): patched $HPROX_LIB for this session"
+    echo "Proximity (Hover -> TYPE_PROXIMITY): patched $HPROX_LIB for this session (readEvents+$read_gt_rel cave=${cave_len}B strb=$read_strb ear_detect mode $([ "$use_mode3" = 1 ] && echo 3 || echo 1))"
 }
 
 # Unblock Samsung Camera HAL (UID 1047) access to vendor VDIS Gyroscope, SuperSteady Gyroscope
@@ -2827,20 +3479,168 @@ SENSORS_HAL_RESTART=0
 SENS_DEF=0
 case "$(getprop ro.product.model)" in SM-S721*) SENS_DEF=1 ;; esac
 grep -q '^ro.build.version.oneui=' "$STAGE/rootfs/system/build.prop" 2>/dev/null && SENS_DEF=0
-# 0.5.41: the hover proximity sensor on the Galaxy S24 Ultra too (owner: "Proximity sensor doesnt work in s24u
-# during calls"; the S24 Ultra has no proximity sensor of its own, One UI uses the touch IC's ear detect). The patch
-# checks every byte it changes and leaves a library it does not recognise alone.
-PROX_DEF=$SENS_DEF
-case "$(getprop ro.product.model)" in SM-S928*) grep -q '^ro.build.version.oneui=' "$STAGE/rootfs/system/build.prop" 2>/dev/null || PROX_DEF=1 ;; esac
-if [ "${ONEOS_GUEST_HOVER_PROX:-$PROX_DEF}" = 1 ] && [ ! -e /sys/class/sensors/proximity_sensor ] && [ -f /vendor/lib64/sensors.inputvirtual.so ]; then
-    apply_hover_prox_patch || echo "!!! Proximity: Hover Proximity patch was not applied; calls may keep screen on"
+# Hover proximity on all Samsung devices without physical IR proximity (S24 FE SM-S721*, S24 Ultra SM-S928*,
+# Galaxy A56 SM-A566*, A55/A36/A35/S25 FE, etc.): apply_hover_prox_patch verifies every byte of
+# /vendor/lib64/sensors.inputvirtual.so before touching it, and never runs on a One UI guest.
+PROX_DEF=1
+grep -q '^ro.build.version.oneui=' "$STAGE/rootfs/system/build.prop" 2>/dev/null && PROX_DEF=0
+if [ "${ONEOS_GUEST_HOVER_PROX:-$PROX_DEF}" = 1 ]; then
+    if [ -e /sys/class/sensors/proximity_sensor ]; then
+        echo "Proximity (Hover -> TYPE_PROXIMITY): skipped (/sys/class/sensors/proximity_sensor exists)"
+    elif [ ! -f /vendor/lib64/sensors.inputvirtual.so ]; then
+        echo "Proximity (Hover -> TYPE_PROXIMITY): skipped (/vendor/lib64/sensors.inputvirtual.so missing)"
+    else
+        apply_hover_prox_patch || echo "!!! Proximity: Hover Proximity patch was not applied; calls may keep screen on"
+    fi
 fi
 if [ "${ONEOS_GUEST_CAM_SENSORS:-$SENS_DEF}" = 1 ] && ! grep -q '^ro.build.version.oneui=' "$STAGE/rootfs/system/build.prop" 2>/dev/null; then
     apply_cam_sensors_patch || true
 fi
 if [ "$SENSORS_HAL_RESTART" = 1 ]; then
-    /system/bin/setprop ctl.restart vendor.sensors-hal-multihal 2>/dev/null || true
-    echo "Sensors HAL: vendor.sensors-hal-multihal restarted for session sensor patches"
+    SENSORS_SVC=""
+    for _ss in vendor.sensors-hal-multihal vendor.sensors-hal-2-1-multihal vendor.sensors-hal-2-0-multihal vendor.sensors-multihal android.hardware.sensors-service.samsung-multihal android.hardware.sensors-service.multihal; do
+        [ -n "$(getprop "init.svc.$_ss")" ] && { SENSORS_SVC=$_ss; break; }
+    done
+    [ -n "$SENSORS_SVC" ] || SENSORS_SVC=$(getprop | "$BB" sed -n 's/^\[init\.svc\.\([^]]*\)\]: \[running\]$/\1/p' | "$BB" grep -m1 -E 'sensors.*multihal')
+    [ -n "$SENSORS_SVC" ] || SENSORS_SVC=$(getprop | "$BB" sed -n 's/^\[init\.svc\.\([^]]*\)\]: \[running\]$/\1/p' | "$BB" grep -m1 -E 'sensors-hal|hardware\.sensors')
+    if [ -n "$SENSORS_SVC" ]; then
+        /system/bin/setprop ctl.restart "$SENSORS_SVC" 2>/dev/null || true
+        echo "Sensors HAL: $SENSORS_SVC restarted for session sensor patches"
+    else
+        echo "!!! Sensors HAL: no running sensors HAL init service found to restart for session sensor patches"
+    fi
+fi
+
+if [ "${ONEOS_GUEST_EXYNOS_PERF:-1}" = 1 ]; then
+    EP_BOOT=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+    if [ ! -f "$STAGE/exynos_perf.boot" ] || [ "$(cat "$STAGE/exynos_perf.boot" 2>/dev/null)" != "$EP_BOOT" ]; then
+        rm -f "$STAGE/exynos_perf.before" "$STAGE/exynos_perf.boot"
+    fi
+    rm -f "$STAGE/qti_gpu_floor"
+    EP_TAB=$(printf '\t')
+    EP_LOG=""
+    ep_trim() { printf '%s' "$1" | sed 's/[[:space:]]*$//'; }
+    ep_apply() {
+        ep_f=$1; ep_v=$2; ep_cur=$(ep_trim "$3")
+        [ -n "$ep_cur" ] || return 1
+        if echo "$ep_v" > "$ep_f" 2>/dev/null; then
+            grep -qF "${ep_f}${EP_TAB}" "$STAGE/exynos_perf.before" 2>/dev/null ||
+                printf '%s\t%s\n' "$ep_f" "$ep_cur" >> "$STAGE/exynos_perf.before"
+            EP_LOG="$EP_LOG ${ep_f##*/}=$ep_cur->$ep_v"
+        fi
+    }
+    if [ ! -e /vendor/lib64/egl/libGLES_mali.so ] && [ ! -e /sys/class/kgsl/kgsl-3d0/gpu_model ] && [ -w /sys/kernel/gpu/gpu_governor ]; then
+        cur_gov=$(ep_trim "$(cat /sys/kernel/gpu/gpu_governor 2>/dev/null)")
+        if [ "$cur_gov" = conservative ]; then
+            case " $(cat /sys/kernel/gpu/gpu_available_governor 2>/dev/null) " in
+                *" interactive "*) ep_apply /sys/kernel/gpu/gpu_governor interactive "$cur_gov" ;;
+            esac
+        fi
+        for sgpu_if in /sys/devices/platform/*.sgpu/devfreq/*.sgpu/interface; do
+            [ -d "$sgpu_if" ] || continue
+            if [ -w "$sgpu_if/downstay_times" ]; then
+                cur_ds=$(ep_trim "$(cat "$sgpu_if/downstay_times" 2>/dev/null)")
+                [ "$cur_ds" = "8 450000:32" ] && ep_apply "$sgpu_if/downstay_times" "12 450000:32" "$cur_ds"
+            fi
+            if [ -w "$sgpu_if/max_thresholds" ]; then
+                cur_mx=$(ep_trim "$(cat "$sgpu_if/max_thresholds" 2>/dev/null)")
+                [ "$cur_mx" = "75 315000:80 500000:85 900000:95" ] && ep_apply "$sgpu_if/max_thresholds" "65 315000:72 500000:80 900000:90" "$cur_mx"
+            fi
+            if [ -w "$sgpu_if/min_thresholds" ]; then
+                cur_mn=$(ep_trim "$(cat "$sgpu_if/min_thresholds" 2>/dev/null)")
+                [ "$cur_mn" = "0 315000:60 400000:65 900000:78" ] && ep_apply "$sgpu_if/min_thresholds" "0 315000:52 400000:58 900000:72" "$cur_mn"
+            fi
+            break
+        done
+    fi
+    # 0.5.62 (owner, A36 ColorOS: "take everything from the PR and make it work in qualcomm"): the Adreno
+    # counterpart of the sgpu thresholds above. Between touches msm-adreno-tz dropped the A36's GPU to 295-345 MHz
+    # under ColorOS's blur-heavy UI; the devfreq floor keeps it at the first step at or above 500 MHz. HyPer (fed
+    # by the URCC bridge) moves min_pwrlevel and the top-app uclamp on every boost and release, so those would not
+    # hold (A36 12-07: min_pwrlevel 8->5->0->8 within seconds); devfreq/min_freq is left alone by it and held.
+    # Kept in the steady state, restored at return. ONEOS_GUEST_QTI_GPU_FLOOR=0: off; =<MHz> another floor.
+    QG=/sys/class/kgsl/kgsl-3d0
+    if [ "${ONEOS_GUEST_QTI_GPU_FLOOR:-500}" != 0 ] && [ -w "$QG/devfreq/min_freq" ] && [ -r "$QG/devfreq/available_frequencies" ]; then
+        qg_want=$(( ${ONEOS_GUEST_QTI_GPU_FLOOR:-500} * 1000000 ))
+        qg_f=""
+        for qg_a in $(cat "$QG/devfreq/available_frequencies" 2>/dev/null); do
+            case "$qg_a" in ''|*[!0-9]*) continue ;; esac
+            [ "$qg_a" -ge "$qg_want" ] && { [ -z "$qg_f" ] || [ "$qg_a" -lt "$qg_f" ]; } && qg_f=$qg_a
+        done
+        cur_mf=$(ep_trim "$(cat "$QG/devfreq/min_freq" 2>/dev/null)")
+        case "$qg_f:$cur_mf" in
+            *[!0-9:]*|:*|*:) ;;
+            # A soft reboot of the guest puts min_freq back to the lowest step (A36 12-07); the steady script
+            # (each guest boot) writes this value again.
+            *) [ "$qg_f" -gt "$cur_mf" ] && ep_apply "$QG/devfreq/min_freq" "$qg_f" "$cur_mf" &&
+                   echo "$qg_f" > "$STAGE/qti_gpu_floor" ;;
+        esac
+    fi
+    if [ "$(cat /sys/devices/system/cpu/present 2>/dev/null)" = 0-9 ]; then
+        if [ -w /dev/cpuset/sf/cpus ]; then
+            cur_sf=$(ep_trim "$(cat /dev/cpuset/sf/cpus 2>/dev/null)")
+            [ "$cur_sf" = 4-8 ] && ep_apply /dev/cpuset/sf/cpus 4-9 "$cur_sf"
+        fi
+    fi
+    if [ -w /dev/cpuctl/top-app/cpu.uclamp.latency_sensitive ]; then
+        cur_lat=$(ep_trim "$(cat /dev/cpuctl/top-app/cpu.uclamp.latency_sensitive 2>/dev/null)")
+        [ "$cur_lat" = 0 ] && ep_apply /dev/cpuctl/top-app/cpu.uclamp.latency_sensitive 1 "$cur_lat"
+    fi
+    if [ -r /sys/kernel/ems/taskgroup/top-app/uclamp_max ]; then
+        ems_max=$(ep_trim "$(cat /sys/kernel/ems/taskgroup/top-app/uclamp_max 2>/dev/null)")
+        ems_ta=""
+        case "$ems_max" in
+            1024)    ems_ta=51 ;;
+            100|max) ems_ta=5 ;;
+        esac
+        if [ -n "$ems_ta" ] && [ -w /sys/kernel/ems/taskgroup/top-app/uclamp_min ]; then
+            cur_ta=$(ep_trim "$(cat /sys/kernel/ems/taskgroup/top-app/uclamp_min 2>/dev/null)")
+            cur_ta_int=${cur_ta%%.*}
+            case "$cur_ta" in ''|.*|*.|*.*.*|*[!0-9.]*) ;; *)
+                if [ "$cur_ta_int" -lt "$ems_ta" ]; then
+                    cur_ta_save=$cur_ta
+                    case "$cur_ta_save" in *.00) cur_ta_save=$cur_ta_int ;; esac
+                    ep_apply /sys/kernel/ems/taskgroup/top-app/uclamp_min "$ems_ta" "$cur_ta_save"
+                fi ;;
+            esac
+        fi
+    fi
+    if [ -w /proc/sys/vm/swappiness ]; then
+        cur_sw=$(ep_trim "$(cat /proc/sys/vm/swappiness 2>/dev/null)")
+        case "$cur_sw" in ''|*[!0-9]*) ;; *)
+            [ "$cur_sw" -gt 40 ] && ep_apply /proc/sys/vm/swappiness 40 "$cur_sw" ;;
+        esac
+    fi
+    if [ -w /sys/kernel/ems/emstune/aio_tuner ] &&
+       [ "$(cat /sys/devices/system/cpu/present 2>/dev/null)" = 0-9 ] &&
+       grep -q 'mode0 : normal' /sys/kernel/ems/emstune/status 2>/dev/null &&
+       grep -q 'root  fg  bg  ta' /sys/kernel/ems/emstune/cur_set 2>/dev/null &&
+       [ "$(ep_trim "$(cat /sys/kernel/ems/emstune/req_mode 2>/dev/null)")" = 0 ]; then
+        em_aio=0
+        for em_lvl in 0 1 2; do
+            em_lvl_ok=0
+            for em_cmd in \
+                "14,0,$em_lvl,3 0" \
+                "15,0,$em_lvl,3 1" \
+                "30,0,$em_lvl,3 1"; do
+                echo "$em_cmd" > /sys/kernel/ems/emstune/aio_tuner 2>/dev/null && em_lvl_ok=1
+            done
+            if [ "$em_lvl_ok" = 1 ]; then
+                em_aio=1
+                if [ -w /sys/kernel/ems/emstune/reset ]; then
+                    grep -qF "/sys/kernel/ems/emstune/reset${EP_TAB}0 $em_lvl" "$STAGE/exynos_perf.before" 2>/dev/null ||
+                        printf '%s\t%s\n' /sys/kernel/ems/emstune/reset "0 $em_lvl" >> "$STAGE/exynos_perf.before"
+                fi
+            fi
+        done
+        if [ "$em_aio" = 1 ]; then
+            EP_LOG="$EP_LOG emstune_aio=0,0-2(ta_fclamp0,ontime1,cg1)"
+        fi
+    fi
+    if [ -s "$STAGE/exynos_perf.before" ]; then
+        printf '%s\n' "$EP_BOOT" > "$STAGE/exynos_perf.boot"
+        echo "Exynos perf:$EP_LOG"
+    fi
 fi
 
 # Launch takeover inside isolated mount namespace
@@ -2951,6 +3751,12 @@ fi
 # other systems (Pixel): the rootfs is mounted since guest_prepare.sh.
 GUEST_OPLUS=0
 [ -f "$STAGE/rootfs/system/framework/oplus-services.jar" ] && GUEST_OPLUS=1
+HOST_5G=0
+if [ "${ONEOS_GUEST_5G:-1}" = 1 ]; then
+    if [ "$(getprop ril.5g_rf 2>/dev/null)" = 1 ] || [ "$(getprop ril.enabled_5g_rf 2>/dev/null)" = 1 ]; then
+        HOST_5G=1
+    fi
+fi
 GUEST_VIVO=0
 [ -f "$STAGE/rootfs/system/framework/vivo-services.jar" ] && GUEST_VIVO=1
 # HyperOS keeps system_ext at the image root (system/system_ext links to One UI's).
@@ -2999,9 +3805,10 @@ esac
 echo "Guest refresh-rate policy: ${GUEST_REFRESH} Hz (One UI physical modes)"
 GUEST_HIGH_ORR=3
 [ "$GUEST_REFRESH" = "90.0" ] && GUEST_HIGH_ORR=1
-# ColorOS's own 60/120 Hz choice (variable refresh, min_refresh_rate 0) only where no in-display optical
-# sensor needs a steady rate (the A36's fingerprint failed on variable rates, test 10), or on the Galaxy
-# S24 FE it was tested on (pull request #355); elsewhere the rate stays pinned as before.
+# ColorOS's own 60/120 Hz Settings choice (Standard / High / Auto-select, default High):
+# enabled whenever guest_prepare.sh declared oplus.software.display.dynamic_fps_switch (>=2 One UI modes).
+# Still-screen idle downclocking (oneos_adaptive above and Auto-OTI in guest_prepare.sh) stays separately
+# gated off for non-S24-FE optical-FOD sensors so High (120 Hz) remains steady on the lockscreen.
 GUEST_ORR_DYN=1
 # ro.boot.hardware back to the phone's own after the guest's zygote preloaded libqti_performance.so: only on the
 # Galaxy S24 FE (pull request #355, its Night mode); elsewhere a zygote restart inside the session would come up
@@ -3086,6 +3893,131 @@ $G /system/bin/am start -n com.nothing.ntessentialspace/.MainActivity >/dev/null
 ESSOPEN
     chmod 700 "$STAGE/data/oneos_essential_open.sh"
 fi
+rm -f "$STAGE/data/oneos_oplus_appfeatures.sh" "$STAGE/oneos_exynos_steady.sh"
+if [ "$GUEST_OPLUS" = 1 ]; then
+    cat > "$STAGE/data/oneos_oplus_appfeatures.sh" <<'OAF'
+[ "${ONEOS_GUEST_OPLUS_APPFEATURES:-1}" = 1 ] || exit 0
+[ -f /data/oneos_edm_stub.dex ] && [ ! -L /data/oneos_edm_stub.dex ] || exit 0
+if [ "${ONEOS_GUEST_FLUID_GLASS:-1}" = 1 ]; then
+    fg_cur=$(timeout 5 settings get secure qs_settings_fluid_glass_switch 2>/dev/null | tr -d '\r')
+    if [ -z "$fg_cur" ] || [ "$fg_cur" = "null" ]; then
+        timeout 5 settings put secure qs_settings_fluid_glass_switch 3 >/dev/null 2>&1 &&
+            printf 'fluid_glass=3(default) '
+    fi
+fi
+af_args=""
+[ -f /data/oneos_panoramic_aod.sh ] && af_args="--panoramic-aod"
+out=$(timeout 25 /system/bin/env CLASSPATH=/data/oneos_edm_stub.dex /system/bin/app_process /system/bin OneOSAppFeatureSeed $af_args 2>&1)
+printf '%s ' "$out"
+if printf '%s\n' "$out" | grep -q '^SEEDED '; then
+    mkdir /data/system/oneos_wallpapers_flux_v1 2>/dev/null || true
+    for pkg in com.oplus.ambient.livealert com.oplus.wallpapers com.oplus.metis; do
+        timeout 5 am force-stop "$pkg" >/dev/null 2>&1 || true
+    done
+    lp=$(pidof com.android.launcher)
+    [ -n "$lp" ] && kill -TERM $lp 2>/dev/null || true
+    if timeout 5 dumpsys power 2>/dev/null | grep -q 'mWakefulness=Awake'; then
+        old_p=$(pidof com.android.systemui)
+        if [ -n "$old_p" ]; then
+            kill -TERM $old_p 2>/dev/null
+            w=0; new_p=""
+            while [ $w -lt 10 ]; do
+                sleep 1; w=$((w + 1))
+                new_p=$(pidof com.android.systemui)
+                [ -n "$new_p" ] && [ "$new_p" != "$old_p" ] && break
+            done
+            if [ -n "$new_p" ] && [ "$new_p" != "$old_p" ]; then
+                sleep 2
+                s=0
+                while [ $s -lt 8 ]; do
+                    timeout 5 dumpsys window 2>/dev/null | grep -q 'mStatusBar' && break
+                    s=$((s + 1)); sleep 1
+                done
+            fi
+            printf 'SystemUI=%s->%s\n' "$old_p" "${new_p:-pending}"
+        else
+            printf 'SystemUI=not_running\n'
+        fi
+    else
+        printf 'SystemUI=screen_off_skip\n'
+    fi
+else
+    if [ ! -e /data/system/oneos_wallpapers_flux_v1 ] && [ ! -L /data/system/oneos_wallpapers_flux_v1 ]; then
+        timeout 5 am force-stop com.oplus.wallpapers >/dev/null 2>&1 || true
+        mkdir /data/system/oneos_wallpapers_flux_v1 2>/dev/null || true
+        printf 'Wallpapers=flux_reset\n'
+    else
+        printf '\n'
+    fi
+fi
+OAF
+    chmod 644 "$STAGE/data/oneos_oplus_appfeatures.sh"
+    $BB chcon u:object_r:system_data_file:s0 "$STAGE/data/oneos_oplus_appfeatures.sh" 2>/dev/null || true
+    # Samsung calibrated Battery State of Health (%) for ColorOS Battery Health page:
+    # ColorOS Battery.apk (Lt6/g;->x) queries OplusBatteryManager.getUIsohValue(), which returns
+    # error (-1/-2/-3) on Samsung kernels ("Не получено" + non-original battery warning banner),
+    # unless Settings.System battery_health_current_test_mode=1 is set, in which case Lt6/g;->x
+    # returns battery_health_current_data. Read Samsung's real calibrated SOH from /efs/FactoryApp/bsoh
+    # (fallback /sys/class/power_supply/battery/fg_asoc, default 100) while on the host.
+    rm -f "$STAGE/data/oneos_battery_soh"
+    if [ "${ONEOS_GUEST_BATTERY_HEALTH:-1}" = 1 ]; then
+        bsoh=""
+        for sf in /efs/FactoryApp/bsoh /sys/class/power_supply/battery/fg_asoc; do
+            [ -r "$sf" ] && [ ! -L "$sf" ] || continue
+            sv=$(head -n 1 "$sf" 2>/dev/null | tr -d ' \t\r\n')
+            case "$sv" in ''|*[!0-9]*) continue ;; esac
+            [ "$sv" = 999 ] || [ "$sv" -le 0 ] && continue
+            [ "$sv" -gt 100 ] && sv=100
+            [ "$sv" -lt 50 ] && continue
+            bsoh="$sv"
+            break
+        done
+        [ -n "$bsoh" ] || bsoh=100
+        printf '%s\n' "$bsoh" > "$STAGE/data/oneos_battery_soh"
+        chmod 644 "$STAGE/data/oneos_battery_soh"
+        $BB chcon u:object_r:system_data_file:s0 "$STAGE/data/oneos_battery_soh" 2>/dev/null || true
+    fi
+fi
+cat > "$STAGE/oneos_exynos_steady.sh" <<'EXSTEADY'
+S=$1; BB=$2
+[ "${ONEOS_GUEST_EXYNOS_PERF:-1}" = 1 ] || exit 0
+[ "${ONEOS_GUEST_EXYNOS_PERF_STEADY:-0}" != 1 ] || exit 0
+[ -f "$S/exynos_perf.before" ] && [ ! -L "$S/exynos_perf.before" ] || exit 0
+[ -n "$(cat "$S/exynos_perf.boot" 2>/dev/null)" ] &&
+    [ "$(cat "$S/exynos_perf.boot" 2>/dev/null)" = "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" ] || exit 0
+timeout 3 service check vendor.oplus.hardware.urcc.IUrcc/default 2>/dev/null | grep -q ': found' ||
+    { [ -f "$S/urcc_bridge_vintf" ] && grep -q '^READY ' "$S/urcc_bridge.log" 2>/dev/null && "$BB" pgrep -f OneOSUrccBridge >/dev/null 2>&1; } || exit 0
+TAB=$(printf '\t')
+ep_relaxed=""
+# Qualcomm GPU floor (see the perf block): again after a soft reboot of the guest, which resets it.
+qgf=$(cat "$S/qti_gpu_floor" 2>/dev/null); qgm=/sys/class/kgsl/kgsl-3d0/devfreq/min_freq
+case "$qgf" in ''|*[!0-9]*) ;; *)
+    qgc=$(cat "$qgm" 2>/dev/null)
+    case "$qgc" in ''|*[!0-9]*) ;; *) [ "$qgc" -lt "$qgf" ] && echo "$qgf" > "$qgm" 2>/dev/null &&
+        echo "[UI Activator] Qualcomm GPU floor: min_freq $qgc -> $qgf again" ;; esac ;;
+esac
+rev="$S/exynos_perf.steady.rev"
+"$BB" awk '{a[NR]=$0} END {for (i=NR; i>=1; i--) print a[i]}' "$S/exynos_perf.before" > "$rev" 2>/dev/null || cp -f "$S/exynos_perf.before" "$rev"
+while IFS="$TAB" read -r ep_f ep_v; do
+    [ -n "$ep_f" ] && [ -n "$ep_v" ] && [ -w "$ep_f" ] || continue
+    case "$ep_f" in
+        */sf/cpus|*/swappiness) continue ;;
+        # Qualcomm: the GPU floor stays (HyPer's boosts leave devfreq/min_freq alone), and so does top-app
+        # latency_sensitive (HyPer does not set it there).
+        */kgsl-3d0/*) continue ;;
+        */top-app/cpu.uclamp.latency_sensitive) [ -e /sys/class/kgsl/kgsl-3d0 ] && continue ;;
+    esac
+    if echo "$ep_v" > "$ep_f" 2>/dev/null; then
+        case "$ep_f" in
+            */reset) ep_relaxed="$ep_relaxed reset=$ep_v" ;;
+            *) ep_relaxed="$ep_relaxed ${ep_f##*/}=$(cat "$ep_f" 2>/dev/null | head -n 1 | sed 's/[[:space:]]*$//')" ;;
+        esac
+    fi
+done < "$rev"
+rm -f "$rev"
+[ -z "$ep_relaxed" ] || echo "[UI Activator] Exynos perf steady-state (URCC active, relaxed boot floors):$ep_relaxed"
+EXSTEADY
+chmod 700 "$STAGE/oneos_exynos_steady.sh"
 # 0.5.56 (owner, A36 EvoX: the status bar \"will take its sweet time of 20seconds to apply\"): the overlays OneOS
 # fabricates (oneos_ovl_state: the arguments each was last made with) do not come back with the guest's next boot.
 # The saved list and files are still there when it starts (A36 watcher, 12-01), yet its overlay service started
@@ -3191,7 +4123,24 @@ while true; do
                 [ -z "\$GSZ" ] || /system/bin/sh $STAGE/guest_panel_fit.sh \$GSZ late 2>&1 | head -n 3 | sed 's/^/[UI Activator] /'
                 echo "[UI Activator] guest display 0: \$(echo "\${GSZ:-size not read}" | tr ' ' 'x') (the whole panel: \$(cat $STAGE/host_panel_size 2>/dev/null | tr ' ' 'x')); camera hole property: '\$(getprop ro.oplus.display.screenhole.positon)'"
             fi
+            # ColorOS AppFeatureProvider bulk seed (Liquid Glass, Live Cover, Fluid Cloud, Flux themes) +
+            # wallpaper AOD (0.4.97 + S24 FE FP-icon & no-post-unlock-restart fix):
+            # AppFeatureProvider's boot init wipes custom rows before SystemUI starts, so wake
+            # the panel and seed AppFeatureProvider BEFORE dismissing bootanim; SystemUI then
+            # restarts once behind the boot animation while the screen is awake (preserving FP icon)
+            # instead of restarting ~20 s after unlock and throwing the user back to lockscreen.
+            if [ $GUEST_OPLUS = 1 ] && [ -f \"$STAGE/data/oneos_oplus_appfeatures.sh\" ] && [ ! -L \"$STAGE/data/oneos_oplus_appfeatures.sh\" ]; then
+                $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/input keyevent 224 >/dev/null 2>&1 || true
+                ONEOS_GUEST_OPLUS_APPFEATURES=\"${ONEOS_GUEST_OPLUS_APPFEATURES:-1}\" ONEOS_GUEST_FLUID_GLASS=\"${ONEOS_GUEST_FLUID_GLASS:-1}\" $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/sh /data/oneos_oplus_appfeatures.sh >\"$STAGE/app_features.log\" 2>&1 || echo '[UI Activator] ColorOS AppFeature seed failed; see app_features.log'
+                echo \"[UI Activator] ColorOS AppFeatures: \$(tr '\\n' ' ' < \"$STAGE/app_features.log\" 2>/dev/null | cut -c1-220)\"
+            fi
+            if [ -f \"$STAGE/data/oneos_panoramic_aod.sh\" ]; then
+                $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/input keyevent 224 >/dev/null 2>&1 || true
+                $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/sh /data/oneos_panoramic_aod.sh >\"$STAGE/panoramic_aod.log\" 2>&1 || echo '[UI Activator] Wallpaper AOD setup failed; see panoramic_aod.log'
+                echo \"[UI Activator] wallpaper AOD: \$(tr '\\n' ' ' < \"$STAGE/panoramic_aod.log\" 2>/dev/null | cut -c1-200)\"
+            fi
             setprop service.bootanim.exit 1
+            : > \"$STAGE/guest_boot_done\"
             kill -9 \$(pidof bootanimation) 2>/dev/null
             sleep 0.2
             # The screen's own timeout and the user's stay-awake choice: up to
@@ -3242,6 +4191,37 @@ while true; do
                     echo "[UI Activator] face: no config_face_enroll_hal_owns_camera in this Settings, left as it is\${fo:+ (\$fo)}"
                 fi
             fi
+            # Fingerprint enrolment in Google's Settings (SettingsGoogle: Pixel 18) on a Galaxy whose sensor is not optical.
+            # With config_pixel_hal_features on, Google's screens talk to Pixel's fingerprint HAL extension
+            # (com.google.hardware.biometrics.fingerprint.IFingerprintExt, the HAL's getExtension()). A Samsung HAL's
+            # extension is Samsung's own: a one-way call to it ends in BAD_TYPE and its callback never comes. Ultrasonic
+            # sensors take Google's ultrasonic enrolment (usudfps, with the screen protector steps), which waits for
+            # requestHareConfig's callback before it enrols: enrolment never started (Galaxy S26+ Pixel 18 9ad1988e:
+            # 'HareRepositoryImpl: Start requesting HareMode from HAL...', the HAL 'oneway function results for code 9 ...
+            # BAD_TYPE', no FingerprintEnrollClient after it; Galaxy S24 Ultra Pixel 18 387adadac1e1776c, screen protector:
+            # stuck on the enrolment page). Side keys take Google's side-key enrolment, whose pause threshold call to the
+            # extension came back as an IllegalArgumentException and crashed Settings (A15 Pixel 18 d64d77ce6eaece00).
+            # Evolution X ships the same SettingsGoogle (/system/system_ext/priv-app/SettingsGoogle): the Galaxy A16 4G's
+            # side key there had no fingerprint either (a714793ea11ce53e: user 90 never got a template). Off, Google's
+            # screens work as on a phone without the extension (no calibration, HareMode Disabled, no pause threshold).
+            # Optical sensors (oneos_fp_lhbm: the A36, A34, A54) keep Google's default: their enrolment works as it is.
+            # A fabricated overlay, re-made every session; a Settings without the resource refuses it and nothing changes.
+            # ONEOS_GUEST_PIXEL_HAL_FEATURES=1 leaves Google's default (and turns an earlier one off).
+            PHO_FG=\"timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh\"
+            if [ \"\${ONEOS_GUEST_PIXEL_HAL_FEATURES:-0}\" != 1 ] && { [ -e $STAGE/rootfs/system_ext/priv-app/SettingsGoogle ] || [ -e $STAGE/rootfs/system/system_ext/priv-app/SettingsGoogle ]; } &&
+               [ ! -f $STAGE/data/system/oneos_fp_lhbm ]; then
+                pho=\$(\$PHO_FG /system/bin/cmd overlay fabricate --target com.android.settings --name OneOSPixelHalOff com.android.settings:bool/config_pixel_hal_features 0x12 0x0 2>&1 | tr '\\n' ' ' | cut -c1-120)
+                if \$PHO_FG /system/bin/cmd overlay list com.android.settings 2>/dev/null | grep -q 'OneOSPixelHalOff'; then
+                    phe=\$(\$PHO_FG /system/bin/cmd overlay enable --user 0 com.android.shell:OneOSPixelHalOff 2>&1 | tr '\\n' ' ' | cut -c1-120)
+                    echo \"[UI Activator] fingerprint: Google Settings' Pixel HAL features off (config_pixel_hal_features; not an optical sensor)\${phe:+: \$phe}\"
+                else
+                    echo \"[UI Activator] fingerprint: no config_pixel_hal_features in this Settings, left as it is\${pho:+ (\$pho)}\"
+                fi
+            elif [ \"\${ONEOS_GUEST_PIXEL_HAL_FEATURES:-0}\" = 1 ] &&
+                 \$PHO_FG /system/bin/cmd overlay list com.android.settings 2>/dev/null | grep -q 'OneOSPixelHalOff'; then
+                \$PHO_FG /system/bin/cmd overlay disable --user 0 com.android.shell:OneOSPixelHalOff >/dev/null 2>&1 &&
+                    echo '[UI Activator] fingerprint: Google Settings Pixel HAL features back on (ONEOS_GUEST_PIXEL_HAL_FEATURES=1)'
+            fi
             # One UI's device name in the guest (oneos_switch.sh saved it before the switch): written the way Samsung's
             # Settings renames the phone (Global device_name, then com.android.settings.DEVICE_NAME_CHANGED, which sets the
             # Bluetooth name; live on the F8U 12-03). Only when the guest still has its image default or the name OneOS wrote
@@ -3270,12 +4250,13 @@ while true; do
                         $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/settings put system peak_refresh_rate 60.0
                         $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/settings put system min_refresh_rate 0
                         echo '[UI Activator] refresh rate: keeping user Standard 60 Hz (oplus_customize_screen_refresh_rate=2)' ;;
-                    1|3)
+                    0|1|3)
                         # 1 is ColorOS's 90 Hz choice: on a 60/120 Hz panel its 90 Hz cap left only 60 Hz (A36 12-02,
                         # scrolling at 60). High (3) there instead.
                         [ "\$ORR" = 1 ] && [ $GUEST_HIGH_ORR = 3 ] && $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/settings put secure oplus_customize_screen_refresh_rate 3
                         $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/settings put system peak_refresh_rate $GUEST_REFRESH
-                        $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/settings put system min_refresh_rate 0 ;;
+                        $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/settings put system min_refresh_rate 0
+                        [ \"\$ORR\" = 0 ] && echo '[UI Activator] refresh rate: keeping user Auto-select (oplus_customize_screen_refresh_rate=0)' ;;
                     *)
                         $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/settings put secure oplus_customize_screen_refresh_rate $GUEST_HIGH_ORR
                         $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/settings put system peak_refresh_rate $GUEST_REFRESH
@@ -3298,9 +4279,19 @@ while true; do
                 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/settings put system peak_refresh_rate $GUEST_REFRESH
                 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/settings put system min_refresh_rate $GUEST_REFRESH
             fi
+            if [ $GUEST_OPLUS = 1 ] && [ $HOST_5G = 1 ]; then
+                $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/settings put global oplus_customize_5g_test_version 1 2>/dev/null || true
+                echo '[UI Activator] 5G preferred mode UI enabled (oplus_customize_5g_test_version=1)'
+            fi
             # ColorOS's touch idle (OTI) pushes SurfaceFlinger to 240/60 Hz over the
-            # 120 Hz policy on this panel (run 29); also staged off by guest_prepare.sh.
-            $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/dumpsys oplus_vrr_service oti false >/dev/null 2>&1 && echo '[UI Activator] refresh rate: ColorOS touch idle off'
+            # 120 Hz policy on 240 Hz VRR/LTPO panels (run 29), so guest_prepare.sh stages it off
+            # there; on discrete <=120 Hz panels with dynamic_fps_switch (e.g. S24 FE 120/60 Hz)
+            # guest_prepare.sh marks data/oneos_oti_enabled so idle drops 120->60 Hz cleanly.
+            if [ -f $STAGE/data/oneos_oti_enabled ] && [ ! -L $STAGE/data/oneos_oti_enabled ] && [ $GUEST_ORR_DYN = 1 ]; then
+                echo '[UI Activator] refresh rate: ColorOS touch idle on (discrete <=120 Hz panel, 120->60 Hz on idle)'
+            else
+                $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/dumpsys oplus_vrr_service oti false >/dev/null 2>&1 && echo '[UI Activator] refresh rate: ColorOS touch idle off'
+            fi
             # 0.5.37 (owner, A36 ColorOS: lag on and off, a first touch not taken; trace 11-23 22:25):
             # the guest surfaceflinger ran 10.2 s of 15 s on cpu0-3 only, composite up to 24 ms a frame.
             # AOSP surfaceflinger puts itself in the system-background cpuset (the little cores) at
@@ -3354,6 +4345,30 @@ while true; do
                 ' 2>/dev/null | tail -n 1)
                 mkdir $STAGE/data/oneos_cts_default 2>/dev/null
                 echo "[UI Activator] Circle to Search: press and hold on, \$CTS_VAL (once per stage)"
+            fi
+            # ColorOS Battery Health SOH: populate battery_health_current_data + battery_health_current_test_mode=1
+            # from Samsung's calibrated SOH staged before container launch so BatteryHealthFragment shows real
+            # Maximum Capacity (%) and hides the non-original battery warning banner.
+            if [ $GUEST_OPLUS = 1 ] && [ \"${ONEOS_GUEST_BATTERY_HEALTH:-1}\" = 1 ] && [ -f $STAGE/data/oneos_battery_soh ] && [ ! -L $STAGE/data/oneos_battery_soh ]; then
+                BSOH=\$(cat $STAGE/data/oneos_battery_soh 2>/dev/null | tr -d ' \\t\\r\\n')
+                case \"\$BSOH\" in ''|*[!0-9]*) BSOH=100 ;; esac
+                timeout 10 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/settings put system battery_health_current_data \$BSOH >/dev/null 2>&1
+                timeout 10 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/settings put system battery_health_current_test_mode 1 >/dev/null 2>&1
+                echo \"[UI Activator] Battery Health: seeded Samsung SOH=\${BSOH}%\"
+            fi
+            # Off-screen fingerprint icon on phone movement when AOD is off (ColorOS optical UDFPS):
+            # ColorOS only initializes show_fingerprint_when_screen_off=1 inside its enrollment wizard;
+            # migrated One UI fingerprints left it unset (0), preventing Doze FOD-only mode when AOD is off.
+            # Seed once per stage so any later user toggle in Settings is preserved.
+            if [ $GUEST_OPLUS = 1 ] && [ \"${ONEOS_GUEST_FOD_MOVE:-1}\" = 1 ] &&
+               [ ! -e $STAGE/data/oneos_fod_offscreen_default ] && [ ! -L $STAGE/data/oneos_fod_offscreen_default ] &&
+               [ -f $STAGE/data/system/oneos_fp_lhbm ] &&
+               grep -q '<fingerprint ' $STAGE/data/system/users/0/settings_fingerprint.xml 2>/dev/null; then
+                timeout 10 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/settings put secure show_fingerprint_when_screen_off 1 >/dev/null 2>&1
+                FPUS=\$($BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/settings get secure oplus_customize_fingerprint_unlock_switch 2>/dev/null)
+                case \"\$FPUS\" in 0|1) ;; *) timeout 10 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/settings put secure oplus_customize_fingerprint_unlock_switch 1 >/dev/null 2>&1 ;; esac
+                mkdir $STAGE/data/oneos_fod_offscreen_default 2>/dev/null
+                echo '[UI Activator] Off-screen FOD: show_fingerprint_when_screen_off=1 seeded once'
             fi
             # One UI's screen mode on every panel (0.4.38): the vendor render
             # intent recorded before the switch, as SurfaceFlinger's display color
@@ -3814,63 +4829,100 @@ while true; do
             # camera open in the 0.4.32 reports waited the 5 s (Infinity-X, Pixel
             # and ColorOS on the S23, S24/S25 Ultra, A56, A57, Z Flip5) and
             # CameraX apps gave up with ERROR_CAMERA_OPEN_TIMEOUT.
-            if [ "${ONEOS_GUEST_EDM_STUB:-0}" = 1 ] && [ -f $STAGE/OneOSEdmStub.dex ] && [ ! -L $STAGE/OneOSEdmStub.dex ]; then
-                # Inside the guest like the worker below: started on One UI's side
-                # (uid system) it was gone 45 s after HOME on the Fold8 Ultra and
-                # every open waited the 5 s again (run 22), while the worker in the
-                # guest stayed. It also registers itself again if the name goes.
-                # Launch both helpers concurrently and poll for binder registration
-                # instead of burning fixed 2 s + 2 s sleeps before HOME.
-                ($BB nohup $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/env CLASSPATH=/data/oneos_edm_stub.dex /system/bin/app_process /system/bin OneOSEdmStub \$PID > $STAGE/edm_stub.log 2>&1 </dev/null &)
-                # CFMS stand-in (0.5.17, patches/OneOSCfmsStub.java): One UI's libgui in the shared
-                # cameraserver waited 5 s for CustomFrequencyManagerService on every camera Surface
-                # (Galaxy S26 Exynos: 23 waits a session, Samsung Camera timed out). Registered only
-                # when One UI's own is not there; exits with the guest. ONEOS_GUEST_CFMS_STUB=0: off.
-                NEED_CFMS=0
-                if [ "${ONEOS_GUEST_CFMS_STUB:-1}" = 1 ]; then
-                    NEED_CFMS=1
-                    ($BB nohup $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/env CLASSPATH=/data/oneos_edm_stub.dex /system/bin/app_process /system/bin OneOSCfmsStub \$PID > $STAGE/cfms_stub.log 2>&1 </dev/null &)
+            MULTI_SFX=0
+            MULTI_SW=0
+            if [ \"${ONEOS_GUEST_EDM_STUB:-0}\" = 1 ] && [ -f $STAGE/OneOSEdmStub.dex ] && [ ! -L $STAGE/OneOSEdmStub.dex ]; then
+                # Consolidated guest binder stub + worker JVM (edmnativehelper, CFMS, IPerformance,
+                # cotaservice, oplusnetd, media.camera.worker, OneOSSoundFx, OneOSScreenWatch).
+                MULTI_FLAGS=\"--edm\"
+                [ \"${ONEOS_GUEST_CFMS_STUB:-1}\" = 1 ] && MULTI_FLAGS=\"\$MULTI_FLAGS --cfms\"
+                if [ $GUEST_OPLUS = 1 ]; then
+                    [ \"${ONEOS_GUEST_PERF_STUB:-1}\" = 1 ] && MULTI_FLAGS=\"\$MULTI_FLAGS --perf\"
+                    [ \"${ONEOS_GUEST_COTA_STUB:-1}\" = 1 ] && MULTI_FLAGS=\"\$MULTI_FLAGS --cota\"
+                    [ \"${ONEOS_GUEST_OPLUSNETD_STUB:-1}\" = 1 ] && MULTI_FLAGS=\"\$MULTI_FLAGS --netd\"
                 fi
-                # OPPO performance stand-in (0.5.49, the same class under another name): ColorOS's codecs
-                # and audioserver waited 2 x 5 s for vendor.oplus.hardware.performance.IPerformance/default
-                # on every sound start, so notification sounds, ringtones and alarms came 10 s late or not
-                # at all (Fold5 3e146336, S23 fb94d2c9). ColorOS/OxygenOS guests; ONEOS_GUEST_PERF_STUB=0: off.
-                if [ $GUEST_OPLUS = 1 ] && [ "${ONEOS_GUEST_PERF_STUB:-1}" = 1 ]; then
-                    ($BB nohup $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/env CLASSPATH=/data/oneos_edm_stub.dex /system/bin/app_process /system/bin OneOSCfmsStub \$PID vendor.oplus.hardware.performance.IPerformance/default vendor.oplus.hardware.performance.IPerformance > $STAGE/perf_stub.log 2>&1 </dev/null &)
-                    sleep 1
-                    echo "[UI Activator] OPPO performance stub: \$(head -n 1 $STAGE/perf_stub.log 2>/dev/null | tr -d '\n' || true)"
+                if ! timeout 10 service check media.camera.worker 2>/dev/null | grep -q ': found'; then
+                    MULTI_FLAGS=\"\$MULTI_FLAGS --camera\"
                 fi
-                # The Samsung camera service worker (patches/OneOSCameraWorker.java, in
-                # the same dex), which the One UI cameraserver also asks on every open:
-                # on the S25 Ultra firmware each connect waited 5 s for it and then
-                # refused the guest app (has been restricted, report 04857daa).
-                # Inside the guest, which knows the packages of its own apps; only
-                # while nothing serves the name. The fold posture it sends the HAL
-                # only on a fold (ONEOS_CAMERA_POSTURE=1): a bar phone's one device
-                # state is 0, which would read as folded.
-                NEED_CAMW=0
-                if ! timeout 5 service check media.camera.worker 2>/dev/null | grep -q ': found'; then
-                    NEED_CAMW=1
-                    ($BB nohup $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/env CLASSPATH=/data/oneos_edm_stub.dex ONEOS_CAMERA_POSTURE=$GUEST_FOLD_FORM /system/bin/app_process /system/bin OneOSCameraWorker \$PID > $STAGE/camera_worker.log 2>&1 </dev/null &)
+                WANT_SFX=0
+                WANT_SW=0
+                if [ \"${ONEOS_GUEST_DOLBY:-1}\" = 1 ] && { [ ${HOST_TAB_S9_FE:-0} = 0 ] || [ -n \"${ONEOS_GUEST_DOLBY:-}\" ] || [ $GUEST_ONEUI = 0 ]; }; then
+                    MULTI_FLAGS=\"\$MULTI_FLAGS --soundfx\"
+                    WANT_SFX=1
                 fi
-                w=0
-                while [ \$w -lt 10 ]; do
-                    edm_up=0; cam_up=1; cfms_up=1
-                    service check edmnativehelper 2>/dev/null | grep -q ': found' && edm_up=1
-                    if [ "\$NEED_CAMW" = 1 ]; then
-                        cam_up=0
-                        service check media.camera.worker 2>/dev/null | grep -q ': found' && cam_up=1
+                if { [ -e $STAGE/rootfs/system_ext/framework/nt-telephony-common.jar ] || [ $GUEST_OPLUS = 1 ]; } && [ \"${ONEOS_GUEST_SCREEN_WATCH:-1}\" = 1 ]; then
+                    MULTI_FLAGS=\"\$MULTI_FLAGS --screenwatch\"
+                    WANT_SW=1
+                fi
+                MULTI_RUNNING=\$(ps -A -o ARGS 2>/dev/null | awk -v p=\"\$PID\" '\$1 == \"app_process\" && \$3 == \"OneOSEdmStub\" && \$4 == \"--multi\" && \$5 == p { n++ } END { print n + 0 }')
+                if [ \"\$MULTI_RUNNING\" = 0 ]; then
+                    ($BB nohup $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/env CLASSPATH=/data/oneos_edm_stub.dex ONEOS_CAMERA_POSTURE=$GUEST_FOLD_FORM /system/bin/app_process /system/bin OneOSEdmStub --multi \$PID \$MULTI_FLAGS > $STAGE/edm_stub.log 2>&1 </dev/null &)
+                    sleep 2
+                    MULTI_ALIVE=\$(ps -A -o ARGS 2>/dev/null | awk -v p=\"\$PID\" '\$1 == \"app_process\" && \$3 == \"OneOSEdmStub\" && \$4 == \"--multi\" && \$5 == p { n++ } END { print n + 0 }')
+                    if [ \"\${MULTI_ALIVE:-0}\" -gt 0 ]; then
+                        [ \"\$WANT_SFX\" = 1 ] && MULTI_SFX=1
+                        [ \"\$WANT_SW\" = 1 ] && MULTI_SW=1
                     fi
-                    if [ "\$NEED_CFMS" = 1 ]; then
-                        cfms_up=0
-                        [ -s $STAGE/cfms_stub.log ] && cfms_up=1
+                fi
+                echo \"[UI Activator] multi stub (\$MULTI_FLAGS): \$(head -n 3 $STAGE/edm_stub.log 2>/dev/null | tr '\n' '; ' || true); edm=\$(timeout 10 service check edmnativehelper 2>&1 | tr -d '\n'); cam=\$(timeout 10 service check media.camera.worker 2>&1 | tr -d '\n')\"
+                # HyperOS's gaze alert (Privacy Display: someone else is looking): Xiaomi's AON sensing
+                # service stand-in (patches/OneOSAon.java, in the same dex; guest_props.sh sets
+                # ro.miui.support.aon.facev2=1 so that com.xiaomi.aon asks for it). It counts faces with the
+                # front camera only while HyperOS's Security app has a listener registered. HyperOS guests
+                # with the class in the dex; ONEOS_GUEST_AON=0: off.
+                if [ $GUEST_MIUI = 1 ] && [ \"${ONEOS_GUEST_AON:-1}\" = 1 ] && [ \"\$(getprop ro.miui.support.aon.facev2)\" = 1 ]; then
+                    ($BB nohup $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/env CLASSPATH=/data/oneos_edm_stub.dex /system/bin/app_process /system/bin OneOSAon \$PID > $STAGE/aon_stub.log 2>&1 </dev/null &)
+                    sleep 2
+                    echo \"[UI Activator] AON stub (HyperOS gaze alert): \$(head -n 1 $STAGE/aon_stub.log 2>/dev/null | tr -d '\n' || true)\"
+                fi
+                # Samsung's call mic modes (Standard, Voice focus) in HyperOS (patches/OneOSMicMode.java, in the same
+                # dex): One UI's MicModeManager sets l_mic_input_control_mode (internet calls) and
+                # l_mic_input_control_mode_call (cellular) in Samsung's audio HAL; a guest has no such manager and its
+                # AudioFlinger drops the keys, so the other side heard the mic without Voice focus (owner, S26 Ultra).
+                # The helper watches the audio mode and sends the key straight to the HAL; in an internet call it also
+                # holds a silent voice track, without which the HAL does not apply the mode. Voice focus unless the
+                # tile below was set to another mode. It ends by
+                # itself on a phone whose audio HAL has no such key. HyperOS guests (the only system it was run on)
+                # with the class in the dex; ONEOS_GUEST_MIC_MODE=0: off.
+                if [ $GUEST_MIUI = 1 ] && [ \"${ONEOS_GUEST_MIC_MODE:-1}\" = 1 ] && grep -q -F OneOSMicMode $STAGE/OneOSEdmStub.dex 2>/dev/null; then
+                    ($BB nohup $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/env CLASSPATH=/data/oneos_edm_stub.dex /system/bin/app_process /system/bin OneOSMicMode \$PID > $STAGE/mic_mode.log 2>&1 </dev/null &)
+                    sleep 2
+                    echo \"[UI Activator] call mic mode: \$(head -n 1 $STAGE/mic_mode.log 2>/dev/null | tr -d '\n' || true)\"
+                    # Its switch, a control centre tile with a long-press panel (switcher/apps/mic_tile,
+                    # scripts/build-mic-tile.sh): the app keeps the choice in its own file, which the helper reads
+                    # (a helper started by app_process is refused by the settings provider, so not Settings).
+                    # Installed in the guest when it is not there or the staged one changed, and put among the
+                    # tiles then. Until a published set lists the file a stage made by hand holds it as
+                    # mictile_apk.bin (the launch refuses an .apk the set's list does not name).
+                    MTA=$STAGE/OneOSMicTile.apk; [ -f \$MTA ] || MTA=$STAGE/mictile_apk.bin
+                    if [ -f \$MTA ] && [ ! -L \$MTA ]; then
+                        MTS=\$(sha256sum \$MTA | cut -d' ' -f1)
+                        if [ \"\$(cat $STAGE/data/oneos_mictile.sha 2>/dev/null)\" != \"\$MTS\" ] || ! $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/pm path oneos.mictile >/dev/null 2>&1; then
+                            rm -f $STAGE/data/local/tmp/OneOSMicTile.apk && cp \$MTA $STAGE/data/local/tmp/OneOSMicTile.apk && chmod 644 $STAGE/data/local/tmp/OneOSMicTile.apk &&
+                                $BB timeout 60 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/pm install -r /data/local/tmp/OneOSMicTile.apk >/dev/null 2>&1 &&
+                                rm -f $STAGE/data/oneos_mictile.sha && echo \$MTS > $STAGE/data/oneos_mictile.sha &&
+                                $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/cmd statusbar add-tile oneos.mictile/.MicTileService >/dev/null 2>&1
+                            rm -f $STAGE/data/local/tmp/OneOSMicTile.apk
+                        fi
+                        $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/pm path oneos.mictile >/dev/null 2>&1 &&
+                            echo \"[UI Activator] call mic mode: the control centre tile is ready\"
                     fi
-                    [ "\$edm_up" = 1 ] && [ "\$cam_up" = 1 ] && [ "\$cfms_up" = 1 ] && break
-                    w=\$((w + 1)); sleep 0.2
-                done
-                echo "[UI Activator] Knox edm stub: \$(head -n 1 $STAGE/edm_stub.log 2>/dev/null | tr -d '\n' || true); \$(timeout 10 service check edmnativehelper 2>&1 | tr -d '\n')"
-                [ "\$NEED_CFMS" = 1 ] && echo "[UI Activator] CFMS stub: \$(head -n 1 $STAGE/cfms_stub.log 2>/dev/null | tr -d '\n' || true)"
-                echo "[UI Activator] camera worker: \$(head -n 1 $STAGE/camera_worker.log 2>/dev/null | tr -d '\n' || true); \$(timeout 10 service check media.camera.worker 2>&1 | tr -d '\n')"
+                fi
+            fi
+            # HyperOS on a phone without Xiaomi's sound effects: the Sound effects entry of Settings opens Mi Sound's page
+            # (com.miui.misound), which lists only the effects the phone has (Xiaomi's Dolby,
+            # ro.vendor.audio.dolby.dax.support, or Mi Sound's own) and then reads the selected one; with none it
+            # died on a null string at every open (owner, S26 Ultra, 2026-12-03). Settings shows the entry only
+            # while that activity resolves (SettingsFeatures.isMisoundShowNeeded), so the activity is turned off.
+            # Mi Cloud as well: no device id passes its check on a Galaxy, and it said so in a toast (Can't get a
+            # valid device ID). ONEOS_GUEST_MI_PAGES=0: both left as they are.
+            if [ $GUEST_MIUI = 1 ] && [ \"${ONEOS_GUEST_MI_PAGES:-1}\" = 1 ]; then
+                if [ \"\$($BB nsenter -t \$PID -m /system/bin/getprop ro.vendor.audio.dolby.dax.support 2>/dev/null)\" != true ]; then
+                    $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/pm disable com.miui.misound/com.miui.misound.HeadsetSettingsActivity >/dev/null 2>&1 &&
+                        echo \"[UI Activator] Mi Sound's settings page off (this phone has no Xiaomi sound effect)\"
+                fi
+                $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/pm disable-user --user 0 com.miui.cloudservice >/dev/null 2>&1 &&
+                    echo \"[UI Activator] Mi Cloud off (no device id it accepts on a Galaxy)\"
             fi
             # Samsung's speaker tuning (experiment, 0.4.58). One UI's audioserver
             # runs Dolby (DAX3 with Samsung's speaker endpoint tuning), SoundBooster
@@ -3889,25 +4941,46 @@ while true; do
             # 0.5.57: one per guest system_server. A second activator run in the same session (A36 ColorOS 12-02: 12:07 and
             # 13:13, both for system_server 16836) started a second copy; the two kept re-creating the Dolby chain (~45
             # AudioEffect log lines a second, logd at 14% CPU). Exact argv match, never a pattern the activator itself holds.
-            if [ "${ONEOS_GUEST_DOLBY:-1}" = 1 ] && { [ $HOST_TAB_S9_FE = 0 ] || [ -n "${ONEOS_GUEST_DOLBY:-}" ] || [ $GUEST_ONEUI = 0 ]; } && [ -f $STAGE/OneOSEdmStub.dex ] && [ ! -L $STAGE/OneOSEdmStub.dex ] &&
-               ! ps -A -o ARGS 2>/dev/null | awk -v p="\$PID" '\$1 == "app_process" && \$3 == "OneOSSoundFx" && \$4 == p { found=1; exit } END { exit !found }'; then
-                ($BB nohup $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/env CLASSPATH=/data/oneos_edm_stub.dex /system/bin/app_process /system/bin OneOSSoundFx \$PID > $STAGE/sound_fx.log 2>&1 </dev/null &)
-                sleep 3
-                echo "[UI Activator] sound fx: \$(head -n 3 $STAGE/sound_fx.log 2>/dev/null | tr '\n' ' ' || true)"
-                # Off by default (0.5.37 review of pull request #355): it stays in the guest's data, also where
-                # OneOS's sound effects give up (no Dolby). ONEOS_GUEST_DISABLE_MUSICFX=1 turns it on.
-                if [ "${ONEOS_GUEST_DISABLE_MUSICFX:-0}" = 1 ] &&
+            SFX_MULTI_RUNNING=\$(ps -A -o ARGS 2>/dev/null | awk -v p=\"\$PID\" '\$1 == \"app_process\" && \$3 == \"OneOSEdmStub\" && \$4 == \"--multi\" && \$5 == p && index(\$0, \"--soundfx\") > 0 { n++ } END { print n + 0 }')
+            SFX_RUNNING=\$(ps -A -o ARGS 2>/dev/null | awk -v p=\"\$PID\" '\$1 == \"app_process\" && \$3 == \"OneOSSoundFx\" && \$4 == p { n++ } END { print n + 0 }')
+            if [ \"${ONEOS_GUEST_DOLBY:-1}\" = 1 ] && [ \"\$SFX_RUNNING\" = 0 ] && { [ \"\$MULTI_SFX\" = 1 ] || [ \"\${SFX_MULTI_RUNNING:-0}\" = 0 ]; } && { [ ${HOST_TAB_S9_FE:-0} = 0 ] || [ -n \"${ONEOS_GUEST_DOLBY:-}\" ] || [ $GUEST_ONEUI = 0 ]; } && [ -f $STAGE/OneOSEdmStub.dex ] && [ ! -L $STAGE/OneOSEdmStub.dex ]; then
+                if [ \"\${MULTI_SFX:-0}\" != 1 ]; then
+                    ($BB nohup $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/env CLASSPATH=/data/oneos_edm_stub.dex /system/bin/app_process /system/bin OneOSSoundFx \$PID > $STAGE/sound_fx.log 2>&1 </dev/null &)
+                    sleep 3
+                    echo \"[UI Activator] sound fx: \$(head -n 3 $STAGE/sound_fx.log 2>/dev/null | tr '\n' ' ' || true)\"
+                fi
+                # Disable AOSP MusicFX when OneOS SoundEffectsActivity handles Dolby Atmos & SoundAlive;
+                # ONEOS_GUEST_DISABLE_MUSICFX=0 leaves MusicFX enabled.
+                if [ \"${ONEOS_GUEST_DISABLE_MUSICFX:-1}\" = 1 ] &&
                    $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/dumpsys package com.fahadali.oneos.guest 2>/dev/null | grep -q SoundEffectsActivity &&
                    $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/pm list packages 2>/dev/null | grep -q '^package:com\\.android\\.musicfx\$'; then
                     $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/pm disable-user --user 0 com.android.musicfx >/dev/null 2>&1 &&
                         echo "[UI Activator] sound fx: disabled com.android.musicfx (OneOS SoundEffectsActivity handles equalizer)"
                 fi
+                # ColorOS AudioEffectCenter's AudioxService retries creating OPPO AudioX effect
+                # 41f6c0f4 every 3 s forever (absent from Samsung's effect HAL), waking audioserver
+                # and logd continuously. OneOSSoundFx handles Samsung Dolby/SoundAlive instead;
+                # disable only AudioxService with pm disable (state 2; disable-user state 3 is
+                # rejected for components) and never force-stop com.oplus.persist.multimedia
+                # (which also hosts OplusAtlasService). ONEOS_GUEST_DISABLE_AUDIOX_RETRY=0 leaves it alone.
+                if [ $GUEST_OPLUS = 1 ] && [ \"${ONEOS_GUEST_DISABLE_AUDIOX_RETRY:-1}\" = 1 ] &&
+                   $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/pm list packages 2>/dev/null | grep -q '^package:com\\.oplus\\.audio\\.effectcenter\$'; then
+                    ax_was_on=0
+                    $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/dumpsys activity services com.oplus.audio.effectcenter/.service.AudioxService 2>/dev/null | grep -q 'AudioxService' && ax_was_on=1
+                    $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/pm disable --user 0 com.oplus.audio.effectcenter/.service.AudioxService >/dev/null 2>&1 && {
+                        $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/am stopservice com.oplus.audio.effectcenter/.service.AudioxService >/dev/null 2>&1 || true
+                        if [ \"\$ax_was_on\" = 1 ]; then
+                            for ap in \$(/system/bin/pidof com.oplus.persist.multimedia 2>/dev/null); do kill \"\$ap\" 2>/dev/null || true; done
+                        fi
+                        echo \"[UI Activator] sound fx: disabled com.oplus.audio.effectcenter/.service.AudioxService (stops 3 s AudioFlinger retry loop)\"
+                    }
+                fi
             fi
-            # Screen watch (0.5.15), Nothing OS only: it writes no power_screen_state events after boot, so the
-            # double-tap keeper never knew its AOD from awake (a double tap on the AOD did nothing, A36). This
-            # asks the guest's power service every 0.3 s (a binder call) and sets /data/oneos_dt2w_aod; it also
-            # clicks for the launcher's double tap to sleep. ColorOS and vivo keep the keeper's own reader.
-            if [ -e $STAGE/rootfs/system_ext/framework/nt-telephony-common.jar ] && [ "${ONEOS_GUEST_SCREEN_WATCH:-1}" = 1 ] && [ -f $STAGE/OneOSEdmStub.dex ] && [ ! -L $STAGE/OneOSEdmStub.dex ]; then
+            # Screen watch (0.5.15): Nothing OS writes no power_screen_state events after boot, and ColorOS/Oplus
+            # needs /data/oneos_dt2w_aod=2 during its 5 s off-screen UDFPS ring window so sec_tsp stays in live
+            # touch mode (2,1) for OneOSFpTouch before returning to LPWG (1,0) for double tap to wake.
+            SW_MULTI_RUNNING=\$(ps -A -o ARGS 2>/dev/null | awk -v p=\"\$PID\" '\$1 == \"app_process\" && \$3 == \"OneOSEdmStub\" && \$4 == \"--multi\" && \$5 == p && index(\$0, \"--screenwatch\") > 0 { n++ } END { print n + 0 }')
+            if [ \"\${MULTI_SW:-0}\" != 1 ] && [ \"\$SW_MULTI_RUNNING\" = 0 ] && { [ -e $STAGE/rootfs/system_ext/framework/nt-telephony-common.jar ] || [ $GUEST_OPLUS = 1 ]; } && [ \"${ONEOS_GUEST_SCREEN_WATCH:-1}\" = 1 ] && [ -f $STAGE/OneOSEdmStub.dex ] && [ ! -L $STAGE/OneOSEdmStub.dex ]; then
                 ($BB nohup $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/env CLASSPATH=/data/oneos_edm_stub.dex /system/bin/app_process /system/bin OneOSScreenWatch \$PID > $STAGE/screen_watch.log 2>&1 </dev/null &)
                 w=0
                 while [ \$w -lt 5 ] && [ ! -s $STAGE/screen_watch.log ]; do w=\$((w + 1)); sleep 0.2; done
@@ -3962,6 +5035,80 @@ while true; do
                         echo "[UI Activator] essential key: /dev/input/\$1 made in the guest" || echo "[UI Activator] essential key: could not make /dev/input/\$1 in the guest"
                 fi
                 echo "[UI Activator] essential key: \$(grep -v '^node ' $STAGE/essential_key.log 2>/dev/null | head -n 1)"
+            fi
+            uia_pkgs=''
+            if [ $GUEST_OPLUS = 1 ] || [ \"\$(getprop ro.soc.manufacturer)\" != QTI ]; then
+                uia_pkgs=\$($BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/pm list packages 2>/dev/null || true)
+            fi
+            # PhoneManager's IdleOptimizeProvider has android:multiprocess=\"true\" so Android loads it inside
+            # com.coloros.phonemanager; on non-OPPO Build.BRAND it reads OplusOSVERSION == -1 (<23) and calls
+            # Process.killProcess(myPid()) 5 s later (crashing Settings -> About -> Tidal Architecture -> Super
+            # Computing ~2 s after its 3 s spinner ends). Disabling only the provider stops the 5 s kill cleanly.
+            # ONEOS_GUEST_FIX_PHONEMANAGER_KILL=0 leaves it enabled.
+            if [ $GUEST_OPLUS = 1 ] && [ \"${ONEOS_GUEST_FIX_PHONEMANAGER_KILL:-1}\" = 1 ] &&
+               printf '%s\n' \"\$uia_pkgs\" | grep -qx 'package:com.coloros.phonemanager'; then
+                $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/pm disable --user 0 com.coloros.phonemanager/com.oplus.phonemanager.idleoptimize.IdleOptimizeProvider >/dev/null 2>&1 &&
+                    echo '[UI Activator] phonemanager: disabled IdleOptimizeProvider (stops 5 s self-kill on non-OPPO brand)'
+            fi
+            # QCOM-only ModemAci components inside com.oplus.subsys alarm-wake continuously trying to reach absent
+            # vendor.oplus.hardware.rpmh.V2_0.IRpmh on Exynos/MediaTek hosts (OplusLinkBoostAccService stays intact).
+            # ONEOS_GUEST_DISABLE_QCOM_MODEMACI=0 leaves them enabled.
+            if [ $GUEST_OPLUS = 1 ] && [ \"\$(getprop ro.soc.manufacturer)\" != QTI ] && [ \"${ONEOS_GUEST_DISABLE_QCOM_MODEMACI:-1}\" = 1 ] &&
+               printf '%s\n' \"\$uia_pkgs\" | grep -qx 'package:com.oplus.subsys'; then
+                $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/pm disable --user 0 com.oplus.subsys/.nhs.modemaci.ModemAciAlarmHostReceiver >/dev/null 2>&1 || true
+                $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/pm disable --user 0 com.oplus.subsys/.nhs.modemaci.ModemAciMessengerHostService >/dev/null 2>&1 &&
+                    echo '[UI Activator] oplus subsys: disabled QCOM RPMh ModemAciAlarmHostReceiver and ModemAciMessengerHostService'
+            fi
+            # QCOM-only workloadclassifier wakes on every APP_LAUNCH on non-Qualcomm hosts; ONEOS_GUEST_DISABLE_QTI_WLC=0 keeps it.
+            if [ \"\$(getprop ro.soc.manufacturer)\" != QTI ] && [ \"${ONEOS_GUEST_DISABLE_QTI_WLC:-1}\" = 1 ] &&
+               printf '%s\n' \"\$uia_pkgs\" | grep -qx 'package:com.qualcomm.qti.workloadclassifier'; then
+                $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/pm disable-user --user 0 com.qualcomm.qti.workloadclassifier >/dev/null 2>&1 &&
+                    echo '[UI Activator] workloadclassifier: disabled com.qualcomm.qti.workloadclassifier (non-QTI host)'
+            fi
+            # QTI-only services inside ColorOS guests: useless on non-Qualcomm hosts (avoid missing QMI/DPM IPC and RAM waste).
+            # Host QCA BT/Wi-Fi packages are never touched. ONEOS_GUEST_DISABLE_QTI_PKGS=0 keeps them.
+            if [ \"\$(getprop ro.soc.manufacturer)\" != QTI ] && [ \"${ONEOS_GUEST_DISABLE_QTI_PKGS:-1}\" = 1 ]; then
+                for qp in com.qti.dpmserviceapp com.qualcomm.qti.xrcb com.qualcomm.qti.xrvd.service com.qti.dcf vendor.qti.data.ntnsatapp com.qualcomm.qti.powersavemode vendor.qti.frameworks.utils vendor.qti.imsdatachannel com.qualcomm.wfd.service; do
+                    if printf '%s\n' \"\$uia_pkgs\" | grep -qx \"package:\$qp\"; then
+                        $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/pm disable-user --user 0 \"\$qp\" >/dev/null 2>&1 && {
+                            if [ \"\$qp\" = com.qti.dpmserviceapp ]; then
+                                $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/am force-stop com.qti.dpmserviceapp >/dev/null 2>&1 || true
+                                $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/am stopservice com.qti.dpmserviceapp/.dataservices >/dev/null 2>&1 || true
+                            fi
+                            echo \"[UI Activator] qti trim: disabled \$qp (non-QTI host)\"
+                        }
+                    fi
+                done
+            fi
+            # Safe Oplus telemetry/OTA background services; keeps athena/deepthinker/colorfulengine/aiunit/metis/pantanal.ums/obrain/cosa intact.
+            # ONEOS_GUEST_TRIM_OPLUS_BLOAT=0 keeps them; ONEOS_GUEST_TRIM_HEYTAP=1 also trims HeyTap telemetry/cloud/accessory.
+            if [ $GUEST_OPLUS = 1 ] && [ \"${ONEOS_GUEST_TRIM_OPLUS_BLOAT:-1}\" = 1 ]; then
+                for op in com.oplus.olc com.oplus.sau com.oplus.sauhelper com.oplus.romupdate com.oplus.powermonitor; do
+                    if printf '%s\n' \"\$uia_pkgs\" | grep -qx \"package:\$op\"; then
+                        $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/pm disable-user --user 0 \"\$op\" >/dev/null 2>&1 &&
+                            echo \"[UI Activator] oplus trim: disabled \$op\"
+                    fi
+                done
+            fi
+            if [ $GUEST_OPLUS = 1 ] && [ \"${ONEOS_GUEST_TRIM_HEYTAP:-0}\" = 1 ]; then
+                for hp in com.heytap.htms com.heytap.cloud com.heytap.accessory; do
+                    if printf '%s\n' \"\$uia_pkgs\" | grep -qx \"package:\$hp\"; then
+                        $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/pm disable-user --user 0 \"\$hp\" >/dev/null 2>&1 &&
+                            echo \"[UI Activator] heytap trim: disabled \$hp\"
+                    fi
+                done
+            fi
+            # ColorOS Settings Quick look / Bystryi prosmotr intro card (tips_os_introduction):
+            # OplusOperationManual's OSEventReceiver inserts tips_os_introduction into Settings'
+            # settings-outward.db (target TipsWebActivity, which spins forever without OPPO cloud/HAL).
+            # Disabling OSEventReceiver prevents re-insertion, and disabling TipsWebActivity causes
+            # Settings' MessageEntryController.getMessageEntries() (isIntentSupport == false) to hide
+            # and purge any existing tips_os_introduction row automatically. ONEOS_GUEST_HIDE_OS_INTRO=0 keeps it.
+            if [ $GUEST_OPLUS = 1 ] && [ \"${ONEOS_GUEST_HIDE_OS_INTRO:-1}\" = 1 ] &&
+               $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/pm list packages 2>/dev/null | grep -q '^package:com\\.coloros\\.operationManual\$'; then
+                $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/pm disable --user 0 com.coloros.operationManual/com.oplus.operationManual.card.os.recommend.settings.OSEventReceiver >/dev/null 2>&1 || true
+                $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/pm disable --user 0 com.coloros.operationManual/com.oplus.operationManual.business.tips.activity.TipsWebActivity >/dev/null 2>&1 &&
+                    echo '[UI Activator] os intro card: disabled OplusOperationManual OSEventReceiver and TipsWebActivity'
             fi
             # Density and fold line of the inner panel (run 43), before HOME so the
             # setup wizard starts with them. With no init of its own the guest
@@ -4317,6 +5464,55 @@ while true; do
                         echo "[UI Activator] Native hardware prop restored: ro.boot.hardware=\$HBHW (now \$(getprop ro.boot.hardware); zygote64 already preloaded libqti_performance.so)" ;;
                 esac
             fi
+            if [ $GUEST_OPLUS = 1 ] && [ \"${ONEOS_GUEST_OPLUS_PERF_PROPS:-1}\" = 1 ] && [ -x \"$RP\" ]; then
+                enf=\"\"
+                if [ \"\$(getprop sys.gcsupression.optimize.enable)\" != 0 ]; then
+                    \"$RP\" -n sys.gcsupression.optimize.enable 0 2>/dev/null && enf=\"\$enf sys.gcsupression.optimize.enable=0\"
+                fi
+                if [ \"\$(getprop ro.soc.manufacturer)\" != QTI ]; then
+                    pl=\$(getprop persist.sys.oplus.platformlevel)
+                    case \"\$pl\" in ''|*-1*)
+                        \"$RP\" -n persist.sys.oplus.platformlevel c:3,g:3 2>/dev/null && enf=\"\$enf persist.sys.oplus.platformlevel=c:3,g:3\" ;;
+                    esac
+                    if [ \"${ONEOS_GUEST_SF_LOW_LATENCY:-1}\" = 1 ] && [ \"\$(getprop debug.sf.oplus_display_trace.enable)\" != 0 ]; then
+                        \"$RP\" -n debug.sf.oplus_display_trace.enable 0 2>/dev/null && enf=\"\$enf debug.sf.oplus_display_trace.enable=0\"
+                    fi
+                fi
+                [ -z \"\$enf\" ] || echo \"[UI Activator] ColorOS perf props enforced:\$enf\"
+            fi
+            # ColorOS background freezer & <=8 GB RAM cache tuning (after user 0 unlock + Home
+            # activated so SettingsProvider accepts device_config writes and Athena has already
+            # initialized):
+            # ColorOS HANS requires OPPO's kernel hans_socket_server driver and stays inactive on
+            # Samsung kernels; guest_prepare.sh bypasses CachedAppOptimizer's HANS guard so AOSP's
+            # cgroup v2 freezer handles idle freezing. Halving freeze_debounce_timeout (10000->5000 ms)
+            # freezes cached apps twice as fast with standard kernel BINDER_FREEZE wakeup safety, and
+            # capping max_cached_processes=20 + clearing Athena's mOverrideMaxCachedProcesses (-1) on
+            # <=8 GB hosts (MemTotal < 11000000 kB, vs 32/96 for 16 GB Find X9 Ultra) trims stale
+            # background cache pressure. ONEOS_GUEST_LOW_RAM_TUNE=0 leaves defaults untouched.
+            if [ $GUEST_OPLUS = 1 ] && [ \"${ONEOS_GUEST_LOW_RAM_TUNE:-1}\" = 1 ]; then
+                timeout 10 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/cmd device_config put activity_manager_native_boot use_freezer true >/dev/null 2>&1 || true
+                timeout 10 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/cmd device_config put activity_manager_native_boot freeze_debounce_timeout 5000 >/dev/null 2>&1 || true
+                FRZ_NOW=\$($BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/cmd device_config get activity_manager_native_boot use_freezer 2>/dev/null | tr -d ' \\t\\r\\n')
+                LM_KB=\$(awk '/^MemTotal:/ { print \$2; exit }' /proc/meminfo 2>/dev/null)
+                case \"\$LM_KB\" in
+                    ''|*[!0-9]*)
+                        echo \"[UI Activator] Background freezer: use_freezer=\${FRZ_NOW:-?} debounce=5000 ms (AOSP cgroup v2 freezer)\" ;;
+                    *)
+                        if [ \"\$LM_KB\" -lt 11000000 ]; then
+                            timeout 10 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/cmd device_config put activity_manager max_cached_processes 20 >/dev/null 2>&1 || true
+                            if [ -f $STAGE/data/oneos_edm_stub.dex ] && [ ! -L $STAGE/data/oneos_edm_stub.dex ]; then
+                                timeout 10 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/env CLASSPATH=/data/oneos_edm_stub.dex /system/bin/app_process /system/bin OneOSEdmStub --set-process-limit -1 >/dev/null 2>&1 || true
+                                if kill -0 \$PID 2>/dev/null; then
+                                    ( sleep 30; kill -0 \$PID 2>/dev/null && timeout 10 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/env CLASSPATH=/data/oneos_edm_stub.dex /system/bin/app_process /system/bin OneOSEdmStub --set-process-limit -1 ) >/dev/null 2>&1 </dev/null &
+                                fi
+                            fi
+                            echo \"[UI Activator] Background freezer & RAM: use_freezer=\${FRZ_NOW:-?} debounce=5000 ms, max_cached_processes=20, process_limit=-1 (host \${LM_KB} kB)\"
+                        else
+                            echo \"[UI Activator] Background freezer: use_freezer=\${FRZ_NOW:-?} debounce=5000 ms (host \${LM_KB} kB, default cache limit kept)\"
+                        fi ;;
+                esac
+            fi
             # ColorOS lock screen depth effect (0.4.60, owner; 0.4.59 A36 768c5a1d, S23
             # 77b9dfc0): SystemUI saves the cut-out subject as /data/oplus/os/deep_scenery_image*,
             # but that folder is system's and SystemUI runs as an app uid here (EACCES, "can
@@ -4338,6 +5534,61 @@ while true; do
                     echo "[UI Activator] depth effect: \$depth/deep_scenery_image* for SystemUI (uid \$su_uid)"
                 else
                     echo "[UI Activator] depth effect: left alone (SystemUI uid '\$su_uid', \$depth)"
+                fi
+            fi
+            if [ $GUEST_OPLUS = 1 ] && [ -f \"$STAGE/oneos_exynos_steady.sh\" ] && [ ! -L \"$STAGE/oneos_exynos_steady.sh\" ]; then
+                ONEOS_GUEST_EXYNOS_PERF=\"${ONEOS_GUEST_EXYNOS_PERF:-1}\" ONEOS_GUEST_EXYNOS_PERF_STEADY=\"${ONEOS_GUEST_EXYNOS_PERF_STEADY:-0}\" /system/bin/sh \"$STAGE/oneos_exynos_steady.sh\" \"$STAGE\" \"\$BB\"
+            fi
+            if [ $GUEST_OPLUS = 1 ] && [ \"${ONEOS_GUEST_ONETRACE:-0}\" != 1 ]; then
+                ot_msg=\"\"
+                if [ -x \"$RP\" ] && [ \"\$(getprop debug.oplus.systrace_enhance)\" = true ]; then
+                    \"$RP\" -n debug.oplus.systrace_enhance false 2>/dev/null && ot_msg=\"systrace_enhance=false\"
+                fi
+                if $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/pm list packages -e 2>/dev/null | grep -q '^package:com\\.oplus\\.onetrace\$'; then
+                    $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/pm disable-user --user 0 com.oplus.onetrace >/dev/null 2>&1 &&
+                        $BB timeout 10 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/am force-stop com.oplus.onetrace >/dev/null 2>&1 &&
+                        ot_msg=\"\${ot_msg:+\$ot_msg }com.oplus.onetrace=disabled\"
+                fi
+                [ -z \"\$ot_msg\" ] || echo \"[UI Activator] ColorOS telemetry trace off: \$ot_msg\"
+            fi
+            if [ $GUEST_OPLUS = 1 ] && [ \"${ONEOS_GUEST_ODM_AI:-1}\" = 1 ] && [ -f $STAGE/odm_ai/lib64/libaiboost.so ] && [ ! -L $STAGE/odm_ai/lib64/libaiboost.so ]; then
+                ai_uid=\$($BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/cmd package list packages -U com.oplus.aiunit 2>/dev/null | sed -n 's/^package:com[.]oplus[.]aiunit uid://p' | head -1 | tr -dc 0-9)
+                oaa_id=26214402
+                [ \"\$(getprop ro.soc.manufacturer)\" = QTI ] && oaa_id=26214401
+                ai_root=$STAGE/data/user/0/com.oplus.aiunit
+                ai_files=\$ai_root/files
+                oaa_root=\$ai_files/OAA
+                oaa_base=\$oaa_root/\$oaa_id
+                oaa_ver=\$oaa_base/1000
+                oaa_lib=\$oaa_ver/assets/libs/arm64-v8a
+                if [ -n \"\$ai_uid\" ] && [ -d \"\$ai_files\" ] && [ ! -L \"\$ai_root\" ] && [ ! -L \"\$ai_files\" ] && [ ! -L \"\$oaa_root\" ] && [ ! -L \"\$oaa_base\" ] && [ ! -L \"\$oaa_ver\" ]; then
+                    oaa_keep=0
+                    if [ -d \"\$oaa_base\" ]; then
+                        for ov in \"\$oaa_base\"/[0-9]*; do
+                            [ -d \"\$ov\" ] && [ ! -e \"\$ov/.oneos_odm_ai\" ] && oaa_keep=1
+                        done
+                    fi
+                    oaa_st=\$(cat $STAGE/odm_ai/.from_tar 2>/dev/null || stat -c %s:%Y $STAGE/odm_ai/lib64/libaiboost.so 2>/dev/null)
+                    oaa_ctx=\$(ls -Zd \"\$oaa_root\" 2>/dev/null || ls -Zd \"\$ai_files\" 2>/dev/null)
+                    oaa_ctx=\${oaa_ctx%% *}
+                    case \"\$oaa_ctx\" in u:object_r:*) ;; *) oaa_ctx=u:object_r:privapp_data_file:s0 ;; esac
+                    if [ \"\$oaa_keep\" = 1 ]; then
+                        echo \"[UI Activator] OPPO AI OAA fallback: kept existing OAA/\$oaa_id payload\"
+                    elif [ -f \"\$oaa_ver/.oneos_odm_ai\" ] && [ \"\$(cat \"\$oaa_ver/.oneos_odm_ai\" 2>/dev/null)\" = \"\$oaa_st\" ] && [ -f \"\$oaa_lib/libaiboost.so\" ]; then
+                        echo \"[UI Activator] OPPO AI OAA fallback: OAA/\$oaa_id/1000 already up to date (uid \$ai_uid)\"
+                    elif { [ -d \"\$oaa_root\" ] || { mkdir -p \"\$oaa_root\" && $BB chown \"\$ai_uid:\$ai_uid\" \"\$oaa_root\" && chmod 755 \"\$oaa_root\" && { $BB chcon \"\$oaa_ctx\" \"\$oaa_root\" 2>/dev/null || true; }; }; } &&
+                         rm -rf \"\$oaa_ver\" && mkdir -p \"\$oaa_lib\" && cp $STAGE/odm_ai/lib64/libaiboost.so \"\$oaa_lib/\" &&
+                         { [ ! -d $STAGE/odm_ai/lib64/aiframe ] || cp -R $STAGE/odm_ai/lib64/aiframe \"\$oaa_lib/\"; } &&
+                         printf '{\"aiboostSource\":\"OAA_auto\"}\\n' > \"\$oaa_ver/manifest.json\" &&
+                         printf '%s\\n' \"\$oaa_st\" > \"\$oaa_ver/.oneos_odm_ai\"; then
+                        $BB chown -R \"\$ai_uid:\$ai_uid\" \"\$oaa_base\"
+                        find \"\$oaa_base\" -type d -exec chmod 755 {} +
+                        find \"\$oaa_base\" -type f -exec chmod 644 {} +
+                        $BB chcon -R \"\$oaa_ctx\" \"\$oaa_base\" 2>/dev/null || true
+                        echo \"[UI Activator] OPPO AI OAA fallback: seeded OAA/\$oaa_id/1000 for com.oplus.aiunit (uid \$ai_uid)\"
+                    else
+                        echo \"[UI Activator] OPPO AI OAA fallback: failed to stage OAA/\$oaa_id/1000\"
+                    fi
                 fi
             fi
             # Google Dialer and Nearby devices (run 44): 50 SecurityExceptions
@@ -4815,6 +6066,23 @@ while true; do
                             r=\$(gdim OneOSStatusBarTop com.android.systemui com.android.systemui:dimen/status_bar_padding_top=\$SBT)
                             case "\$r" in registered*) OVS="\$OVS OneOSStatusBarTop" ;; *) DIMS="\$DIMS status bar top \$SBT px: \$r;" ;; esac
                         fi
+                    fi
+                    # HyperOS (owner, S26 Ultra, 2026-12-03: the island sat on the camera hole, the clock and icons
+                    # lower): with status_bar_padding_top at its 0 HyperOS's bar put the icons' row at y 55..104
+                    # (centre 79.5) and the clock's at 82, the hole's centre being 70 (One UI's bar 149 px, cutout
+                    # rect 0..139). With a value the row's centre is (bar height - 24) / 2 + value / 2: measured
+                    # 52.5, 58.5, 62.5 and 68.5 for -21, -8, -1 and 12 px. So the value is 2 x the hole's centre -
+                    # the bar's height + 23 (13 px there: icons at 69.5, clock at 72), the island's own centre
+                    # (CY above) being the hole's. Only that one phone was measured.
+                    if [ $GUEST_MIUI = 1 ]; then
+                        case \"\${CY:-}:\${HSBG:-}\" in
+                            :*|*:|*[!0-9:]*) ;;
+                            *) SBT=\$(( 2 * CY - HSBG + 23 ))
+                               if [ \$SBT -gt 0 ]; then
+                                   r=\$(gdim OneOSStatusBarTop com.android.systemui com.android.systemui:dimen/status_bar_padding_top=\$SBT)
+                                   case \"\$r\" in registered*) OVS=\"\$OVS OneOSStatusBarTop\" ;; *) DIMS=\"\$DIMS status bar top \$SBT px: \$r;\" ;; esac
+                               fi ;;
+                        esac
                     fi
                 fi
                 ON=''
@@ -5437,18 +6705,12 @@ while true; do
                 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/sh /data/oneos_fold8/runtime.sh runtime >"$STAGE/fold8_runtime.log" 2>&1 || echo '[UI Activator] Fold8 runtime setup failed; see fold8_runtime.log'
             fi
 
-            # ColorOS wallpaper AOD on the bar phones (0.4.97): guest_prepare.sh wrote this script only where
-            # the set's ColorPanoramicSystemUI.apk is bound; it adds the app feature and restarts SystemUI once.
-            if [ -f "$STAGE/data/oneos_panoramic_aod.sh" ]; then
-                $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/sh /data/oneos_panoramic_aod.sh >"$STAGE/panoramic_aod.log" 2>&1 || echo '[UI Activator] Wallpaper AOD setup failed; see panoramic_aod.log'
-            fi
-
-            # ColorOS wallpaper AOD (0.4.97): now runs earlier right after wm dismiss-keyguard while awake.
+            # ColorOS wallpaper AOD (0.4.97): runs earlier before dismissing bootanim while awake.
 
             # Pixel Fold8 / Fold8 Ultra: start the system-UID sensor reader in the guest namespace
             # (fold8_pixel.sh prepare made runtime.sh only for those two sets).
-            if { [ "${ONEOS_PROFILE:-}" = f8 ] || [ "${ONEOS_PROFILE:-}" = f8u ]; } && grep -qE '"set": "(pixel-f8u?|lineage|infinityx)",' "$STAGE/.oneos_stage" && [ -f "$STAGE/data/oneos_pixel_hinge/runtime.sh" ]; then
-                $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/sh /data/oneos_pixel_hinge/runtime.sh runtime >"$STAGE/pixel_hinge_runtime.log" 2>&1 || echo '[UI Activator] Pixel hinge relay unavailable; native sensor fallback active'
+            if { [ \"${ONEOS_PROFILE:-}\" = f8 ] || [ \"${ONEOS_PROFILE:-}\" = f8u ]; } && grep -qE '\"set\": \"(pixel-f8u?|lineage|infinityx)\",' \"$STAGE/.oneos_stage\" && [ -f \"$STAGE/data/oneos_pixel_hinge/runtime.sh\" ]; then
+                $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/sh /data/oneos_pixel_hinge/runtime.sh runtime >\"$STAGE/pixel_hinge_runtime.log\" 2>&1 || echo '[UI Activator] Pixel hinge relay unavailable; native sensor fallback active'
             fi
 
             # Populate network permissions for all installed packages in one batched bpftool call
@@ -5544,6 +6806,7 @@ done
 NGEN=''
 [ -r $STAGE/tmp/softreboot.gen ] && IFS= read -r NGEN < $STAGE/tmp/softreboot.gen 2>/dev/null
 PASS=\$((PASS + 1))
+rm -f \"$STAGE/guest_boot_done\"
 if [ "\$NGEN" != "\$GEN" ]; then
     GEN=\$NGEN
     echo "[UI Activator] soft reboot of the guest (generation \$GEN): pass \$PASS, waiting for its new boot"
@@ -5837,6 +7100,7 @@ rm -f "$STAGE/heat_cap.active"
 # make the guest's compile worker wait for a heat that is long gone.
 rm -f "$STAGE/data/oneos_heat_level" "$STAGE/data/.oneos_heat_level.tmp"
 rm -rf "$STAGE/heat_cap.pre"
+rm -f "$STAGE/charge_bridge.active"
 HEAT_CAP=0; [ "${ONEOS_HEAT_CAP:-1}" = 1 ] && HEAT_CAP=1
 GUEST_THERMAL_MAP=0
 # 0.5.56: Evolution X (evox17-*) too, the same Pixel framework and JobScheduler (EvoX audit, 12-01).
@@ -5844,7 +7108,17 @@ GUEST_THERMAL_MAP=0
 # ColorOS too (0.5.20): Samsung's HAL says SEVERE from 45 C skin, and ColorOS throttles its frames and
 # animations at SEVERE (A36 11-17, charging at 43-45 C: "superrrr laggy"; status NONE live: smooth again).
 [ "${ONEOS_GUEST_THERMAL_MAP:-1}" = 1 ] && [ "$GUEST_OPLUS" = 1 ] && GUEST_THERMAL_MAP=1
-if [ $HEAT_CAP = 1 ] || [ $GUEST_THERMAL_MAP = 1 ]; then
+# Samsung sec_battery charging bridge: One UI's SDHMS updates /sys/class/power_supply/battery/lcd
+# (0=screen off full charge current, 1=screen on) and /sys/class/power_supply/battery/siop_level
+# (0..100). Stopping One UI leaves lcd=1 even with screen off and leaves siop_level stuck at any
+# throttled level (30/50/70) set during the switch, causing charging to stall or lose % on warmth.
+CHARGE_BRIDGE=0
+if [ "${ONEOS_CHARGE_BRIDGE:-1}" = 1 ] &&
+    { [ -w /sys/class/power_supply/battery/siop_level ] || [ -w /sys/class/power_supply/battery/lcd ]; }; then
+    CHARGE_BRIDGE=1
+    : > "$STAGE/charge_bridge.active"
+fi
+if [ $HEAT_CAP = 1 ] || [ $GUEST_THERMAL_MAP = 1 ] || [ $CHARGE_BRIDGE = 1 ]; then
     [ $HEAT_CAP = 1 ] && : > "$STAGE/heat_cap.active"
     # Preserve cpufreq_max_limit.released if [4b/6] already released a stale
     # One UI SSRM vote for switch & boot; otherwise ensure no stale marker stays.
@@ -5894,6 +7168,9 @@ if [ $HEAT_CAP = 1 ] || [ $GUEST_THERMAL_MAP = 1 ]; then
     F=$STAGE/heat_cap.log
     CFL=/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit
     GCLK=/sys/kernel/gpu/gpu_max_clock
+    OVER=/sys/devices/system/cpu/cpufreq_limit/over_limit
+    BLCD=/sys/class/power_supply/battery/lcd
+    BSIOP=/sys/class/power_supply/battery/siop_level
     BATT_NODE='$BATT_NODE'
     AP_NODES='$AP_NODES'
     GFREQS=''
@@ -5918,7 +7195,7 @@ if [ $HEAT_CAP = 1 ] || [ $GUEST_THERMAL_MAP = 1 ]; then
     if [ $HEAT_CAP = 1 ]; then
         echo \"# \$(date) OneOS heat cap: from 42, 44, 46, 48 C battery CPU+GPU at [85,75,62,48]% of top clock (2 C hysteresis; battery: \${BATT_NODE:-none}); charging with screen on, from 44, 48 C direct charger\" > \$F
     else
-        echo \"# \$(date) OneOS heat cap off (Cool down when hot): the guest thermal status only\" > \$F
+        echo \"# \$(date) OneOS heat cap off (Cool down when hot): the guest thermal/charging bridge only\" > \$F
     fi
     [ $GUEST_THERMAL_MAP = 1 ] && echo \"# guest thermal status from the battery: NONE, LIGHT 46, MODERATE 48, SEVERE 50, the HAL status from 53 C (1 C hysteresis)\" >> \$F
     PRE=$STAGE/heat_cap.pre
@@ -5954,11 +7231,15 @@ if [ $HEAT_CAP = 1 ] || [ $GUEST_THERMAL_MAP = 1 ]; then
         fi
         echo \"\$(date +%T) \$1: full clock:\$c\" >> \$F
     }
-    lvl=0; chl=0; first=1; tl=-1; lp=''; b1=''; b2=''; tw=0; tfail=''
+    lvl=0; chl=0; first=1; tl=-1; lp=''; b1=''; b2=''; tw=0; tfail=''; slvl=0; llcd=-1; sfirst=1
     while true; do
         if [ -f $STAGE/data/oneos_rec_stop ] || [ ! -s $STAGE/guest_mntns ]; then
             [ \$lvl = 0 ] || full stopped
             rm -f $STAGE/data/oneos_heat_level $STAGE/data/.oneos_heat_level.tmp
+            if [ $CHARGE_BRIDGE = 1 ]; then
+                [ -w \$BLCD ] && echo 1 > \$BLCD 2>/dev/null
+                [ -w \$BSIOP ] && echo 100 > \$BSIOP 2>/dev/null
+            fi
             echo \"# \$(date +%T) stopped (the return started, or no guest namespace record)\" >> \$F
             exit 0
         fi
@@ -5983,6 +7264,35 @@ if [ $HEAT_CAP = 1 ] || [ $GUEST_THERMAL_MAP = 1 ]; then
             bt_d=\$_b
             b2=\$b1; b1=\$rb
             bt=\"\$((bt_d / 10)).\$((bt_d % 10))\"
+        fi
+        # sec_battery bridge (0.5.63): lcd follows the backlight, siop_level the battery temperature
+        # (100 below 42 C, then 70, 50, 30; 1 C hysteresis). Restored on the return and on stop.
+        if [ $CHARGE_BRIDGE = 1 ]; then
+            on=0
+            for b in /sys/class/backlight/*/brightness; do
+                [ -r \"\$b\" ] || continue
+                v=''; IFS= read -r v < \"\$b\" 2>/dev/null
+                case \"\$v\" in ''|0|*[!0-9]*) ;; *) on=1 ;; esac
+            done
+            if [ -w \$BLCD ]; then
+                cur_lcd=\$(cat \$BLCD 2>/dev/null)
+                if [ \"\$cur_lcd\" != \"\$on\" ] || [ \"\$llcd\" != \"\$on\" ]; then
+                    echo \$on > \$BLCD 2>/dev/null
+                    llcd=\$on
+                fi
+            fi
+            if [ -w \$BSIOP ] && [ \"$HOST_LOW_POWER\" = 0 ] && [ -n \"\$bt_d\" ]; then
+                slvl=\$(awk -v b=\"\$bt_d\" -v s=\$slvl 'BEGIN { t[1] = 420; t[2] = 440; t[3] = 460; while (s < 3 && b >= t[s + 1]) s++; while (s > 0 && b < t[s] - 10) s--; print s }')
+                case \$slvl in 0) wsiop=100 ;; 1) wsiop=70 ;; 2) wsiop=50 ;; *) wsiop=30 ;; esac
+                cur_siop=\$(cat \$BSIOP 2>/dev/null)
+                if [ \"\$cur_siop\" != \"\$wsiop\" ] || [ \$sfirst = 1 ]; then
+                    if [ \"\$cur_siop\" != \"\$wsiop\" ]; then
+                        echo \$wsiop > \$BSIOP 2>/dev/null
+                        echo \"\$(date +%T) battery \$bt C: siop_level \${cur_siop:-?} -> \$(cat \$BSIOP 2>/dev/null) (lcd=\$on)\" >> \$F
+                    fi
+                    sfirst=0
+                fi
+            fi
         fi
         P=''
         if [ -n \"\$bt_d\" ] && [ $GUEST_THERMAL_MAP = 1 ]; then
@@ -6117,6 +7427,7 @@ if [ $HEAT_CAP = 1 ] || [ $GUEST_THERMAL_MAP = 1 ]; then
             [ \"\$new\" = \"\$lvl\" ] && [ \$first = 0 ] || { rm -f $STAGE/data/.oneos_heat_level.tmp $STAGE/data/oneos_heat_level 2>/dev/null; echo \$new > $STAGE/data/.oneos_heat_level.tmp 2>/dev/null && mv -f $STAGE/data/.oneos_heat_level.tmp $STAGE/data/oneos_heat_level 2>/dev/null; }
             lvl=\$new; first=0
         fi
+        first=0
         sleep 10
     done
 " </dev/null >/dev/null 2>&1 &
@@ -6276,18 +7587,17 @@ if [ "$RETURN_MAX" -gt 0 ]; then
     $BB sh -c "
         echo \$\$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null
         echo -1000 > /proc/\$\$/oom_score_adj 2>/dev/null
-        t=0; total=0; dead=0; sfgone=0; prev_failed=0; homebase=0; wmbase=0; wmseen=0; sui=0; sf_ts=\$(date +%s)
+        t=0; total=0; dead=0; sfgone=0; prev_failed=0; sf_since=\$(date +%s); homebase=0; wmbase=0; wmseen=0; sui=0
         while [ \$t -lt $RETURN_MAX ]; do
             # 0.5.28: an app's kernel tool (libtimer.so, see the preflight) started during the session is
             # stopped too (S24 Ultra e4e21a83: the kernel panicked in such a thread 8 minutes in).
-            for ex in /proc/[0-9]*/exe; do
-                tt=\$(readlink \$ex 2>/dev/null) || continue
-                case \"\${tt% (deleted)}\" in */libtimer.so)
-                    tp=\${ex%/exe}; tp=\${tp##*/}
+            if [ \$((total % 60)) -eq 0 ]; then
+                for tp in \$($BB ls -ln /proc/[0-9]*/exe 2>/dev/null | $BB awk '/ -> .*\/libtimer[.]so( \(deleted\))?$/ { p = \$0; sub(/^.*\/proc\//, \"\", p); sub(/\/exe -> .*/, \"\", p); if (p ~ /^[0-9]+\$/) print p }'); do
+                    tt=\$(readlink /proc/\$tp/exe 2>/dev/null)
                     kill -s KILL \$tp 2>/dev/null
-                    echo \"\$(date) stopped an app's kernel tool started during the session: pid \$tp (\$tt)\" ;;
-                esac
-            done
+                    echo \"\$(date) stopped an app's kernel tool started during the session: pid \$tp (\$tt)\"
+                done
+            fi
             # The 10 s wait ends early on a request. Run 34: Volume Up + Volume
             # Down were held 3 s from 16:43:56, but the request was handled only
             # at 16:44:06 (the rest of this wait, then the diagnostics and the
@@ -6376,7 +7686,7 @@ if [ "$RETURN_MAX" -gt 0 ]; then
                 setprop oneos.guest.powerctl ''
                 echo \"\$(date) guest requested a soft reboot (\$req) after \${total}s\"
                 if BB=$BB timeout 120 /system/bin/sh $STAGE/tmp/guest_softreboot.sh \"\$req\"; then
-                    t=0; dead=-60; sfgone=-30; prev_failed=0; wmseen=0; hwcarm=0; sf_ts=\$(date +%s); rm -f $STAGE/data/oneos_hwc_forced
+                    t=0; dead=-60; sfgone=-30; prev_failed=0; sf_since=\$(date +%s); wmseen=0; hwcarm=0; rm -f $STAGE/data/oneos_hwc_forced
                     homebase=\$(grep -c 'Home activated' /data/local/tmp/ui_activator.log 2>/dev/null)
                     wmbase=\$(grep -c 'Dismissing bootanim' /data/local/tmp/ui_activator.log 2>/dev/null)
                     continue
@@ -6397,7 +7707,7 @@ if [ "$RETURN_MAX" -gt 0 ]; then
                         lit=0
                         for d in /sys/class/drm/card0-*/dpms; do [ \"\$(cat \$d 2>/dev/null)\" = On ] && lit=1; done
                         for b in /sys/class/backlight/*/brightness; do v=\$(cat \$b 2>/dev/null); case \"\$v\" in ''|*[!0-9]*|0) ;; *) lit=1 ;; esac; done
-                        [ \"\$(cat $STAGE/data/oneos_dt2w_aod 2>/dev/null)\" = 1 ] && lit=0
+                        case \"\$(cat $STAGE/data/oneos_dt2w_aod 2>/dev/null)\" in 1|2) lit=0 ;; esac
                         SFP=\$(pidof surfaceflinger | awk '{print \$1}')
                         { echo \"\$(date) guest request '\$req', screen lit=\$lit\"
                           [ -n \"\$SFP\" ] && timeout 5 $BB nsenter -t \$SFP -m /system/bin/sh /data/oneos_genv.sh /system/bin/logcat -d -b all -t 3000 2>/dev/null
@@ -6747,17 +8057,16 @@ if [ "$RETURN_MAX" -gt 0 ]; then
                     exec /system/bin/sh $STAGE/return_to_oneui.sh
                 fi
             fi
-            # Once the home screen is reached AND HW overlays have either settled
-            # or already been forced to GPU composition, skip scanning logd's entire
-            # main ring buffer every 10 s; while still watching, query only lines
-            # since the previous timestamp (-T \"\$sf_ts.000\") instead of -d full dump.
-            new_failed=0
-            if [ \$home = 0 ] || { [ -f $STAGE/data/oneos_hwc ] && [ ! -e $STAGE/data/oneos_hwc_forced ] && [ \$total -lt 300 ]; }; then
-                now_ts=\$(date +%s)
-                if [ \"\${hwcarm:-0}\" = 1 ] && [ -n \"\$sf_ts\" ]; then
-                    new_failed=\$(timeout 5 logcat -d -b main -T \"\${sf_ts}.000\" -s SurfaceFlinger:E 2>/dev/null | grep -c -E 'presentOrValidate failed|executeCommands failed')
-                fi
-                sf_ts=\$now_ts
+            # Filter at logd (-s SurfaceFlinger:E -T) and check once a minute after home is up:
+            # an unfiltered logcat -d -b main every 10 s dumped the whole ring buffer over IPC,
+            # pegging logd at 100% CPU on busy ColorOS sessions.
+            if [ \$home = 0 ] || [ \$((total % 60)) -eq 0 ]; then
+                sf_now=\$(date +%s)
+                failed=\$(timeout 10 logcat -d -b main -s SurfaceFlinger:E -T \"\${sf_since}.000\" 2>/dev/null | grep -c 'presentOrValidate failed\|executeCommands failed')
+                sf_since=\$sf_now
+                new_failed=\${failed:-0}; prev_failed=0
+            else
+                new_failed=0
             fi
             # HW overlays are on for every guest since 0.4.76 (guest_prepare.sh).
             # guest_start.sh forces GPU composition when the composer rejects
@@ -6776,6 +8085,14 @@ if [ "$RETURN_MAX" -gt 0 ]; then
                 fi
             fi
             hwcarm=1
+            # OplusPlatformLevelUtils overwrites persist.sys.oplus.platformlevel to c:-1,g:-1
+            # whenever any privileged guest app first initializes on a SoC it does not know (0.5.62: the
+            # A36's SM6475 too, after every guest boot).
+            if [ $GUEST_OPLUS = 1 ] && [ \"${ONEOS_GUEST_OPLUS_PERF_PROPS:-1}\" = 1 ] && [ \$((total % 60)) -eq 0 ] && [ -x \"$RP\" ]; then
+                case \"\$(getprop persist.sys.oplus.platformlevel)\" in ''|*-1*)
+                    \"$RP\" -n persist.sys.oplus.platformlevel c:3,g:3 2>/dev/null ;;
+                esac
+            fi
             # 0.4.63: the boot animation first, then the activator's log again. The
             # dismissal could land between the read of wm above and this check (the
             # failed-frames count takes up to 10 s): A17 4G ColorOS 95faf6cb was sent

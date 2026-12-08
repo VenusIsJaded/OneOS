@@ -67,13 +67,13 @@ class PackageSetsTest {
         assertEquals("out/overlays_pixel_f8u_r21", pixel.sourceDir)
         assertEquals(
             listOf(PackageSets.N6_GLOBAL_F8, n6, PackageSets.X9U_IN_1105_SULTRA, pixel, PackageSets.PIXEL_SULTRA, PackageSets.PIXEL_F8, PackageSets.PIXEL9_SULTRA,
-                PackageSets.INFINITYX, PackageSets.HYPER_F8U, PackageSets.HYPER_HK, PackageSets.NOTHING_F8U, PackageSets.NOTHING_A, PackageSets.OXYGEN16, PackageSets.OXYGEN17_PAD, PackageSets.ORIGINOS, PackageSets.LINEAGE, PackageSets.ONEUI95, PackageSets.ONEUI95_F8, PackageSets.ONEUI95_A16, PackageSets.X9U_IN_1105_A16, PackageSets.NOTHING_A_A16, PackageSets.PIXELOS, PackageSets.EVOX, PackageSets.ANDROID18, PackageSets.PIXEL18, PackageSets.EVOX_A16),
+                PackageSets.INFINITYX, PackageSets.HYPER_F8U, PackageSets.HYPER_HK, PackageSets.NOTHING_F8U, PackageSets.NOTHING_A, PackageSets.OXYGEN16, PackageSets.OXYGEN17_PAD, PackageSets.ORIGINOS, PackageSets.LINEAGE, PackageSets.ONEUI95, PackageSets.ONEUI95_F8, PackageSets.ONEUI95_A16, PackageSets.X9U_IN_1105_A16, PackageSets.NOTHING_A_A16, PackageSets.PIXELOS, PackageSets.EVOX, PackageSets.ANDROID18, PackageSets.PIXEL18, PackageSets.EVOX_A16, PackageSets.PIXEL18_A16),
             PackageSets.ALL,
         )
         // Nothing OS 5 on One UI 8 (0.5.59, pull request #416): the nothing-a files plus the image's Android 17 modules,
         // connectivity_native and qti-telephony-utils with ims-ext-common's classes; no One UI 8 camera jars.
         val nt16 = PackageSets.NOTHING_A_A16
-        assertEquals("out/overlays_nothing_a_a16_r3", nt16.sourceDir)
+        assertEquals("out/overlays_nothing_a_a16_r4", nt16.sourceDir)
         assertEquals(Images.ID_NOTHING_ASTEROIDS, nt16.imageId)
         assertTrue(PackageSets.ID_NOTHING_A_A16 in PackageSets.TESTER_ONLY)
         assertTrue(PackageSets.NOTHING_A.files.all { it in nt16.files })
@@ -83,12 +83,13 @@ class PackageSetsTest {
         assertEquals(FileRole.GUARD_JAR, nt16.file("framework_patched_oneui8.jar")?.role)
         assertEquals(FileRole.GUARD_JAR, nt16.file("framework_patched_oneui85.jar")?.role)
         assertEquals(nt16.names.size, nt16.names.toSet().size)
-        assertEquals(PackageSets.NOTHING_A.files.size + 13 + 3 + 2 + 2, nt16.files.size)
+        assertEquals(FileRole.GUEST_FIX, nt16.file("NothingSettings_patched.apk")?.role)
+        assertEquals(PackageSets.NOTHING_A.files.size + 13 + 3 + 2 + 2 + 2, nt16.files.size)
         assertEquals(PackageSets.NOTHING_A.omitted, nt16.omitted)
         // Evolution X on One UI 8 (0.5.57, testers): the evox r5 files without the One UI 9.5 camera, plus One UI 8's
         // camera jars, the image's Android 17 modules and connectivity_native (scripts/make-a16-set.sh).
         val evox16 = PackageSets.EVOX_A16
-        assertEquals("out/overlays_evox_a16_r5", evox16.sourceDir)
+        assertEquals("out/overlays_evox_a16_r6", evox16.sourceDir)
         assertEquals(Images.ID_EVOX_GARNET, evox16.imageId)
         assertTrue(PackageSets.ID_EVOX_A16 in PackageSets.TESTER_ONLY)
         assertNull(evox16.file("framework_patched_oneui95.jar"))
@@ -102,7 +103,7 @@ class PackageSetsTest {
         assertEquals(PackageSets.EVOX.omitted, evox16.omitted)
         // ColorOS 17 on One UI 8 (0.5.51, testers): the X9U IN files without the One UI 9.5 camera, plus One UI 8's.
         val cos16 = PackageSets.X9U_IN_1105_A16
-        assertEquals("out/overlays_x9u_in_1105_a16_r8", cos16.sourceDir)
+        assertEquals("out/overlays_x9u_in_1105_a16_r9", cos16.sourceDir)
         assertEquals(Images.ID_FIND_X9U_IN_1105, cos16.imageId)
         assertNull(cos16.file("framework_patched_oneui95.jar"))
         assertEquals(FileRole.GUARD_JAR, cos16.file("framework_patched_oneui8.jar")?.role)
@@ -123,7 +124,7 @@ class PackageSetsTest {
         // Not its cellbroadcast module (0.4.28): One UI's stays, as tethering does.
         val ifx = PackageSets.INFINITYX
         assertEquals(Images.ID_INFINITYX, ifx.imageId)
-        assertEquals("out/overlays_infinityx_r25", ifx.sourceDir)
+        assertEquals("out/overlays_infinityx_r26", ifx.sourceDir)
         // 0.4.55 (r4): telephony-common_patched.jar (the SMS centre) and samcam.tar (the S26 Ultra's camera).
         assertEquals(39, ifx.files.size) // r22: + SystemUI_glyph.apk; r19: + the One UI 9.5 camera variants
         // 0.4.33: the status bar's corner padding, as on the Pixel images.
@@ -143,7 +144,7 @@ class PackageSetsTest {
         val lineage = PackageSets.LINEAGE
         assertEquals("lineage", lineage.id)
         assertEquals(Images.ID_LINEAGE, lineage.imageId)
-        assertEquals("out/overlays_lineage_r21", lineage.sourceDir)
+        assertEquals("out/overlays_lineage_r22", lineage.sourceDir)
         assertEquals(42, lineage.files.size) // r11: + the One UI 9.5 camera variants; 0.5.14 r6: + samcam_a.tar, samcam_bar.tar; 0.5.07 r3: + libbootanimation_preapex_patched.so; 0.5.06 r2: + OneOSPixelDoze.apk (AOD)
         assertEquals(20, lineage.files.count { it.role == FileRole.APEX_PAYLOAD })
         assertEquals(listOf(PackageSets.TETHERING, PackageSets.CELLBROADCAST), lineage.omitted)
@@ -174,7 +175,7 @@ class PackageSetsTest {
         // framework.jar and the guest vold (r7), the native camera client (r10), the 15 common payloads and bt.
         val hyper = PackageSets.HYPER_F8U
         assertEquals(Images.ID_HYPEROS_LHASA, hyper.imageId)
-        assertEquals("out/overlays_hyperos_r33", hyper.sourceDir)
+        assertEquals("out/overlays_hyperos_r34", hyper.sourceDir)
         assertEquals(41, hyper.files.size) // r31: + the One UI 9.5 camera variants; 0.4.38: + libsurfaceflinger_patched.so; 0.4.59: + telephony, two cameras; 0.4.70: + xiaomi-opt-telephony_patched.jar
         assertEquals(listOf("socket_exec", "libaudiohal_aidl_patched.so", "MiWallpaper_patched.apk", "samcam.tar", "samcam_bar.tar"),
             hyper.files.filter { it.role == FileRole.GUEST_FIX }.map { it.name })
@@ -189,7 +190,7 @@ class PackageSetsTest {
         // the 18 payloads with the GmsCore one (presented, as on One UI 9.5).
         val hk = PackageSets.HYPER_HK
         assertEquals(Images.ID_HYPEROS_HONGKONG, hk.imageId)
-        assertEquals("out/overlays_hyperos_hk_r7", hk.sourceDir)
+        assertEquals("out/overlays_hyperos_hk_r8", hk.sourceDir)
         assertEquals(46, hk.files.size) // r5: + the One UI 9.5 camera variants
         assertEquals(18, hk.files.count { it.role == FileRole.APEX_PAYLOAD })
         assertEquals(listOf(PackageSets.TETHERING), hk.omitted)

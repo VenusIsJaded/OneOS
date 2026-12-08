@@ -179,7 +179,7 @@ perf_worker() {
         LAST_PERF_GP=$gp
         skin=$(timeout 3 "$BB" nsenter -t "$gp" -m -r -- /system/bin/sh /data/oneos_genv.sh /system/bin/dumpsys thermalservice 2>/dev/null |
           awk '/^Current temperatures from HAL:/{in_s=1;next} /^Current cooling devices/{in_s=0} in_s && /mType=3,/ && match($0,/mValue=[0-9.]+/){v=substr($0,RSTART+7,RLENGTH-7)+0; if(!seen||v>max){max=v;seen=1}} END{if(seen)print max}')
-        gpu_t=''; { IFS= read -r gpu_t < /sys/kernel/gpu/gpu_tmu; } 2>/dev/null || true
+        gpu_t=$(awk '{ gsub(/^[ \t]+|[ \t]+$/, "", $0); if ($0 ~ /^[0-9]+(\.[0-9]+)?$/) { v = $0 + 0; if (v < 1000) v *= 1000; printf "%.0f\n", v; exit } }' /sys/kernel/gpu/gpu_tmu 2>/dev/null)
         case "$gpu_t" in ''|*[!0-9]*) skin='';; esac
         if [ -z "$skin" ]; then
             # No new headroom without a valid temperature reading. Once active,

@@ -753,7 +753,7 @@ class SystemsFragment : Fragment() {
             // Always tappable: while another job runs, the tap says why (a greyed item gave no reason, 11-14).
             androidx.appcompat.widget.PopupMenu(ctx, anchor, android.view.Gravity.END).apply {
                 fun details() = menu.add(R.string.catalog_details).setOnMenuItemClickListener {
-                    AlertDialog.Builder(ctx).setTitle(image.displayName).setMessage(image.blurb + "\n\n" + image.variant.orEmpty() + "\n" + Units.bytes(image.gzBytes)).setPositiveButton(android.R.string.ok, null).show(); true
+                    AlertDialog.Builder(ctx).setTitle(image.displayName).setMessage(com.fahadali.oneos.ModelText.imageDescription(ctx, image) + "\n\n" + image.variant.orEmpty() + "\n" + Units.bytes(image.gzBytes)).setPositiveButton(android.R.string.ok, null).show(); true
                 }
                 if (features.isNotEmpty()) {
                     menu.add(R.string.system_features).setOnMenuItemClickListener {
@@ -921,7 +921,9 @@ class SystemsFragment : Fragment() {
     }
 
     private fun resizeVisibleCards(carousel: androidx.recyclerview.widget.RecyclerView) {
-        if (navigatingAway || carousel.width <= 0 || carousel.height <= 0) return
+        // 0.5.63 (A36, app language switched): posted from the layout listener, it can run after the fragment left
+        // its activity ("Fragment SystemsFragment not attached to a context" from resources in cardAspect).
+        if (!isAdded || navigatingAway || carousel.width <= 0 || carousel.height <= 0) return
         val manager = carousel.layoutManager as? androidx.recyclerview.widget.LinearLayoutManager ?: return
         val selected = snapHelper?.findSnapView(manager)?.let(manager::getPosition)
         val (width, height) = cardSize(carousel)

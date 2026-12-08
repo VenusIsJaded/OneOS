@@ -130,5 +130,17 @@
     "name": "ItsJustJoshDev",
     "description": "Nothing OS on the Galaxy S22 series.",
     "url": "https://github.com/ItsJustJoshDev"
+  },
+  {
+    "login": "reckaH2281",
+    "name": "reckaH2281",
+    "description": "The Russian translation of the app.",
+    "url": "https://t.me/reckaH2281"
+  },
+  {
+    "login": "Sunehildeep",
+    "name": "Sunehildeep",
+    "description": "HyperOS 4 Global on One UI 9.5 (Galaxy S26 Ultra): Privacy Display, its own PIN, fingerprint and face, call mic modes and AOD.",
+    "url": "https://github.com/Sunehildeep"
   }
 ]

@@ -103,6 +103,10 @@ def protected(dest: str, i: int, lines: list[str]) -> bool:
             return True
     if dest == '$FULLLOGS_STATE' and re.search(r'rm\s+-f[^\n]*\$FULLLOGS_STATE', ctx):
         return True
+    # rm -f "$VRRDATA" runs unconditionally before the long pipeline that writes it,
+    # further above than the window: the destination is still removed before the redirect.
+    if dest == '$VRRDATA' and re.search(r'rm\s+-f[^\n]*\$VRRDATA', '\n'.join(lines[:i])):
+        return True
     return False
 
 

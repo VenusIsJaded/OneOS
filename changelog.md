@@ -1285,3 +1285,40 @@ Galaxy A36, and Dolby's Auto profile gone on every phone.
 - **ColorOS**: the face unlock loop that heated some phones (S25 Ultra, A36) fixed.
 - **Update now** with a new system image not on the phone yet opens the download choices instead of showing the
   same screen again.
+
+New in 0.5.63: **smoother ColorOS on Snapdragon and Exynos Galaxies** (Energobro's PR #456; Snapdragon tuned on the Galaxy A36), Samsung's
+louder speaker in the other system on Snapdragon Galaxies, and **OneOS in Russian** throughout.
+- **ColorOS 17 on Snapdragon and Exynos Galaxies**: the PR's Exynos fixes (5G NR, audio, fingerprint, charging,
+  performance tuning); on every Galaxy Auto-select refresh rate (60-120 Hz) on Galaxy panels, O-Haptics, faster app
+  opening and scrolling (its system and UI apps compiled in full, GPU boosts sized for Adreno, tighter display
+  timings, no more 60/120 Hz flapping).
+- **Louder, fuller speaker** in the other system on Snapdragon Galaxies: Samsung's SoundBoosterPlus now runs there,
+  as in One UI.
+- **ColorOS 17, Nothing OS 5 and Evolution X on the Galaxy A24** held on One UI 8 (dvplay973's PR #461), untested.
+- **OriginOS 7 on the Exynos Galaxy S26 and S26+**, untested.
+- **Pixel 18**: no longer stops at the logo on phones with older vendor policies; Samsung Camera fixed on more
+  phones; side fingerprint enrolment no longer closes Settings.
+- **Samsung Camera on One UI 9.5 phones** such as the S26 Ultra works again in the other system.
+- **Faces and fingerprints** are kept per system: each one enrols its own.
+- **Galaxy A55**: a phone restart during the other system's first start fixed.
+- **Russian**: every screen of the app, the probe and the guest app translated (reckaH2281).
+
+New in 0.5.64: **HyperOS 4 Global on One UI 9.5** (Sunehildeep's PR #454, made on the Galaxy S26 Ultra), **ColorOS 17
+and Pixel 18 on every phone still on One UI 8/8.5**, and Bluetooth in One UI 9.5 on One UI 8 phones.
+- **HyperOS 4 Global on One UI 9.5 phones** (S26 Ultra): home screen and Recents, Privacy Display on Samsung's privacy
+  panel, its own PIN, fingerprint and face, gaze alert, call mic modes with a Quick Settings tile, VoIP sound output,
+  AOD brightness, wider back-gesture edges.
+- **ColorOS 17 and Pixel 18 on the Galaxy S23 FE, A25, A33, A53, A06, A07 5G and F55/E55** held on One UI 8/8.5, as on
+  the S22s, untested.
+- **One UI 9.5 on One UI 8 phones**: Bluetooth turns on again (S22s, S23 FE; beta 2 left it stuck at "turning on").
+- **Flashlight tile** no longer greyed out in Infinity-X, HyperOS, LineageOS and Evolution X on One UI 8.
+- **Galaxy Z Fold8 on One UI 9.5**: the inner screen turns the right way, SMS over IMS works.
+- **Pixel 18 and Evolution X**: fingerprint enrolment on ultrasonic and side-key Galaxies (S24 Ultra, A15, A16 4G);
+  no more SystemUI crashes and late sounds from voice wake-up on MediaTek phones; the A56 no longer drops to 60 Hz
+  between swipes; Settings search on One UI 8 phones fixed.
+- **ColorOS**: SystemUI no longer restarts at a double press of the power key on ultrasonic-fingerprint phones.
+- **LineageOS and Infinity-X on the Galaxy S23**: the touch delay is gone (debug logging of every touch).
+- **Fingerprint and face** in Evolution X and Nothing OS on the S22s.
+- **Mobile data** follows One UI's data SIM on two-SIM phones.
+- **Back to One UI** no longer restarts the phone after an audio restart in the other system.
+
