@@ -150,6 +150,10 @@ class Redactor(private val salt: ByteArray) {
         /** The longest run of digits right after a `.` (`48.1234` has 4). */
         val decimals: Int
 
+        /** The ASCII characters of the line, either case of a letter: a known value not starting with one cannot be in it. */
+        private var lo = 0L
+        private var hi = 0L
+
         init {
             var a = true
             var run = 0
@@ -162,6 +166,12 @@ class Redactor(private val salt: ByteArray) {
             for (i in s.indices) {
                 val c = s[i]
                 if (c.code >= 0x80) a = false
+                if (c.code < 0x80) {
+                    // Letters under one case: the mask answers "in either case".
+                    val code = if (c in 'A'..'Z') c.code + 32 else c.code
+                    val bit = if (code < 64) 1L shl code else 1L shl (code - 64)
+                    if (code < 64) lo = lo or bit else hi = hi or bit
+                }
                 if (c in '0'..'9') {
                     run++
                     if (run > longest) longest = run
@@ -188,6 +198,14 @@ class Redactor(private val salt: ByteArray) {
         val lower: String by lazy(LazyThreadSafetyMode.NONE) { s.lowercase(Locale.ROOT) }
 
         fun has(text: String) = s.contains(text)
+
+        /** Whether [c] is in an ASCII line (either case of a letter): a value starting with it may be there. */
+        fun mayStartWith(c: Char): Boolean {
+            if (!ascii) return true
+            val code = if (c in 'A'..'Z') c.code + 32 else c.code
+            if (code >= 0x80) return true
+            return if (code < 64) lo and (1L shl code) != 0L else hi and (1L shl (code - 64)) != 0L
+        }
 
         /** [text] right before a character [next] accepts (`+` before `1`-`9`). */
         fun hasBefore(text: String, next: (Char) -> Boolean): Boolean {
@@ -361,6 +379,7 @@ class Redactor(private val salt: ByteArray) {
         }
         for ((value, k) in sortedKnown()) {
             if (shape.s !== s) shape = Shape(s)
+            if (!shape.mayStartWith(if (k.ignoreCase) k.lowerSpelling[0] else value[0])) continue
             val present = when {
                 !k.ignoreCase -> s.contains(value)
                 shape.ascii && k.asciiSpelling -> shape.hasAnyCase(k.lowerSpelling)
