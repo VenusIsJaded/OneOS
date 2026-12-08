@@ -53,6 +53,12 @@ ls -la "$DIR/bin/socket_exec"
 sha256sum "$DIR/bin/socket_exec"
 
 "$CC" --target=aarch64-linux-android29 -static -O2 -Wall -Wextra \
+    -o "$DIR/bin/binderfs_add" "$DIR/binderfs_add.c"
+"$STRIP" "$DIR/bin/binderfs_add"
+ls -la "$DIR/bin/binderfs_add"
+sha256sum "$DIR/bin/binderfs_add"
+
+"$CC" --target=aarch64-linux-android29 -static -O2 -Wall -Wextra \
     -o "$DIR/../assets/oneos_essential_key" "$DIR/oneos_essential_key.c"
 "$STRIP" "$DIR/../assets/oneos_essential_key"
 ls -la "$DIR/../assets/oneos_essential_key"
