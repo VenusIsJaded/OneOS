@@ -398,6 +398,10 @@ object ProbeAudit {
                         separator()
                     }
                     c == '(' -> {
+                        // `name() { body; }` defines a function: the body runs as `name`, so it is
+                        // read as commands too (a function named after an allowed command used to
+                        // hide a write from the audit). The empty parens are read as a subshell.
+                        val definition = !expectCmd && name != null && args?.isEmpty() == true
                         i++
                         endCommand()
                         val st = save()
@@ -406,7 +410,8 @@ object ProbeAudit {
                         parseList(stopAtParen = true)
                         endCommand()
                         restore(st)
-                        expectCmd = false
+                        // After a definition the body follows (`{ ...; }`, `( ... )`, `if ...`).
+                        expectCmd = definition
                     }
                     c == '<' || c == '>' -> redirect()
                     c == '#' -> while (i < s.length && s[i] != '\n') i++

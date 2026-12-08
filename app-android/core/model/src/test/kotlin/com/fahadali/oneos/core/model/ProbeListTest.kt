@@ -189,6 +189,14 @@ class ProbeListTest {
     }
 
     @Test
+    fun auditRefusesFunctionDefinitions() {
+        // A function named after an allowed command used to hide its body from the scanner.
+        assertTrue(violations("cat() { rm -rf /data; }").isNotEmpty())
+        assertTrue(violations("cat () { rm -rf /data; }").isNotEmpty())
+        assertTrue(violations("cat() { rm -rf /data; }; cat /proc/cpuinfo").isNotEmpty())
+    }
+
+    @Test
     fun scannerFindsCommandsInLoopsConditionsAndSubstitutions() {
         val scan = ProbeAudit.scan(
             """
