@@ -59,6 +59,12 @@ ls -la "$DIR/bin/binderfs_add"
 sha256sum "$DIR/bin/binderfs_add"
 
 "$CC" --target=aarch64-linux-android29 -static -O2 -Wall -Wextra \
+    -o "$DIR/bin/property_broker" "$DIR/property_broker.c"
+"$STRIP" "$DIR/bin/property_broker"
+ls -la "$DIR/bin/property_broker"
+sha256sum "$DIR/bin/property_broker"
+
+"$CC" --target=aarch64-linux-android29 -static -O2 -Wall -Wextra \
     -o "$DIR/../assets/oneos_essential_key" "$DIR/oneos_essential_key.c"
 "$STRIP" "$DIR/../assets/oneos_essential_key"
 ls -la "$DIR/../assets/oneos_essential_key"
