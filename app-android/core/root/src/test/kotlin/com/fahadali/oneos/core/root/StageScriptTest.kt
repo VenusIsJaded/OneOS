@@ -415,6 +415,22 @@ class StageScriptTest {
         assertTrue(File(tmp, "lineage_backups/b").isDirectory)
     }
 
+    /**
+     * Copy-on-write staging: the stage's system.raw is a second link to the one
+     * verified image in oneos-images, and the image goes when the last stage does.
+     */
+    @Test
+    fun theImageIsLinkedFromTheCacheAndDroppedWithTheLastStage() = eachShell { fr ->
+        Stager(fr).prepare()
+        val raw = File(fr.stage, "system.raw")
+        assertTrue(raw.isFile)
+        val cache = File(fr.root, "data/local/tmp/oneos-images")
+        val cached = cache.listFiles()!!.single()
+        assertEquals(2, java.nio.file.Files.getAttribute(raw.toPath(), "unix:nlink"))
+        ok(fr.run(RootScript.Verb.REMOVE))
+        assertFalse("the image stayed with no stage: ${cached.name}", cached.exists())
+    }
+
     @Test
     fun keepFilesRecordsOnlyIdenticalStageFilesAndFinishStillChecksThem() = eachShell { fr ->
         val s = Stager(fr)

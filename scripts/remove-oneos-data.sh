@@ -126,11 +126,11 @@ now=$(boot_id)
 
 DIRS=""
 SKIPPED=""
-for d in "$TMPD/oneos" "$TMPD/lineage_stage" "$TMPD"/oneos.old-* "$TMPD"/oneos.trash-* "$TMPD"/lineage_stage.old-* "$TMPD"/lineage_stage.trash-* "$TMPD/oneos_logs"; do
+for d in "$TMPD/oneos" "$TMPD/lineage_stage" "$TMPD"/oneos.old-* "$TMPD"/oneos.trash-* "$TMPD"/lineage_stage.old-* "$TMPD"/lineage_stage.trash-* "$TMPD/oneos_logs" "$TMPD/oneos-images"; do
     [ -e "$d" ] || [ -L "$d" ] || continue
     n=${d##*/}
     case "$n" in
-        oneos|lineage_stage|oneos_logs) ;;
+        oneos|lineage_stage|oneos_logs|oneos-images) ;;
         *) old_name_ok "$n" || continue ;;
     esac
     if [ -L "$d" ] || [ ! -d "$d" ] || [ "$(stat -c %u "$d" 2>/dev/null)" != "$ROOT_UID" ]; then

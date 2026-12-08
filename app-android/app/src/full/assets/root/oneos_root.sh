@@ -129,6 +129,9 @@ LEGACY="$T/data/local/tmp/lineage_stage"
 # stage's before migrate_legacy renames it).
 SELF=$0
 DATA="$T/data"
+# One verified copy of each system image, hardlinked into every stage that uses it:
+# the guest mounts system.raw read-only, so a stage needs no copy of its own.
+IMG_CACHE="$DATA/local/tmp/oneos-images"
 PROC="$T/proc"
 SYSFS="$T/sys"
 ADB="$T/data/adb"
@@ -1646,10 +1649,45 @@ do_receive() {
     idle_or_refuse
     dst="$STAGE/$name"
     if [ -L "$dst" ] || { [ -e "$dst" ] && [ ! -f "$dst" ]; }; then to_attic "$name"; fi
-    if [ "$name" = system.raw ] && [ -f "$dst" ]; then
-        # The old image goes first, so two copies never need room.
-        rm -f "$dst" || die "could not remove the old system.raw"
-        say "@@INFO removed the old system.raw"
+    if [ "$name" = system.raw ]; then
+        # One verified image per SHA-256, shared by every stage: the guest mounts
+        # system.raw read-only, so a stage only links it (copy-on-write staging).
+        cached="$IMG_CACHE/$sum.raw"
+        if [ -f "$cached" ] && [ ! -L "$cached" ] && [ "$(stat -c '%u:%s' "$cached" 2>/dev/null)" = "$ROOT_UID:$bytes" ]; then
+            # The app is already sending the image and cannot stop: read the stream out, write nothing.
+            step "receive $name $bytes (already on the phone)"
+            cat > /dev/null || true
+            rm -f "$dst"
+            ln "$cached" "$dst" || die "could not link the image already on the phone"
+            own "$dst" "$mode" || die "could not put $name in place"
+            write_raw_id "$bytes" "$sum"
+            record_received "$sum" "$name"
+            say "@@OK receive $name"
+            return 0
+        fi
+        if [ -f "$dst" ]; then
+            # The old image goes first, so two copies never need room.
+            rm -f "$dst" || die "could not remove the old system.raw"
+            say "@@INFO removed the old system.raw"
+        fi
+        set -- $(stat -f -c '%a %S' "$STAGE" 2>/dev/null)
+        [ $# -eq 2 ] && ge "$(awk -v a="$1" -v s="$2" 'BEGIN { printf "%.0f", a * s }')" "$(awk -v b="$bytes" 'BEGIN { printf "%.0f", b + 1073741824 }')" ||
+            refuse "not enough free space for $name"
+        mkdir_mine "$IMG_CACHE" || die "could not make $IMG_CACHE"
+        cpart="$IMG_CACHE/$sum.raw.part.$$"
+        rm -f "$cpart"
+        step "receive $name $bytes"
+        head -c "$bytes" > "$cpart" || { rm -f "$cpart"; die "could not write $name"; }
+        got=$(stat -c %s "$cpart")
+        [ "$got" = "$bytes" ] || { rm -f "$cpart"; refuse "$name arrived with $got of $bytes bytes"; }
+        step "verify $name"
+        [ "$(sha "$cpart")" = "$sum" ] || { rm -f "$cpart"; refuse "$name does not match its SHA-256"; }
+        own "$cpart" "$mode" && mv -f "$cpart" "$cached" || die "could not put $name in place"
+        ln "$cached" "$dst" || die "could not link $name into the stage"
+        write_raw_id "$bytes" "$sum"
+        record_received "$sum" "$name"
+        say "@@OK receive $name"
+        return 0
     fi
     set -- $(stat -f -c '%a %S' "$STAGE" 2>/dev/null)
     [ $# -eq 2 ] && ge "$(awk -v a="$1" -v s="$2" 'BEGIN { printf "%.0f", a * s }')" "$(awk -v b="$bytes" 'BEGIN { printf "%.0f", b + 1073741824 }')" ||
@@ -1663,7 +1701,6 @@ do_receive() {
     step "verify $name"
     [ "$(sha "$part")" = "$sum" ] || { rm -f "$part"; refuse "$name does not match its SHA-256"; }
     own "$part" "$mode" && mv -f "$part" "$dst" || die "could not put $name in place"
-    [ "$name" = system.raw ] && write_raw_id "$bytes" "$sum"
     record_received "$sum" "$name"
     say "@@OK receive $name"
 }
@@ -2173,6 +2210,14 @@ purge_one() { # <name>, already old_name_ok
     step "delete ${TRASH#$T}"
     rm -rf "$TRASH" || true
     [ ! -e "$TRASH" ] || die "could not delete all of ${TRASH#$T}; it stays as ${TRASH##*/}"
+    # The shared image cache: an image no stage links to any more goes too (its
+    # link count is the cache entry plus one per stage using it).
+    if [ -d "$IMG_CACHE" ] && [ ! -L "$IMG_CACHE" ]; then
+        for f in "$IMG_CACHE"/*.raw; do
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            [ "$(stat -c %h "$f" 2>/dev/null || echo 0)" -gt 1 ] || rm -f "$f"
+        done
+    fi
     say "@@RESULT purged $asked $kb"
 }
 do_purge() {

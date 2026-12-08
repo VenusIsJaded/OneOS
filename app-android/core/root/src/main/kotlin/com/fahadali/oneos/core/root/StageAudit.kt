@@ -414,13 +414,15 @@ object StageAudit {
         "cat", "ls", "mkdir", "mv", "cp", "rm", "chown", "chmod", "sha256sum", "date", "getprop", "pm", "getevent", "du",
         "env", "unset", "export", "set", "read", "exit", "return", "shift", "true", "false", "break", "continue", "exec",
         "trap", "am", "od", "find", "sleep", "wait",
+        // copy-on-write staging: a stage links the one verified image in $IMG_CACHE.
+        "ln",
         // 0.5.17: tool-app off stops the one process whose program is that app's libtimer.so (tool_pids).
         "kill",
         // 0.5.57: guest-fp-clear clears gatekeeper's record of the guests' fingerprint user (GUEST_FP_SERVICE only).
         "service",
     )
 
-    private val WRITES = setOf("mkdir", "mv", "cp", "rm", "chown", "chmod")
+    private val WRITES = setOf("mkdir", "mv", "cp", "rm", "chown", "chmod", "ln")
 
     /** Never in the root code: the phone's user data, reboots, settings, wipes, mounts, props. */
     val FORBIDDEN_TEXT = listOf(
@@ -442,6 +444,15 @@ object StageAudit {
      * itself out of the app's cgroup.
      */
     private val EXCEPTION_VARS = setOf("OLD")
+
+    /**
+     * The shared image cache (copy-on-write staging): `$IMG_CACHE` is
+     * `$DATA/local/tmp/oneos-images`, written by do_receive (the verified image)
+     * and read by purge_one (an image no stage links to any more is deleted).
+     */
+    private const val RECEIVE_FUNCTION = "do_receive"
+    private const val IMG_CACHE_VALUE = "\"\$DATA/local/tmp/oneos-images\""
+    private val CACHE_VARS = setOf("IMG_CACHE", "cached", "cpart", "cf")
     private const val CGROUP = "/sys/fs/cgroup/cgroup.procs"
 
     /**
@@ -578,6 +589,7 @@ object StageAudit {
     private fun stagePath(arg: String, function: String?, loopVars: Set<String>): Boolean {
         val a = arg.removePrefix("\"")
         val v = Regex("""^\$\{?([A-Za-z_][A-Za-z0-9_]*|1)""").find(a)?.groupValues?.get(1) ?: return false
+        if (v in CACHE_VARS) return function == RECEIVE_FUNCTION || (v == "cf" && function == PURGE_FUNCTION)
         if (v in PURGE_VARS) return function == PURGE_FUNCTION
         if (v in RESTORE_VARS) return function == RESTORE_FUNCTION
         if (v in REMOVE_VARS) return function == REMOVE_FUNCTION
@@ -640,6 +652,7 @@ object StageAudit {
                 "GFP" -> p += "line ${a.line}: GFP=${a.value} (only the guest-fp-clear loop sets it)"
                 "ref" -> if (a.value != BRING_REF_VALUE) p += "line ${a.line}: ref=${a.value}"
                 "OLD_PARENT" -> if (a.value != "\"\$DATA/local/tmp\"") p += "line ${a.line}: OLD_PARENT=${a.value}"
+                "IMG_CACHE" -> if (a.value != IMG_CACHE_VALUE) p += "line ${a.line}: IMG_CACHE=${a.value}"
                 "OLDDIR" -> if (a.value != "\"\$OLD_PARENT/\$1\"" || a.function != PURGE_FUNCTION) p += "line ${a.line}: OLDDIR=${a.value}"
                 "RFROM" -> if (a.value != "\"\$OLD_PARENT/\$1\"" || a.function != RESTORE_FUNCTION) p += "line ${a.line}: RFROM=${a.value}"
                 // 0.5.19: an app's kernel tool (libtimer.so in its lib folder) loses its execute bits while the
