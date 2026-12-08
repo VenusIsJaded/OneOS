@@ -11177,14 +11177,16 @@ for d in "$M"/*; do
     [ -e "$d/skip_mount" ] && { echo "Modules: $id: skip_mount"; continue; }
     [ -d "$d/system" ] || { echo "Modules: $id: nothing to mount"; continue; }
     files=0 new=0 skipped=0
-    # Folders with .replace first, as a whole.
-    for r in $(cd "$d/system" && find . -name .replace -type f 2>/dev/null | sed 's|^\./||; s|/\.replace$||'); do
+    # Folders with .replace first, as a whole. Listed once: finding them again for
+    # every file of the module ran one find per file over the whole tree.
+    replaced=$(cd "$d/system" && find . -name .replace -type f 2>/dev/null | sed 's|^\./||; s|/\.replace$||')
+    for r in $replaced; do
         tg=$(target "$r") || { skipped=$((skipped + 1)); continue; }
         ensure_dir "$tg" && $BB mount --bind "$d/system/$r" "$tg" && $BB mount --make-rprivate "$tg" && record "$tg" && files=$((files + 1)) || skipped=$((skipped + 1))
     done
     for rel in $(cd "$d/system" && find . \( -type f -o -type l \) ! -name .replace 2>/dev/null | sed 's|^\./||'); do
         skip=0
-        for r in $(cd "$d/system" && find . -name .replace -type f 2>/dev/null | sed 's|^\./||; s|/\.replace$||'); do
+        for r in $replaced; do
             case "$rel" in "$r"/*) skip=1 ;; esac
         done
         [ $skip = 1 ] && continue
