@@ -337,3 +337,76 @@ guest's own system_server boot floor (~3–6 s of OneOS overhead), return
 from ~50 s/reboot to thaw time, setup from ~15 min to a few minutes of
 local work (downloads excluded), overlay rebuilds from full to
 one-jar-at-a-time.
+
+## Implementation status (2026-12-09, fork commits `5ac8fc0`..`f87fd19`)
+
+Done and device/test verified where noted:
+
+1. Native plan executor (`guest_root --plan`) + mount-plan adoption;
+   runtime patchers on `--copy-patch` with content-addressed staging
+   cache. A daemon-held template mount namespace was **not** built: with
+   in-process execution the mounts themselves are tens of ms, so the
+   template's remaining saving no longer justifies its invalidation risk.
+2. Property domain shipped (broker v2 in-process areas; prepare binds,
+   `guest_props` seeds/queues, guest_start serves; device-validated in a
+   private namespace). Binder domain wired opt-in
+   (`ONEOS_BINDER_DOMAIN=1`: private `binder2` + guest servicemanager);
+   the freeze/thaw return is **not** wired — see
+   `docs/guest-binder-domain.md`.
+3. Single-pass setup hashing (download/write-loop digests, fallback
+   re-read) and stat-identity stage checks (`stage.identity`, written by
+   `finish` after its full SHA check; launch still hashes). Root-side
+   `copy_file_range`/reflink and zstd images **not** done (image format
+   is a server-side artifact change).
+4. Runtime patchers now one native call each, cached by expected SHA;
+   settings/XML/heredoc generation still per-switch. Odrefresh overlaps
+   the service bring-up in the background (was: blocking zygote).
+5. `check_host_apex.sh` sampled verifier (`guest_root --sample-read`,
+   O_DIRECT windows; legacy full readback fallback).
+6. Non-zero-user relabels parallelised. The one-pass native metadata
+   walker **not** done (label-rule port needs device validation; the
+   blanket passes were deliberately not sentinel-skipped).
+7. `receive-many`: one root session for all set files. The resident
+   activator/keeper supervisor daemon **not** done (post-bootanim path;
+   a FIFO shell swap was judged too deadlock-prone to ship untested on a
+   guest boot). `guest_root`'s existing su daemon gained grant caching.
+8. Overlay build: rdump-once extraction, SHA cache, parallel jar/RRO
+   pool, in-process patcher host (default on), pure-Python dex verifier.
+   Dexlib2 instruction-level patcher conversion **not** done.
+9. Dynamic one-shot helpers (`zygote_exec` 891 KB -> 8 KB in temp
+   builds), `-Os -flto --strip-all`, 16 KiB page-size flags, grant
+   caching, BPF batch mode (call sites not converted: they are
+   conditional fallbacks worth ~10 ms), ptracer still external.
+   **Committed asset binaries are not rebuilt**: run
+   `switcher/native/build.sh` under pinned NDK 28.2 and commit the
+   rebuilt binaries before release (all shell callers probe + fall back).
+10. `:app` R8 full mode + shrinkResources, generated `SetPins` (no more
+    reflective pins), hand-written baseline profile, dexlib2 removed
+    from the APK (minimal DEX reader, validated against a real
+    dex-041 `services.jar` on-device). **Not build-verified here**: the
+    SESL9/oneui-design artifacts need the GitHub Packages token
+    (401 in the audit environment) — one credentialed
+    `:app:assembleProbeRelease` + smoke launch must confirm R8 keeps
+    and the packaged `baseline.prof` before a release ships it.
+11. Universal set lists in every APK (series split now only gates packed
+    files in test builds). Moving the 24 MB script pack out of the APK
+    **not** done: it needs release-side artifact generation for the
+    script pack (remote lists with real sources), which cannot be
+    fabricated from source alone. Range-parallel downloads **not** done
+    (single-connection image download remains).
+12. GMS snapshot copies batch through the native plan (reflink attempted;
+    f2fs here takes `copy_file_range`). Overlay `metacopy`/`xino` options
+    rejected: all prepare overlays are read-only without upperdirs, and
+    the options could not be validated in a mount-namespace harness on
+    this kernel. `dumpsys display` duplicate removed. `oneos_btaudio`
+    notification-driven registration: code path exists upstream-side;
+    not flipped here (needs per-phone verification).
+
+Pre-existing test failures on this machine, verified identical on a
+clean tree: `test-coloros-vrr-auto-config` (4F),
+`test-coloros-services-fod-wake-patch` (3F+4E),
+`test-coloros-vrr-auto-runtime-patch` wiring (2F),
+`test-guest-panel-fit` activator parse (1F, Termux sh strictness),
+`test-google-snapshot` hardlink EPERM in Termux tmp (1F),
+`test-guest-security` Rust harness offline (1F), `check-shell.py`
+apostrophe note in `oneos_switch.sh`.
