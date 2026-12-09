@@ -189,26 +189,21 @@ if [ -e /dev/__properties__/.oneos_domain ] && [ -x /system/xbin/oneos_prop_brok
     for _prop_f in /system/etc/selinux/plat_property_contexts /vendor/etc/selinux/vendor_property_contexts /product/etc/selinux/product_property_contexts /system_ext/etc/selinux/system_ext_property_contexts; do
         [ -f "$_prop_f" ] && _prop_ctx="$_prop_ctx $_prop_f"
     done
-    # The host property-service socket under its side name, bound in THIS
-    # namespace: prepare's bind (guest_prepare.sh) lives in its own mount
-    # namespace and never reaches here (only its placeholder file does,
-    # through the shared /dev tmpfs; connecting to that regular file gets
-    # ECONNREFUSED, which silently dropped every ctl.* forward below:
-    # host netd then never restarted, so the guest's ConnectivityService
-    # died on the already-claimed dnsresolver). Best effort: without it
-    # the broker serves the areas only, as before. Not `: >` for the
-    # placeholder: a redirection failure on the special builtin `:` exits
-    # mksh outright (guest_start died here once and zygote never launched);
-    # touch is external, and the placeholder normally already exists.
-    [ -e /dev/socket/.oneos_host_property_service ] || $BB touch /dev/socket/.oneos_host_property_service 2>/dev/null || true
-    $BB mount --bind /dev/socket/property_service /dev/socket/.oneos_host_property_service 2>/dev/null || true
+    # ctl.* forwards go to the host property socket through init's root
+    # (/proc/1/root/...): prepare's side-name bind lives in its own mount
+    # namespace and never reaches here, and re-binding it here did not
+    # take effect either (the broker saw only the placeholder regular
+    # file: ECONNREFUSED, every forward silently dropped). The proc path
+    # reaches the same socket inode with no bind at all (verified from a
+    # private namespace). Guest_start's own ctl.* uses host_ctl above;
+    # this forward serves guest processes' sets (lazy HAL starts).
     rm -f /dev/socket/.oneos_prop_broker.sock
     # shellcheck disable=SC2086
     if [ -x /system/bin/setsid ]; then
-        setsid /system/xbin/oneos_prop_broker --prop-broker /dev/socket/.oneos_prop_broker.sock /dev/__properties__ /dev/socket/.oneos_host_property_service $_prop_ctx \
+        setsid /system/xbin/oneos_prop_broker --prop-broker /dev/socket/.oneos_prop_broker.sock /dev/__properties__ /proc/1/root/dev/socket/property_service $_prop_ctx \
             </dev/null >>/data/oneos_prop_broker.log 2>&1 &
     else
-        /system/xbin/oneos_prop_broker --prop-broker /dev/socket/.oneos_prop_broker.sock /dev/__properties__ /dev/socket/.oneos_host_property_service $_prop_ctx \
+        /system/xbin/oneos_prop_broker --prop-broker /dev/socket/.oneos_prop_broker.sock /dev/__properties__ /proc/1/root/dev/socket/property_service $_prop_ctx \
             </dev/null >>/data/oneos_prop_broker.log 2>&1 &
     fi
     _prop_i=0
@@ -1861,8 +1856,23 @@ if [ -f /data/guest_audio.flag ]; then
             avx_seed true
             echo "[Pivoted Root] audio HAL extension found after wake (${n}00ms): vendor extension enabled for the guest"
         else
-            avx_seed false
-            echo "[Pivoted Root] no audio HAL vendor extension: ro.audio.ihaladaptervendorextension_enabled=false for the guest audioserver"
+            # Restart the extension HALs: the switch's HAL restart deregistered
+            # the extension and init refuses ctl.interface_start for it on
+            # this build (0x20, verified), so a fresh HAL process is the only
+            # way back to registration. The guest audioserver is not started
+            # yet and One UI's is stopped, so this costs nothing.
+            for hsv in vendor.secaudiohal-aidl vendor.audio-hal-aidl; do
+                case "$(getprop init.svc.$hsv)" in running|stopped) host_ctl restart "$hsv" ;; esac
+            done
+            n=0
+            while [ $n -lt 50 ] && ! service check android.media.audio.IHalAdapterVendorExtension/default 2>/dev/null | grep -q ": found"; do n=$((n + 1)); sleep 0.2; done
+            if service check android.media.audio.IHalAdapterVendorExtension/default 2>/dev/null | grep -q ": found"; then
+                avx_seed true
+                echo "[Pivoted Root] audio HAL extension found after HAL restart (${n}00ms): vendor extension enabled for the guest"
+            else
+                avx_seed false
+                echo "[Pivoted Root] no audio HAL vendor extension even after HAL restart: ro.audio.ihaladaptervendorextension_enabled=false for the guest audioserver"
+            fi
         fi
     fi
     ([ -f /data/oneos_audio_rt ] && ulimit -r 99 2>/dev/null; exec /system/bin/audioserver) > /dev/null 2>&1 &
@@ -1873,7 +1883,7 @@ if [ -f /data/guest_audio.flag ]; then
         owner() { dumpsys --pid media.audio_policy 2>/dev/null | tr -dc 0-9; }
         handover() {
             kill -9 $as 2>/dev/null; rm -f /data/guest_audio.flag
-            host_ctl start audioserver
+            $2 nsenter -t 1 -m /system/bin/setprop ctl.start audioserver
             echo "$(date +%T) $1; handed over to the host audioserver"
         }
         # The guest audioserver registers 1 to 3 s after the guest system_server
@@ -1932,7 +1942,7 @@ if [ -f /data/guest_audio.flag ]; then
         if [ "$(getprop ro.soc.manufacturer)" != QTI ] && [ -n "$(getprop init.svc.audio_parameter_parser_service)" ]; then
             vx_pid=$(dumpsys --pid android.media.audio.IHalAdapterVendorExtension/default 2>/dev/null | head -n 1 | tr -dc 0-9)
             if [ "$vx_pid" = "$as" ]; then
-                host_ctl restart audio_parameter_parser_service
+                $2 nsenter -t 1 -m /system/bin/setprop ctl.restart audio_parameter_parser_service
                 echo "$(date +%T) reclaimed IHalAdapterVendorExtension/default from guest audioserver $as via audio_parameter_parser_service"
             fi
         fi
@@ -2140,7 +2150,7 @@ if [ -f /data/guest_audio.flag ]; then
             ([ -f /data/oneos_audio_rt ] && ulimit -r 99 2>/dev/null; exec /system/bin/audioserver) > /dev/null 2>&1 & as=$!; miss=0; r=$((r + 1))
             echo "$(date +%T) guest audioserver $why, restarted as $as"
             ( n=0; while [ $n -lt 30 ] && [ "$(owner)" != "$as" ]; do sleep 2; n=$((n + 1)); done; unsusp; rechal ) &
-        done' sh "$AS_PID" </dev/null >> /data/audio_keeper.log 2>&1 &
+        done' sh "$AS_PID" "$BB" </dev/null >> /data/audio_keeper.log 2>&1 &
 fi
 
 # Voice calls (run 32): a call on SIM 2 connected with no audio either way

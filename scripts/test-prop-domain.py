@@ -36,7 +36,9 @@ class PropDomainWiring(unittest.TestCase):
 
     def test_start_binds_broker_socket_in_namespace_only(self):
         self.assertIn('--prop-broker /dev/socket/.oneos_prop_broker.sock /dev/__properties__', START)
-        self.assertIn('/dev/socket/.oneos_host_property_service', START)
+        # ctl.* forwards reach the host socket through init's root: the
+        # side-name bind (prepare's namespace) never arrived here.
+        self.assertIn('/proc/1/root/dev/socket/property_service', START)
         self.assertIn('mount --bind /dev/socket/.oneos_prop_broker.sock /dev/socket/property_service', START)
         # The bind comes from busybox mount (toybox tries a loop device for sockets).
         self.assertIn('$BB mount --bind /dev/socket/.oneos_prop_broker.sock', START)

@@ -111,6 +111,13 @@ for f in "$S"/diag_*/*; do
 done
 true'
 
+#: ANR traces the guest wrote (SIGQUIT and watchdog dumps land here as anr_*): the newest three.
+files logs.anr 60 anr '
+S=/data/local/tmp/oneos
+[ -e "$S" ] || [ -L "$S" ] || [ ! -d /data/local/tmp/lineage_stage ] || [ -L "$S" ] || S=/data/local/tmp/lineage_stage
+for f in $(ls -t "$S"/data/anr/anr_* 2>/dev/null | head -n 3); do [ -f "$f" ] && printf "%s\n" "$f"; done
+true'
+
 #: The session's log capture (oneos_logs, all buffers, 32 MB each): the files of the boot that only head/ still has,
 #: then the newest two (0.4.38: a crash loop wrote 480 MB and collecting all of it held Boot and Update for 20 minutes).
 #: They are printed before the middle-file search, so a slow search cannot omit the session's newest evidence.
