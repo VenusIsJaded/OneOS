@@ -163,6 +163,18 @@ echo "[Pivoted Root] Rootfs successfully activated as /"
 mkdir -p /data/local/tmp 2>/dev/null
 export TMPDIR=/data/local/tmp
 
+# init control (ctl.*) goes through init's own mount namespace: after
+# the pivot this namespace's property socket is the broker's, whose
+# forwards to the saved host socket proved unreliable here (every
+# ctl.stop below silently failed with ECONNREFUSED at the broker,
+# netd included, and the guest's ConnectivityService died on the
+# already-claimed dnsresolver). nsenter to init reaches the host
+# property service with this shell's credentials, as before the
+# domain. Plain setprop only if nsenter itself is unavailable.
+host_ctl() {
+    $BB nsenter -t 1 -m /system/bin/setprop "ctl.$1" "$2" 2>/dev/null || setprop "ctl.$1" "$2"
+}
+
 # OneOS: the private property domain's broker (rewrite 2), when
 # guest_prepare.sh bound the private areas (marker inside them). Started
 # before anything sets a property: its socket is bind-mounted over
@@ -453,7 +465,7 @@ fi
 if [ -s /data/oneos_host_sf_frozen ]; then
     FZ=$(cat /data/oneos_host_sf_frozen)
     rm -f /data/oneos_host_sf_frozen
-    setprop ctl.stop surfaceflinger
+    host_ctl stop surfaceflinger
     [ "$(cat /proc/$FZ/comm 2>/dev/null)" = surfaceflinger ] && kill -9 "$FZ" 2>/dev/null
     n=0
     while [ $n -lt 20 ] && [ -d "/proc/$FZ" ]; do n=$((n + 1)); sleep 0.1; done
@@ -494,13 +506,13 @@ echo "[Pivoted Root] Restarting the vendor display composer (${COMPOSER_SVC:-non
 # ONEOS_COMPOSER_RESTART=restart keeps ctl.restart.
 if [ -n "$COMPOSER_SVC" ]; then
     if [ "${ONEOS_COMPOSER_RESTART:-stopstart}" = restart ]; then
-        setprop ctl.restart "$COMPOSER_SVC"
+        host_ctl restart "$COMPOSER_SVC"
     else
-        setprop ctl.stop "$COMPOSER_SVC"
+        host_ctl stop "$COMPOSER_SVC"
         n=0
         while [ $n -lt 30 ] && [ "$(getprop init.svc.$COMPOSER_SVC)" != stopped ]; do n=$((n + 1)); sleep 0.1; done
         echo "[Pivoted Root] Composer stopped after $((n * 100)) ms ($(getprop init.svc.$COMPOSER_SVC)); started again without its onrestart"
-        setprop ctl.start "$COMPOSER_SVC"
+        host_ctl start "$COMPOSER_SVC"
     fi
 fi
 # With the gap splash, the black that is left is from here to the first boot
@@ -527,7 +539,7 @@ fi
 # HOST surfaceflinger back. Any surfaceflinger alive now is the host's (the
 # guest's is started below), so stop it before it owns the display and the
 # "SurfaceFlinger" service name. oneos_switch.sh keeps it stopped.
-setprop ctl.stop surfaceflinger
+host_ctl stop surfaceflinger
 n=0
 while [ $n -lt 20 ] && pidof surfaceflinger >/dev/null; do
     kill -9 $(pidof surfaceflinger) 2>/dev/null
@@ -1628,7 +1640,7 @@ if [ -f /data/guest_audio.flag ]; then
     if [ -n "$hpid" ] && [ "$hpid" = "$hprev" ]; then
         echo "[Pivoted Root] audio HAL survived the guest restart as pid $hpid; restarting it for a fresh primary output"
         for hsv in $(getprop | sed -n 's/^\[init\.svc\.\(vendor\.audio-hal[^]]*\)\]: \[running\]$/\1/p' | tr '\n' ' '); do
-            setprop ctl.restart "$hsv"
+            host_ctl restart "$hsv"
         done
         n=0
         while [ $n -lt 100 ]; do
@@ -1827,7 +1839,7 @@ if [ -f /data/guest_audio.flag ]; then
         owner() { dumpsys --pid media.audio_policy 2>/dev/null | tr -dc 0-9; }
         handover() {
             kill -9 $as 2>/dev/null; rm -f /data/guest_audio.flag
-            setprop ctl.start audioserver
+            host_ctl start audioserver
             echo "$(date +%T) $1; handed over to the host audioserver"
         }
         # The guest audioserver registers 1 to 3 s after the guest system_server
@@ -1886,7 +1898,7 @@ if [ -f /data/guest_audio.flag ]; then
         if [ "$(getprop ro.soc.manufacturer)" != QTI ] && [ -n "$(getprop init.svc.audio_parameter_parser_service)" ]; then
             vx_pid=$(dumpsys --pid android.media.audio.IHalAdapterVendorExtension/default 2>/dev/null | head -n 1 | tr -dc 0-9)
             if [ "$vx_pid" = "$as" ]; then
-                setprop ctl.restart audio_parameter_parser_service
+                host_ctl restart audio_parameter_parser_service
                 echo "$(date +%T) reclaimed IHalAdapterVendorExtension/default from guest audioserver $as via audio_parameter_parser_service"
             fi
         fi
@@ -2035,11 +2047,11 @@ if [ -f /data/guest_audio.flag ]; then
             # the running HAL services are stopped first (init runs no onrestart for a stopped service), then ours
             # is killed and the One UI one stopped; the HAL comes back below, before the new guest audioserver.
             hs=$(getprop | sed -n "s/^\[init\.svc\.\(vendor\.audio-hal[^]]*\)\]: \[running\]\$/\1/p" | tr "\n" " ")
-            for s in $hs; do setprop ctl.stop $s; done
+            for s in $hs; do host_ctl stop $s; done
             kill -9 $as 2>/dev/null
             ho=$(getprop init.svc.audioserver)
             case "$ho" in running|restarting)
-                setprop ctl.stop audioserver
+                host_ctl stop audioserver
                 echo "$(date +%T) One UI s audioserver was $ho in the session (init started it for the audio HAL): stopped" ;;
             esac
             now=$(date +%s); [ $((now - last)) -gt 120 ] && r=0; last=$now
@@ -2085,9 +2097,9 @@ if [ -f /data/guest_audio.flag ]; then
             # HyperOS c16c8f15: sound broke after a soft restart).
             # (hs: the HAL services that were running, stopped above before the kill)
             if [ -n "$hs" ]; then
-                for s in $hs; do setprop ctl.stop $s; done
+                for s in $hs; do host_ctl stop $s; done
                 sleep 1
-                for s in $hs; do setprop ctl.start $s; done
+                for s in $hs; do host_ctl start $s; done
                 sleep 1
                 echo "$(date +%T) audio HAL services restarted for the new audioserver: $hs"
             fi
@@ -2504,12 +2516,12 @@ echo "[Pivoted Root] App storage sweeper started..."
 # sockets are removed just below before the guest's launcher binds its own.
 echo "[Pivoted Root] Restarting the host netd for a fresh DNS resolver..."
 if [ "${ONEOS_NETD_RESTART:-stopstart}" = restart ]; then
-    setprop ctl.restart netd
+    host_ctl restart netd
 else
-    setprop ctl.stop netd
+    host_ctl stop netd
     n=0
     while [ $n -lt 30 ] && [ "$(getprop init.svc.netd)" != stopped ]; do n=$((n + 1)); sleep 0.1; done
-    setprop ctl.start netd
+    host_ctl start netd
 fi
 
 # Start GNSS restart, guest idmap2d, and guest artd concurrently with netd's
@@ -2517,7 +2529,7 @@ fi
 GNSS_RESTARTED=0
 if [ "${ONEOS_GUEST_GNSS_RESTART:-1}" != 0 ] && [ -n "$(getprop init.svc.gnss_service)" ]; then
     echo "[Pivoted Root] Restarting the vendor GNSS HAL (A-GPS callback for the guest)..."
-    setprop ctl.restart gnss_service
+    host_ctl restart gnss_service
     GNSS_RESTARTED=1
 fi
 
@@ -2664,7 +2676,7 @@ else
     fi
 fi
 
-case "$(getprop init.svc.zygote)" in running|restarting) setprop ctl.stop zygote 2>/dev/null || true; sleep 0.3 ;; esac
+case "$(getprop init.svc.zygote)" in running|restarting) host_ctl stop zygote 2>/dev/null || true; sleep 0.3 ;; esac
 echo "[Pivoted Root] Cleaning stale sockets..."
 rm -f /dev/socket/zygote /dev/socket/usap_pool_primary 2>/dev/null || true
 
