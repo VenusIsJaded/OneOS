@@ -817,28 +817,37 @@ class ColorOSServicesFodWakePatchTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mod.patch(bad_bio.getvalue(), mode="both")
 
-            # Verify check-dex if SDK dexdump is present: rejects synthetic mock DEX without full header
-            # and passes on the real compiled OneOSEdmStub.dex (which ships OneOSFpTouch/OneOSSehTouch).
+            # Verify check-dex: its pure-Python reader (now the default) rejects the
+            # synthetic mock DEX without full header and passes on the real compiled
+            # OneOSEdmStub.dex (which ships OneOSFpTouch/OneOSSehTouch); the legacy
+            # dexdump path behind --dexdump rejects the mock the same way.
+            chk_mock = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "check-dex.py"), str(out_p)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(chk_mock.returncode, 0, chk_mock.stdout + chk_mock.stderr)
+
             sdk = os.environ.get("ANDROID_HOME", "/opt/android-sdk")
             dexdumps = sorted(glob.glob(os.path.join(sdk, "build-tools", "*", "dexdump*")))
             if dexdumps:
-                chk_mock = subprocess.run(
-                    [sys.executable, str(ROOT / "scripts" / "check-dex.py"), str(out_p)],
+                chk_mock_dd = subprocess.run(
+                    [sys.executable, str(ROOT / "scripts" / "check-dex.py"), "--dexdump", str(out_p)],
                     capture_output=True,
                     text=True,
                 )
-                self.assertNotEqual(chk_mock.returncode, 0, chk_mock.stdout + chk_mock.stderr)
-                self.assertIn("dexdump failed", chk_mock.stderr)
+                self.assertNotEqual(chk_mock_dd.returncode, 0, chk_mock_dd.stdout + chk_mock_dd.stderr)
+                self.assertIn("dexdump failed", chk_mock_dd.stderr)
 
-                edm_jar = Path(td) / "edm_check.jar"
-                with zipfile.ZipFile(edm_jar, "w", compression=zipfile.ZIP_STORED) as zf:
-                    zf.write(ROOT / "switcher" / "assets" / "OneOSEdmStub.dex", "classes.dex")
-                chk_real = subprocess.run(
-                    [sys.executable, str(ROOT / "scripts" / "check-dex.py"), str(edm_jar)],
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(chk_real.returncode, 0, chk_real.stdout + chk_real.stderr)
+            edm_jar = Path(td) / "edm_check.jar"
+            with zipfile.ZipFile(edm_jar, "w", compression=zipfile.ZIP_STORED) as zf:
+                zf.write(ROOT / "switcher" / "assets" / "OneOSEdmStub.dex", "classes.dex")
+            chk_real = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "check-dex.py"), str(edm_jar)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(chk_real.returncode, 0, chk_real.stdout + chk_real.stderr)
 
 
     def test_malformed_30_byte_dex_cli_and_no_face_sleep_flag(self):

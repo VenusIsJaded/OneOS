@@ -22,9 +22,51 @@ TABLE="${CAMERA_TABLE:-$ROOT/switcher/patches/host_camera.txt}"
 [ -f "$TABLE" ] || { echo "$TABLE missing (scripts/aidl-table.py on One UI's framework.jar)" >&2; exit 1; }
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
+# Content-addressed final-jar cache (scripts/overlay-cache.py): keyed by the
+# framework.jar bytes, apktool, the camera table and every patcher that can
+# run below (conditional ones included -- over-approximating only ever
+# misses), plus the aux-filter switch. A hit skips decode+patch+build; the
+# not-needed outcome (no patcher changed anything) is never stored.
+FW_CACHE_DIR=${ONEOS_OVERLAY_CACHE:-$HOME/.cache/oneos-overlays}
+case "$FW_CACHE_DIR" in
+    off|0|"") FW_CACHE_DIR="" ;;
+esac
+FW_CACHE_KEY=""
+if [ -n "$FW_CACHE_DIR" ]; then
+    FW_CACHE_KEY=$(python3 -I "$ROOT/scripts/overlay-cache.py" key --name framework-camera --jar "$JAR" --apktool "$APKTOOL" --with-python \
+        --input "$TABLE" \
+        --input "$ROOT/switcher/patches/pixel_camera_abi.py" \
+        --input "$ROOT/switcher/patches/coloros_camera_client.py" \
+        --input "$ROOT/switcher/patches/guest_secims_members.py" \
+        --input "$ROOT/switcher/patches/guest_secims_ready.py" \
+        --input "$ROOT/switcher/patches/vivo_guards.py" \
+        --input "$ROOT/switcher/patches/camera_aux_id_filter.py" \
+        --input "$ROOT/switcher/patches/camera_public_ids.py" \
+        --input "$ROOT/switcher/patches/samsung_highspeed_surfaces.py" \
+        --input "$ROOT/switcher/patches/policy_metadata_init.py" \
+        --input "$ROOT/switcher/patches/oneui_no_privacy_display.py" \
+        --input "$ROOT/switcher/patches/oneui_engmode_undeclared.py" \
+        --input "$ROOT/scripts/dex-container-fix.py" \
+        --input "$ROOT/scripts/dex-split-move.py" \
+        --flag "no_aux_filter=${ONEOS_CAMERA_NO_AUX_FILTER:-0}" \
+        --flag "table=$(basename "$TABLE")" \
+        --manifest-out "$WORK/framework.manifest.json")
+    if python3 -I "$ROOT/scripts/overlay-cache.py" get --cache-dir "$FW_CACHE_DIR" --kind jar --key "$FW_CACHE_KEY" --dest "$OUT/framework_patched.jar" 2>/dev/null; then
+        chmod 644 "$OUT/framework_patched.jar"
+        if [ -f "$OUT/guards.txt" ]; then
+            sed -i '/ framework_patched\.jar$/d' "$OUT/guards.txt"
+            (cd "$OUT" && sha256sum framework_patched.jar) >> "$OUT/guards.txt"
+            echo "guards.txt: framework_patched.jar listed"
+        fi
+        echo "framework_patched.jar: restored from cache ($FW_CACHE_KEY; decode+patch+build skipped)"
+        exit 0
+    fi
+fi
 java -jar "$APKTOOL" d -q -f -r -o "$WORK/fw" "$JAR"
-# Files a patcher changes are newer than this (scripts/dex-split-move.py).
-sleep 1; touch "$WORK/decoded.mark"; sleep 1
+# Changed-files snapshot for dex-split-move (below): taken on the pristine
+# tree, diffed after the patchers into a manifest the split reads instead of
+# comparing file mtimes against a marker (the old sleep/touch).
+python3 -I "$ROOT/scripts/dex-split-move.py" snapshot "$WORK/fw" "$WORK/fw.snapshot"
 DIRS=$(python3 -I "$ROOT/switcher/patches/pixel_camera_abi.py" "$WORK/fw" "$TABLE")
 # ColorOS (extendGetComponentName) and HyperOS ("<package>&<activity>"): the
 # app's package name, not a component, for One UI's cameraserver
@@ -109,6 +151,7 @@ done
 # A dex the added OneOS classes push past 65536 method references (Android 18 preview: smali_classes4) gives
 # them up to a dex of their own after the last one, as make-overlays.sh does for services.jar; -f, so a dex
 # half-written by a failed build is never reused.
+python3 -I "$ROOT/scripts/dex-split-move.py" diff "$WORK/fw" "$WORK/fw.snapshot" "$WORK/fw.changed"
 OWN=
 TRIES=0
 until java -jar "$APKTOOL" b -f -q -o "$WORK/fw-rebuilt.jar" "$WORK/fw" 2> "$WORK/apktool.err"; do
@@ -127,7 +170,7 @@ until java -jar "$APKTOOL" b -f -q -o "$WORK/fw-rebuilt.jar" "$WORK/fw" 2> "$WOR
     # smali_classes3 and smali_classes4): the largest package no patcher touched goes instead.
     if [ -z "$(cd "$WORK/fw/$FULL" && find . -name 'OneOS*.smali')" ]; then
         mkdir -p "$WORK/fw/$OWN"
-        P=$(python3 -I "$ROOT/scripts/dex-split-move.py" "$WORK/fw" "$FULL" "$OWN" "$WORK/decoded.mark") || { cat "$WORK/apktool.err" >&2; exit 1; }
+        P=$(python3 -I "$ROOT/scripts/dex-split-move.py" "$WORK/fw" "$FULL" "$OWN" --manifest "$WORK/fw.changed") || { cat "$WORK/apktool.err" >&2; exit 1; }
         echo "framework.jar: $FULL is past 65536 method references, package $P moved to $OWN"
         continue
     fi
@@ -149,6 +192,9 @@ done
 python3 -I "$ROOT/scripts/dex-container-fix.py" "$JAR" "$WORK/fw-rebuilt.jar" "$OUT/framework_patched.jar" || exit 1
 chmod 644 "$OUT/framework_patched.jar"
 python3 -I "$ROOT/scripts/check-dex.py" "$OUT/framework_patched.jar"
+if [ -n "$FW_CACHE_KEY" ]; then
+    python3 -I "$ROOT/scripts/overlay-cache.py" put --cache-dir "$FW_CACHE_DIR" --kind jar --key "$FW_CACHE_KEY" --src "$OUT/framework_patched.jar" --manifest "$WORK/framework.manifest.json" 2>/dev/null || echo "framework_patched.jar: cache store failed (continuing uncached)" >&2
+fi
 if [ -f "$OUT/guards.txt" ]; then
     sed -i '/ framework_patched\.jar$/d' "$OUT/guards.txt"
     (cd "$OUT" && sha256sum framework_patched.jar) >> "$OUT/guards.txt"

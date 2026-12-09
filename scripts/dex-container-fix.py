@@ -13,10 +13,13 @@ When the rebuilt jar has more dex files than the original, every classes*.dex of
 replaced by the rebuilt jar's (all of them, stored). Either way, every class of <original.jar> must
 be in <patched.jar> afterwards, or this exits 1.
 
+Class descriptors are read with scripts/check-dex.py's pure-Python dex parser
+(one import, no dexdump fork per dex); the dexdump path remains as a fallback
+for a dex the pure parser cannot read but dexdump can.
+
 Usage: dex-container-fix.py <original.jar> <rebuilt.jar> <patched.jar>
-Needs dexdump from the SDK build-tools.
 """
-import glob
+import importlib.util
 import os
 import re
 import shutil
@@ -26,8 +29,11 @@ import tempfile
 import zipfile
 
 DEX = re.compile(r"classes\d*\.dex$")
-dexdump = sorted(glob.glob(os.path.join(os.environ.get("ANDROID_HOME", "/opt/android-sdk"),
-                                        "build-tools", "*", "dexdump")))[-1]
+
+_spec = importlib.util.spec_from_file_location(
+    "check_dex", os.path.join(os.path.dirname(os.path.abspath(__file__)), "check-dex.py"))
+check_dex = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(check_dex)
 
 
 def dex_names(jar):
@@ -35,7 +41,10 @@ def dex_names(jar):
         return sorted(n for n in z.namelist() if DEX.match(n))
 
 
-def classes(jar):
+def _classes_dexdump(jar):
+    import glob
+    dexdump = sorted(glob.glob(os.path.join(os.environ.get("ANDROID_HOME", "/opt/android-sdk"),
+                                            "build-tools", "*", "dexdump")))[-1]
     out = set()
     with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(jar) as z:
         for n in z.namelist():
@@ -44,6 +53,19 @@ def classes(jar):
             p = z.extract(n, tmp)
             text = subprocess.run([dexdump, p], capture_output=True).stdout.decode("utf-8", "replace")
             out.update(re.findall(r"^  Class descriptor  : '([^']+)'", text, re.M))
+    return out
+
+
+def classes(jar):
+    out = set()
+    with zipfile.ZipFile(jar) as z:
+        for n in z.namelist():
+            if not DEX.match(n):
+                continue
+            found, problems = check_dex.check_dex_bytes(z.read(n))
+            if problems:
+                return _classes_dexdump(jar)
+            out |= found
     return out
 
 

@@ -35,8 +35,6 @@ fi
 [ -n "$BT" ] && [ -d "$BT" ] && [ -n "$AJ" ] && [ -f "$AJ" ] || { echo "error: Android SDK build-tools or android.jar missing" >&2; exit 1; }
 echo "make-overlays toolchain: APKTOOL=$APKTOOL BT=$BT AJ=$AJ" >&2
 DEBUGFS=$(command -v debugfs || echo /usr/sbin/debugfs)
-# A file the image has (ColorOS's own jars are not in a Pixel image).
-in_image() { "$DEBUGFS" -R "stat $1" "$IMG" 2>&1 | grep -q '^Inode:'; }
 [ -f "$IMG" ] || { echo "usage: $0 <system.img> [outdir]" >&2; exit 2; }
 
 WORK=$(mktemp -d)
@@ -44,6 +42,93 @@ trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$OUT"
 # Absolute: the zip steps below run in their own directories.
 OUT=$(cd "$OUT" && pwd)
+
+# One extraction of the image tree, up front: every probe and dump below is a
+# local file test/copy against $WORK/img (121 debugfs opens of the image used
+# to do this one file at a time). debugfs rdump needs no privileges.
+mkdir -p "$WORK/img"
+"$DEBUGFS" -R "rdump / $WORK/img" "$IMG" 2>/dev/null || { echo "error: debugfs rdump of $IMG failed" >&2; exit 1; }
+[ -d "$WORK/img/system" ] || { echo "error: $IMG has no /system tree (debugfs rdump produced nothing usable)" >&2; exit 1; }
+# Absolute symlinks in the image (/system_ext -> /system/system_ext) point at
+# the host's / by construction; repoint the ones whose target the rdump
+# extracted at the extracted tree so local tests follow them as debugfs did.
+python3 -I - "$WORK/img" <<'PYEOF'
+import os, sys
+root = sys.argv[1]
+for dirpath, dirnames, filenames in os.walk(root):
+    for name in dirnames + filenames:
+        path = os.path.join(dirpath, name)
+        if not os.path.islink(path):
+            continue
+        target = os.readlink(path)
+        if target.startswith("/"):
+            local = root + target
+            if os.path.lexists(local):
+                os.unlink(path)
+                os.symlink(local, path)
+PYEOF
+IMGROOT="$WORK/img"
+# A file the image has (ColorOS's own jars are not in a Pixel image).
+in_image() { [ -e "$IMGROOT$1" ] || [ -L "$IMGROOT$1" ]; }
+# dump <in-image path> <dest>: copy the extracted file (absent in the image
+# leaves no dest file, as debugfs dump did).
+dump() {
+    if [ -e "$IMGROOT$1" ]; then
+        cp "$IMGROOT$1" "$2"
+    else
+        rm -f "$2"
+    fi
+}
+
+# Bounded job pool for the independent jar/RRO units below: at most
+# ONEOS_BUILD_JOBS (default nproc, capped at 8) run at once. A unit is a
+# `( trap - EXIT; ... ) &` subshell followed by `pool_note LABEL $!`;
+# pool_sync waits for the rest and fails the build if any unit failed.
+# Subshells set no variables here, so a unit reporting a flag back writes it
+# under $POOL_DIR. Units that reassign WORK to their own subdir under $WORK
+# keep using $WORK/... names without colliding with each other.
+ONEOS_BUILD_JOBS=${ONEOS_BUILD_JOBS:-}
+if [ -z "$ONEOS_BUILD_JOBS" ]; then
+    ONEOS_BUILD_JOBS=$(nproc 2>/dev/null || echo 4)
+fi
+case "$ONEOS_BUILD_JOBS" in
+    ''|*[!0-9]*) ONEOS_BUILD_JOBS=4 ;;
+esac
+[ "$ONEOS_BUILD_JOBS" -lt 1 ] && ONEOS_BUILD_JOBS=1
+[ "$ONEOS_BUILD_JOBS" -gt 8 ] && ONEOS_BUILD_JOBS=8
+POOL_DIR="$WORK/pool"
+mkdir -p "$POOL_DIR"
+POOL_JOBS=""
+POOL_FAIL=0
+pool_reap_one() {
+    set -- $POOL_JOBS
+    [ $# -gt 0 ] || return 0
+    _job=$1; shift; POOL_JOBS="$*"
+    if ! wait "${_job##*,}"; then
+        POOL_FAIL=1
+        echo "pool: ${_job%%,*} failed" >&2
+    fi
+}
+pool_maybe_wait() {
+    while :; do
+        set -- $POOL_JOBS
+        [ $# -lt "$ONEOS_BUILD_JOBS" ] && break
+        pool_reap_one
+    done
+}
+pool_note() {
+    POOL_JOBS="$POOL_JOBS $1,$2"
+    pool_maybe_wait
+}
+pool_sync() {
+    while [ -n "$POOL_JOBS" ]; do
+        pool_reap_one
+    done
+    if [ "$POOL_FAIL" = 1 ]; then
+        echo "make-overlays: a background unit failed (see above); not continuing" >&2
+        exit 1
+    fi
+}
 
 # vold: the guest's own vold registers "gvld" instead of "vold" (run 44). Up to
 # run 43 it took over "vold" and android.system.vold.IVold/default in the shared
@@ -78,13 +163,13 @@ OUT=$(cd "$OUT" && pwd)
 # "gvld" falls to service_contexts' catch-all default_android_service, which
 # only a permissive session may add and find.
 rm -f "$OUT/vold_patched" "$OUT/service.incremental_patched.so"
-"$DEBUGFS" -R "dump /system/bin/vold $WORK/vold" "$IMG" 2>/dev/null
-"$DEBUGFS" -R "dump /system/lib64/service.incremental.so $WORK/service.incremental.so" "$IMG" 2>/dev/null
-"$DEBUGFS" -R "dump /system/apex/com.google.android.crashrecovery.apex $WORK/crashrecovery-google.apex" "$IMG" 2>/dev/null
-"$DEBUGFS" -R "dump /system/apex/com.android.crashrecovery.apex $WORK/crashrecovery-aosp.apex" "$IMG" 2>/dev/null
-"$DEBUGFS" -R "dump /system/apex/com.google.android.crashrecovery_compressed.apex $WORK/crashrecovery-google-compressed.apex" "$IMG" 2>/dev/null
-"$DEBUGFS" -R "dump /system/apex/com.android.crashrecovery.capex $WORK/crashrecovery-aosp.capex" "$IMG" 2>/dev/null
-"$DEBUGFS" -R "dump /system/apex/com.google.android.crashrecovery.capex $WORK/crashrecovery-google.capex" "$IMG" 2>/dev/null
+dump "/system/bin/vold" "$WORK/vold"
+dump "/system/lib64/service.incremental.so" "$WORK/service.incremental.so"
+dump "/system/apex/com.google.android.crashrecovery.apex" "$WORK/crashrecovery-google.apex"
+dump "/system/apex/com.android.crashrecovery.apex" "$WORK/crashrecovery-aosp.apex"
+dump "/system/apex/com.google.android.crashrecovery_compressed.apex" "$WORK/crashrecovery-google-compressed.apex"
+dump "/system/apex/com.android.crashrecovery.capex" "$WORK/crashrecovery-aosp.capex"
+dump "/system/apex/com.google.android.crashrecovery.capex" "$WORK/crashrecovery-google.capex"
 python3 -I - "$WORK" "$OUT/vold_patched" "$OUT/service.incremental_patched.so" <<'PYEOF'
 import hashlib, os, sys
 work, vold_out, inc_out = sys.argv[1:4]
@@ -375,12 +460,77 @@ if [ -f "$OUT/vold_patched" ]; then
     VOLD_GVLD=1
 fi
 
+# --- services.jar patcher host + content-addressed cache (rewrite 8) ---
+# ONEOS_PATCH_HOST=1 (default): the ~40-patcher services chain below runs
+# through scripts/patch-host.py in one interpreter instead of ~40 python3
+# forks. The chain lines keep their legacy form: while PATCH_COLLECT=1 the
+# python3 function below records each invocation (patcher + args, in order)
+# into $PATCH_SPEC instead of running it, and flush_patchers runs the
+# recorded chain in order (fail closed at the first failing patcher).
+# Collection also happens with ONEOS_PATCH_HOST=0 when the overlay cache is
+# on (the host then runs each patcher as a subprocess), so the cache key is
+# computed from the exact chain that would run. Both off (ONEOS_PATCH_HOST=0
+# ONEOS_OVERLAY_CACHE=off) is the legacy immediate execution, unchanged.
+# Equivalence note: while collecting, patchers have not run yet when shell
+# code reads the tree -- the only such read in the window is the MMAC grep
+# below, and oneui_mmac_empty_signer.py is the only patcher in the chain
+# naming SELinuxMMAC or Policy$PolicyBuilder (its own targets), so the grep
+# answers the same on the decoded tree as on the patched one.
+ONEOS_PATCH_HOST=${ONEOS_PATCH_HOST:-1}
+PATCH_MODE=host
+[ "$ONEOS_PATCH_HOST" = 1 ] || PATCH_MODE=subprocess
+PATCH_COLLECT=0
+PATCH_SPEC="$WORK/services.chain"
+OVERLAY_CACHE_DIR=${ONEOS_OVERLAY_CACHE:-$HOME/.cache/oneos-overlays}
+case "$OVERLAY_CACHE_DIR" in
+    off|0|"") OVERLAY_CACHE_DIR="" ;;
+esac
+python3() {
+    if [ "$PATCH_COLLECT" = 1 ] && [ "${1:-}" = "-I" ] && [ -n "${2:-}" ]; then
+        case "$2" in
+            */switcher/patches/*.py)
+                printf '%s' "$2" >> "$PATCH_SPEC"
+                shift 2
+                for _pa in "$@"; do
+                    printf '\t%s' "$_pa" >> "$PATCH_SPEC"
+                done
+                printf '\n' >> "$PATCH_SPEC"
+                return 0
+                ;;
+        esac
+    fi
+    command python3 "$@"
+}
+flush_patchers() {
+    PATCH_COLLECT=0
+    [ -s "$PATCH_SPEC" ] || { : > "$PATCH_SPEC"; return 0; }
+    _flush_out=$(command python3 -I "$ROOT/scripts/patch-host.py" --spec "$PATCH_SPEC" --mode "$PATCH_MODE")
+    KEY_DIRS="$KEY_DIRS $_flush_out"
+    : > "$PATCH_SPEC"
+}
+
 # services.jar: LocalDisplayAdapter falls back to the active mode when
 # SurfaceFlinger has no desired mode specs (see patches/display_mode_specs.py).
-"$DEBUGFS" -R "dump /system/framework/services.jar $WORK/services.jar" "$IMG" 2>/dev/null
-java -jar "$APKTOOL" d -q -f -r -o "$WORK/services" "$WORK/services.jar"
-# Files a patcher changes are newer than this (scripts/dex-split-move.py, below).
-sleep 1; touch "$WORK/services.decoded"; sleep 1
+dump "/system/framework/services.jar" "$WORK/services.jar"
+# Decoded-tree cache (scripts/overlay-cache.py): decoding is a pure function
+# of (jar bytes, apktool jar), so a hit restores the tree instead of running
+# apktool's smali parse again.
+SVC_DECODED_KEY=""
+if [ -n "$OVERLAY_CACHE_DIR" ]; then
+    SVC_DECODED_KEY=$(python3 -I "$ROOT/scripts/overlay-cache.py" key --name services-decoded --jar "$WORK/services.jar" --apktool "$APKTOOL" --manifest-out "$WORK/services-decoded.manifest.json")
+fi
+if [ -n "$SVC_DECODED_KEY" ] && python3 -I "$ROOT/scripts/overlay-cache.py" get-tree --cache-dir "$OVERLAY_CACHE_DIR" --key "$SVC_DECODED_KEY" --dest-dir "$WORK/services" 2>/dev/null; then
+    echo "services.jar: decoded tree restored from cache"
+else
+    java -jar "$APKTOOL" d -q -f -r -o "$WORK/services" "$WORK/services.jar"
+    if [ -n "$SVC_DECODED_KEY" ]; then
+        python3 -I "$ROOT/scripts/overlay-cache.py" put-tree --cache-dir "$OVERLAY_CACHE_DIR" --key "$SVC_DECODED_KEY" --src-dir "$WORK/services" --manifest "$WORK/services-decoded.manifest.json" 2>/dev/null || echo "services.jar: decoded cache store failed (continuing uncached)" >&2
+    fi
+fi
+# Changed-files snapshot for dex-split-move (below): taken on the pristine
+# tree, diffed after the patcher chain into a manifest the split reads
+# instead of comparing file mtimes against a marker (the old sleep/touch).
+python3 -I "$ROOT/scripts/dex-split-move.py" snapshot "$WORK/services" "$WORK/services.snapshot"
 SMALI=$(grep -rl "Desired display mode specs from SurfaceFlinger are null" "$WORK/services" | head -1)
 [ -n "$SMALI" ] || { echo "LocalDisplayAdapter not found in services.jar" >&2; exit 1; }
 # Google's own SurfaceFlinger returns the specs, so the fallback is for ColorOS; the Android 18 preview GSI writes
@@ -393,6 +543,10 @@ fi
 DISPLAY_DIR="$(basename "$(dirname "$(dirname "$(dirname "$(dirname "$(dirname "$SMALI")")")")")")"
 # And never let the guest send user-key calls to the host's vold
 # (patches/guest_no_vold_keys.py).
+: > "$PATCH_SPEC"
+if [ "$ONEOS_PATCH_HOST" = 1 ] || [ -n "$OVERLAY_CACHE_DIR" ]; then
+    PATCH_COLLECT=1
+fi
 KEY_DIRS=$(python3 -I "$ROOT/switcher/patches/guest_no_vold_keys.py" "$WORK/services")
 # Skip the host vendor's APEX system services (patches/skip_host_apex_services.py).
 KEY_DIRS="$KEY_DIRS $(python3 -I "$ROOT/switcher/patches/skip_host_apex_services.py" "$WORK/services")"
@@ -407,7 +561,7 @@ KEY_DIRS="$KEY_DIRS $(python3 -I "$ROOT/switcher/patches/guest_storage_guards.py
 # for SDK 37 images, One UI 8.5 (Android 16, host_installd_a16.txt from the A07/A17/A15
 # probes; One UI 8.0's differs only in slot 33, createOatDir, which the proxy blocks
 # under 8.5's table, and lacks Samsung's 74-78) for SDK 36 ones.
-IMAGE_SDK=$("$DEBUGFS" -R "cat /system/build.prop" "$IMG" 2>/dev/null | sed -n 's/^ro.build.version.sdk=//p' | head -n 1)
+IMAGE_SDK=$(cat "$IMGROOT/system/build.prop" 2>/dev/null | sed -n 's/^ro.build.version.sdk=//p' | head -n 1)
 case "$IMAGE_SDK" in
     37) HOST_INSTALLD="$ROOT/switcher/patches/host_installd.txt" ;;
     36) HOST_INSTALLD="$ROOT/switcher/patches/host_installd_a16.txt" ;;
@@ -566,7 +720,7 @@ if in_image /system/system_ext/framework/miui-services.jar; then
     KEY_DIRS="$KEY_DIRS $(python3 -I "$ROOT/switcher/patches/hyperos_gesture_edge.py" "$WORK/services" "$ROOT/switcher/patches/OneOSGestureEdge.smali")" || exit 1
 fi
 # One UI images (set oneui95 r3): Privacy Display binder calls safe without a controller (CoreRune flags off).
-if "$DEBUGFS" -R "cat /system/build.prop" "$IMG" 2>/dev/null | grep -q '^ro.build.version.oneui='; then
+if cat "$IMGROOT/system/build.prop" 2>/dev/null | grep -q '^ro.build.version.oneui='; then
     KEY_DIRS="$KEY_DIRS $(python3 -I "$ROOT/switcher/patches/oneui_privacy_display_null_safe.py" "$WORK/services")" || exit 1
     KEY_DIRS="$KEY_DIRS $(python3 -I "$ROOT/switcher/patches/oneui_privacy_display_controller_always.py" "$WORK/services")" || exit 1
     # Set r6: VaultKeeperService unsupported when no ISehVaultKeeper HAL is registered (S23 family:
@@ -582,6 +736,27 @@ elif grep -qs 'ignore_mac_permissions_package' "$WORK"/services/smali*/com/andro
     # the Galaxy A07 with pixel18 r7, d5aa03bfda3782a8 and 508656e3c29b3e99).
     KEY_DIRS="$KEY_DIRS $(python3 -I "$ROOT/switcher/patches/oneui_mmac_empty_signer.py" "$WORK/services")" || exit 1
 fi
+PATCH_COLLECT=0
+# Final-jar cache: the key hashes the jar, apktool, exactly the patchers,
+# helpers and tables in the collected chain (in order), the display patcher,
+# the splice/container tools, the execution mode and the env switches that
+# shaped the chain. A hit skips the patcher chain, the apktool build, the
+# dex splice and the container fix (the stored jar already has all four).
+SVC_CACHE_KEY=""
+SVC_CACHE_HIT=0
+if [ -n "$OVERLAY_CACHE_DIR" ]; then
+    SVC_CACHE_KEY=$(python3 -I "$ROOT/scripts/overlay-cache.py" key-from-spec --name services --jar "$WORK/services.jar" --apktool "$APKTOOL" --spec "$PATCH_SPEC" --input "$ROOT/switcher/patches/display_mode_specs.py" --input "$ROOT/scripts/dex-container-fix.py" --input "$ROOT/scripts/dex-split-move.py" --input "$ROOT/scripts/patch-host.py" --flag "mode=$PATCH_MODE" --flag "fp_chain=${ONEOS_GUEST_FP_CHAIN:-0}" --flag "vold_gvld=$VOLD_GVLD" --flag "image_sdk=$IMAGE_SDK" --with-python --manifest-out "$WORK/services.manifest.json")
+    if python3 -I "$ROOT/scripts/overlay-cache.py" get --cache-dir "$OVERLAY_CACHE_DIR" --kind jar --key "$SVC_CACHE_KEY" --dest "$OUT/services_patched.jar" 2>/dev/null; then
+        SVC_CACHE_HIT=1
+        echo "services_patched.jar: restored from cache ($SVC_CACHE_KEY; patch+build skipped)"
+    fi
+fi
+if [ "$SVC_CACHE_HIT" = 1 ]; then
+    echo "services_patched.jar: cache hit (stored already spliced and container-fixed)"
+else
+    flush_patchers
+    python3 -I "$ROOT/scripts/dex-split-move.py" diff "$WORK/services" "$WORK/services.snapshot" "$WORK/services.changed"
+
 # A dex the added OneOS classes push past 65536 method references (the Pixel 9
 # Pro XL's classes2: 65568) gets them moved to a dex of their own after the
 # last one: one jar, one class loader, so they keep their package access.
@@ -608,7 +783,7 @@ until java -jar "$APKTOOL" b -f -q -o "$WORK/rebuilt.jar" "$WORK/services" 2> "$
     # smali_classes2's own classes too): the largest package no patcher touched goes instead.
     if [ -z "$(cd "$WORK/services/$FULL" && find . -name 'OneOS*.smali')" ]; then
         mkdir -p "$WORK/services/$OWN"
-        P=$(python3 -I "$ROOT/scripts/dex-split-move.py" "$WORK/services" "$FULL" "$OWN" "$WORK/services.decoded") || { cat "$WORK/apktool.err" >&2; exit 1; }
+        P=$(python3 -I "$ROOT/scripts/dex-split-move.py" "$WORK/services" "$FULL" "$OWN" --manifest "$WORK/services.changed") || { cat "$WORK/apktool.err" >&2; exit 1; }
         echo "services.jar: $FULL is past 65536 method references, package $P moved to $OWN"
         continue
     fi
@@ -628,12 +803,17 @@ for d in $(printf '%s\n' "$DISPLAY_DIR" $KEY_DIRS | sort -u); do
 done
 # A dex-container services.jar needs all rebuilt dex files; no class may go missing (scripts/dex-container-fix.py).
 python3 -I "$ROOT/scripts/dex-container-fix.py" "$WORK/services.jar" "$WORK/rebuilt.jar" "$OUT/services_patched.jar"
+    if [ -n "$SVC_CACHE_KEY" ]; then
+        python3 -I "$ROOT/scripts/overlay-cache.py" put --cache-dir "$OVERLAY_CACHE_DIR" --kind jar --key "$SVC_CACHE_KEY" --src "$OUT/services_patched.jar" --manifest "$WORK/services.manifest.json" 2>/dev/null || echo "services_patched.jar: cache store failed (continuing uncached)" >&2
+    fi
+fi
 
 # oplus-services.jar: waitForService -> checkService for OPPO-only services
 # (patches/oplus_wait_for_service.py). Every dex it touched is replaced.
+( trap - EXIT; WORK="$WORK/u-oplus"; mkdir -p "$WORK/u-oplus";
 # Only in ColorOS images; without it guest_prepare.sh needs no second guard jar.
 if in_image /system/framework/oplus-services.jar; then
-    "$DEBUGFS" -R "dump /system/framework/oplus-services.jar $WORK/oplus-services.jar" "$IMG" 2>/dev/null
+    dump "/system/framework/oplus-services.jar" "$WORK/oplus-services.jar"
     java -jar "$APKTOOL" d -q -f -r -o "$WORK/oplus" "$WORK/oplus-services.jar"
     DIRS=$(python3 -I "$ROOT/switcher/patches/oplus_wait_for_service.py" "$WORK/oplus")
     # QSPM wait in GameGpuControlPanel, ctl.start dumpenvironment and gettpinfo (patches/oplus_boot_hangs.py).
@@ -715,6 +895,9 @@ else
     rm -f "$OUT/oplus-services_patched.jar"
     echo "oplus-services.jar: not in the image, nothing to patch"
 fi
+printf '%s' "${OHAPTICS:-0}" > "$POOL_DIR/ohaptics"
+) &
+pool_note oplus-services $!
 
 # HyperOS: Xiaomi's miui-services.jar runs in the same system_server, with its
 # own recovery, factory reset, preinstall and vold paths (patches/miui_guards.py,
@@ -730,9 +913,10 @@ fi
 # AndroidKeyStoreMaintenance.onUserLskfRemoved calls on the shared keystore2.
 # Its IVold calls use StorageManagerService's own (the guest's gvld). An image
 # with vivo-services.jar starts only with this one bound (guest_prepare.sh).
+( trap - EXIT; WORK="$WORK/u-vivo"; mkdir -p "$WORK/u-vivo";
 rm -f "$OUT/vivo-services_patched.jar"
 if in_image /system/framework/vivo-services.jar; then
-    "$DEBUGFS" -R "dump /system/framework/vivo-services.jar $WORK/vivo-services.jar" "$IMG" 2>/dev/null
+    dump "/system/framework/vivo-services.jar" "$WORK/vivo-services.jar"
     java -jar "$APKTOOL" d -q -f -r -o "$WORK/vivo" "$WORK/vivo-services.jar"
     DIRS=$(python3 -I "$ROOT/switcher/patches/vivo_guards.py" vivo-services "$WORK/vivo")
     NEW=$(python3 -I "$ROOT/switcher/patches/guest_storage_guards.py" "$WORK/vivo")
@@ -758,14 +942,17 @@ if in_image /system/framework/vivo-services.jar; then
     done
     rm -rf "$WORK/vivo" "$WORK/vivo-rebuilt.jar" "$WORK/vdex" "$WORK/vivo-services.jar"
 fi
+) &
+pool_note vivo-services $!
 # vivo-telephony-common-platform-ex.jar (vivo OriginOS, MediaTek build), loaded
 # by telephony-common for the phone process's RIL: MtkRIL waits for MediaTek's
 # mtkradioex services before it connects to One UI's radio, and a Samsung vendor
 # has none (patches/vivo_telephony.py; seventh run: no SIM, no signal).
 rm -f "$OUT/vivo-telephony-common-platform-ex_patched.jar"
+( trap - EXIT; WORK="$WORK/u-vtx"; mkdir -p "$WORK/u-vtx";
 VTX_JAR=/system/framework/vivo-telephony-common-platform-ex.jar
 if in_image $VTX_JAR; then
-    "$DEBUGFS" -R "dump $VTX_JAR $WORK/vtx.jar" "$IMG" 2>/dev/null
+    dump "$VTX_JAR" "$WORK/vtx.jar"
     java -jar "$APKTOOL" d -q -f -r -o "$WORK/vtx" "$WORK/vtx.jar"
     DIRS=$(python3 -I "$ROOT/switcher/patches/vivo_telephony.py" "$WORK/vtx")
     java -jar "$APKTOOL" b -q -o "$WORK/vtx-rebuilt.jar" "$WORK/vtx"
@@ -779,14 +966,17 @@ if in_image $VTX_JAR; then
     done
     rm -rf "$WORK/vtx" "$WORK/vtx-rebuilt.jar" "$WORK/vdex" "$WORK/vtx.jar"
 fi
+) &
+pool_note vivo-telephony $!
 # framework-adapter.jar (vivo OriginOS, boot class path): About phone's processor
 # from the generic CPU nodes, not vivo's /sys/cpu_info (patches/vivo_guards.py
 # framework-adapter; seventh run: "Processor null GHz"). Its boot image part is
 # already given up with framework_patched.jar.
 rm -f "$OUT/framework-adapter_patched.jar"
+( trap - EXIT; WORK="$WORK/u-fa"; mkdir -p "$WORK/u-fa";
 FA_JAR=/system/framework/framework-adapter.jar
 if in_image /system/framework/vivo-services.jar && in_image $FA_JAR; then
-    "$DEBUGFS" -R "dump $FA_JAR $WORK/fa.jar" "$IMG" 2>/dev/null
+    dump "$FA_JAR" "$WORK/fa.jar"
     java -jar "$APKTOOL" d -q -f -r -o "$WORK/fa" "$WORK/fa.jar"
     DIRS=$(python3 -I "$ROOT/switcher/patches/vivo_guards.py" framework-adapter "$WORK/fa")
     java -jar "$APKTOOL" b -q -o "$WORK/fa-rebuilt.jar" "$WORK/fa"
@@ -800,11 +990,14 @@ if in_image /system/framework/vivo-services.jar && in_image $FA_JAR; then
     done
     rm -rf "$WORK/fa" "$WORK/fa-rebuilt.jar" "$WORK/vdex" "$WORK/fa.jar"
 fi
+) &
+pool_note framework-adapter $!
 
+( trap - EXIT; WORK="$WORK/u-miui"; mkdir -p "$WORK/u-miui";
 MIUI_JAR=/system/system_ext/framework/miui-services.jar
 PRO_JAR=/system/system_ext/framework/apprecovery.proinstaller.jar
 if in_image $MIUI_JAR; then
-    "$DEBUGFS" -R "dump $MIUI_JAR $WORK/miui-services.jar" "$IMG" 2>/dev/null
+    dump "$MIUI_JAR" "$WORK/miui-services.jar"
     java -jar "$APKTOOL" d -q -f -r -o "$WORK/miui" "$WORK/miui-services.jar"
     DIRS=$(python3 -I "$ROOT/switcher/patches/miui_guards.py" "$WORK/miui")
     NEW=$(python3 -I "$ROOT/switcher/patches/guest_storage_guards.py" "$WORK/miui")
@@ -839,7 +1032,7 @@ if in_image $MIUI_JAR; then
         echo "built $OUT/miui-services_patched.jar (replaced $DEX)"
     done
     in_image $PRO_JAR || { echo "ERROR: $MIUI_JAR without $PRO_JAR: another HyperOS layout, not guarded" >&2; exit 1; }
-    "$DEBUGFS" -R "dump $PRO_JAR $WORK/proinstaller.jar" "$IMG" 2>/dev/null
+    dump "$PRO_JAR" "$WORK/proinstaller.jar"
     java -jar "$APKTOOL" d -q -f -r -o "$WORK/pro" "$WORK/proinstaller.jar"
     DIRS=$(python3 -I "$ROOT/switcher/patches/miui_guards.py" --proinstaller "$WORK/pro")
     java -jar "$APKTOOL" b -q -o "$WORK/pro-rebuilt.jar" "$WORK/pro"
@@ -858,7 +1051,7 @@ if in_image $MIUI_JAR; then
     # ISupplicantXm.registerCallback).
     WIFI_JAR=/system/system_ext/framework/miui-wifi-service.jar
     in_image $WIFI_JAR || { echo "ERROR: $MIUI_JAR without $WIFI_JAR" >&2; exit 1; }
-    "$DEBUGFS" -R "dump $WIFI_JAR $WORK/miui-wifi-service.jar" "$IMG" 2>/dev/null
+    dump "$WIFI_JAR" "$WORK/miui-wifi-service.jar"
     java -jar "$APKTOOL" d -q -f -r -o "$WORK/mwifi" "$WORK/miui-wifi-service.jar"
     DIRS=$(python3 -I "$ROOT/switcher/patches/hyperos_hal_ext.py" --expect 5 "$WORK/mwifi" HalExtWifi)
     java -jar "$APKTOOL" b -q -o "$WORK/mwifi-rebuilt.jar" "$WORK/mwifi"
@@ -876,7 +1069,7 @@ if in_image $MIUI_JAR; then
     # run's phone process died on every service state poll).
     TEL_JAR=/system/system_ext/framework/miui-telephony-common.jar
     in_image $TEL_JAR || { echo "ERROR: $MIUI_JAR without $TEL_JAR" >&2; exit 1; }
-    "$DEBUGFS" -R "dump $TEL_JAR $WORK/miui-telephony-common.jar" "$IMG" 2>/dev/null
+    dump "$TEL_JAR" "$WORK/miui-telephony-common.jar"
     java -jar "$APKTOOL" d -q -f -r -o "$WORK/mtel" "$WORK/miui-telephony-common.jar"
     DIRS=$(python3 -I "$ROOT/switcher/patches/hyperos_telephony.py" "$WORK/mtel")
     java -jar "$APKTOOL" b -q -o "$WORK/mtel-rebuilt.jar" "$WORK/mtel"
@@ -893,7 +1086,7 @@ if in_image $MIUI_JAR; then
     # for Xiaomi's AIDL rild (patches/hyperos_hidl_radio.py; the MediaTek A phones had no SIM, 0.4.67).
     XOT_JAR=/system/system_ext/framework/xiaomi-opt-telephony.jar
     if in_image $XOT_JAR; then
-        "$DEBUGFS" -R "dump $XOT_JAR $WORK/xiaomi-opt-telephony.jar" "$IMG" 2>/dev/null
+        dump "$XOT_JAR" "$WORK/xiaomi-opt-telephony.jar"
         java -jar "$APKTOOL" d -q -f -r -o "$WORK/xot" "$WORK/xiaomi-opt-telephony.jar"
         DIRS=$(python3 -I "$ROOT/switcher/patches/hyperos_hidl_radio.py" "$WORK/xot")
         java -jar "$APKTOOL" b -q -o "$WORK/xot-rebuilt.jar" "$WORK/xot"
@@ -914,7 +1107,7 @@ if in_image $MIUI_JAR; then
     # a session stops it (patches/hyperos_audio_ext.py, sixth run: no sound).
     AH_LIB=/system/lib64/libaudiohal@aidl.so
     in_image $AH_LIB || { echo "ERROR: $MIUI_JAR without $AH_LIB" >&2; exit 1; }
-    "$DEBUGFS" -R "dump $AH_LIB $WORK/libaudiohal_aidl.so" "$IMG" 2>/dev/null
+    dump "$AH_LIB" "$WORK/libaudiohal_aidl.so"
     python3 -I "$ROOT/switcher/patches/hyperos_audio_ext.py" "$WORK/libaudiohal_aidl.so" "$OUT/libaudiohal_aidl_patched.so"
     rm -f "$WORK/libaudiohal_aidl.so"
     # libsurfaceflinger.so of HyperOS OS4.0.5.0.XFRMIXM Global (by sha256; any other build keeps the
@@ -925,7 +1118,7 @@ if in_image $MIUI_JAR; then
     # HyperOS's privacy for notifications and for a chosen app's window did nothing.
     SF_LIB=/system/system_ext/lib64/libsurfaceflinger.so
     if in_image $SF_LIB; then
-        "$DEBUGFS" -R "dump $SF_LIB $WORK/libsurfaceflinger.so" "$IMG" 2>/dev/null
+        dump "$SF_LIB" "$WORK/libsurfaceflinger.so"
         case "$(sha256sum "$WORK/libsurfaceflinger.so" | cut -d' ' -f1)" in
         795d4a96c32007a612fc62956fabd40fb2c279b4ddb83e625c122d633239c8ad)
             python3 -I "$ROOT/switcher/patches/hyperos_sf_group.py" "$WORK/libsurfaceflinger.so" "$WORK/libsurfaceflinger_group.so" || exit 1
@@ -945,7 +1138,7 @@ if in_image $MIUI_JAR; then
     in_image $FW_JAR || { echo "ERROR: $MIUI_JAR without $FW_JAR" >&2; exit 1; }
     # The camera transaction codes step further down builds on this jar (HYPEROS_FW).
     HYPEROS_FW=1
-    "$DEBUGFS" -R "dump $FW_JAR $WORK/framework.jar" "$IMG" 2>/dev/null
+    dump "$FW_JAR" "$WORK/framework.jar"
     java -jar "$APKTOOL" d -q -f -r -o "$WORK/fw" "$WORK/framework.jar"
     DIRS=$(python3 -I "$ROOT/switcher/patches/hyperos_framework.py" "$WORK/fw")
     # HyperOS's gaze alert on a Galaxy (S26 Ultra; docs/hyperos-privacy-display.md): "a privacy layer is on
@@ -974,7 +1167,7 @@ if in_image $MIUI_JAR; then
     # lockscreen crash-looped under the FOD glyph (S25 Ultra, 2026-11-15).
     MFW_JAR=/system/system_ext/framework/miui-framework.jar
     in_image $MFW_JAR || { echo "ERROR: $MIUI_JAR without $MFW_JAR" >&2; exit 1; }
-    "$DEBUGFS" -R "dump $MFW_JAR $WORK/miui-framework.jar" "$IMG" 2>/dev/null
+    dump "$MFW_JAR" "$WORK/miui-framework.jar"
     decode "$WORK/mfw" "$WORK/miui-framework.jar"
     DIRS=$(python3 -I "$ROOT/switcher/patches/hyperos_displayfeature_stub.py" "$WORK/mfw")
     # The gaze alert's "face enrolled" and "featured device" checks, for the Security app only and only in a
@@ -1009,13 +1202,17 @@ else
           "$OUT/libaudiohal_aidl_patched.so" "$OUT/miui-framework_patched.jar" "$OUT/OneOSCameraProcessingStub.apk"
     echo "miui-services.jar: not in the image, nothing to patch"
 fi
+printf '%s' "${HYPEROS_FW:-0}" > "$POOL_DIR/hyperos_fw"
+) &
+pool_note miui $!
 
 
 # product/framework/ims-ext-common.jar: QtiImsExtConnector retries a failed
 # bind every 60 s instead of every 500 ms (patches/qti_ims_ext_backoff.py).
+( trap - EXIT; WORK="$WORK/u-ims"; mkdir -p "$WORK/u-ims";
 # Not a guard jar: guest_prepare.sh binds it only when it is there.
 if in_image /system/product/framework/ims-ext-common.jar; then
-    "$DEBUGFS" -R "dump /system/product/framework/ims-ext-common.jar $WORK/ims-ext-common.jar" "$IMG" 2>/dev/null
+    dump "/system/product/framework/ims-ext-common.jar" "$WORK/ims-ext-common.jar"
     java -jar "$APKTOOL" d -q -f -r -o "$WORK/imsext" "$WORK/ims-ext-common.jar"
     DIRS=$(python3 -I "$ROOT/switcher/patches/qti_ims_ext_backoff.py" "$WORK/imsext")
     java -jar "$APKTOOL" b -q -o "$WORK/imsext-rebuilt.jar" "$WORK/imsext"
@@ -1031,6 +1228,8 @@ else
     rm -f "$OUT/ims-ext-common_patched.jar"
     echo "ims-ext-common.jar: not in the image, nothing to patch"
 fi
+) &
+pool_note ims-ext $!
 
 # Nothing OS loads its telephony extension in a class loader of its own holding
 # exactly one jar (telephony-common.jar's NtTelephonyFactory:
@@ -1049,6 +1248,7 @@ fi
 # to add a second path to that string in telephony-common.jar, which is on the
 # boot class path; this leaves it alone. The dex is copied, not rebuilt, so
 # nothing in either jar changes meaning. Only for an image that has both.
+( trap - EXIT; WORK="$WORK/u-nt"; mkdir -p "$WORK/u-nt";
 in_image_either() {
     for p in "/system_ext/framework/$1" "/system/system_ext/framework/$1"; do
         in_image "$p" && { echo "$p"; return 0; }
@@ -1077,12 +1277,12 @@ for j in extphonelib.jar qcrilhook.jar qti-telephony-common.jar \
 done
 rm -f "$OUT/nt-telephony-common_patched.jar"
 if [ -n "$NT_TC" ] && [ -n "$NT_ADD" ]; then
-    "$DEBUGFS" -R "dump $NT_TC $WORK/nt_base.jar" "$IMG" 2>/dev/null
+    dump "$NT_TC" "$WORK/nt_base.jar"
     NT_FILES=""
     mkdir -p "$WORK/ntadd"
     for p in $NT_ADD; do
         b=$(basename "$p")
-        "$DEBUGFS" -R "dump $p $WORK/ntadd/$b" "$IMG" 2>/dev/null
+        dump "$p" "$WORK/ntadd/$b"
         NT_FILES="$NT_FILES $WORK/ntadd/$b"
     done
     # shellcheck disable=SC2086
@@ -1121,6 +1321,8 @@ elif [ -n "$NT_TC" ]; then
 else
     echo "nt-telephony-common.jar: not in the image, nothing to merge"
 fi
+) &
+pool_note nt-telephony $!
 
 
 # oplus-telephony-common.jar (system_ext, not on the boot class path, so the
@@ -1129,8 +1331,9 @@ fi
 # polls only for opportunistic subscriptions, so both SIMs showed no bars
 # (patches/guest_signal_poll.py). ONEOS_GUEST_SIGNAL_POLL=0 on the phone keeps
 # ColorOS's jar (guest_prepare.sh).
+( trap - EXIT; WORK="$WORK/u-otc"; mkdir -p "$WORK/u-otc";
 if in_image /system/system_ext/framework/oplus-telephony-common.jar; then
-    "$DEBUGFS" -R "dump /system/system_ext/framework/oplus-telephony-common.jar $WORK/oplus-telephony-common.jar" "$IMG" 2>/dev/null
+    dump "/system/system_ext/framework/oplus-telephony-common.jar" "$WORK/oplus-telephony-common.jar"
     java -jar "$APKTOOL" d -q -f -r -o "$WORK/otc" "$WORK/oplus-telephony-common.jar"
     NEW=$(python3 -I "$ROOT/switcher/patches/guest_signal_poll.py" "$WORK/otc" "$ROOT/switcher/patches/OneOSSignalPoll.smali")
     java -jar "$APKTOOL" b -q -o "$WORK/otc-rebuilt.jar" "$WORK/otc"
@@ -1146,6 +1349,12 @@ else
     rm -f "$OUT/oplus-telephony-common_patched.jar"
     echo "oplus-telephony-common.jar: not in the image, nothing to patch"
 fi
+) &
+pool_note oplus-telephony $!
+
+pool_sync
+OHAPTICS=$(cat "$POOL_DIR/ohaptics" 2>/dev/null || echo 0)
+HYPEROS_FW=$(cat "$POOL_DIR/hyperos_fw" 2>/dev/null || echo 0)
 
 # Signal bars in any other AOSP-based guest (run 43, Pixel 17): the same missing
 # indication as ColorOS's run 34 (both SIMs at level 0 all session; Pixel's
@@ -1179,8 +1388,8 @@ if in_image /system/system_ext/framework/oplus-telephony-common.jar; then
 elif ! in_image "$INJ_TC" || ! in_image "$INJ_TS"; then
     INJ_WHY="no $INJ_TC or $INJ_TS in the image"
 else
-    "$DEBUGFS" -R "dump $INJ_TS $WORK/TeleService.apk" "$IMG" 2>/dev/null
-    "$DEBUGFS" -R "dump $INJ_TC $WORK/telephony-common.jar" "$IMG" 2>/dev/null
+    dump "$INJ_TS" "$WORK/TeleService.apk"
+    dump "$INJ_TC" "$WORK/telephony-common.jar"
     INJ_XML=$("$BT/aapt2" dump resources "$WORK/TeleService.apk" 2>/dev/null |
         grep -A1 ' xml/telephony_injection$' | sed -n 's/.*(file) \([^ ]*\) type=XML.*/\1/p' | head -1)
     if [ -z "$INJ_XML" ]; then
@@ -1197,7 +1406,7 @@ else
         for d in /system/product/overlay /system/overlay /system/system_ext/overlay; do
             in_image "$d" || continue
             rm -rf "$WORK/ovl" && mkdir -p "$WORK/ovl"
-            "$DEBUGFS" -R "rdump $d $WORK/ovl" "$IMG" 2>/dev/null || true
+            cp -r "$IMGROOT$d" "$WORK/ovl/" 2>/dev/null || true
             find "$WORK/ovl" -type f -name '*.apk' > "$WORK/ovl.txt"
             while read -r a; do
                 "$BT/aapt2" dump badging "$a" 2>/dev/null | grep -q "targetPackage='com.android.phone'" || continue
@@ -1254,6 +1463,7 @@ else
     for f in "$INJ_TC" "$INJ_TS"; do
         echo "$(sha256sum < "$WORK/$(basename "$f")" | cut -d' ' -f1) ${f#/}"
     done > "$OUT/oneos-telephony.sha256"
+    ( trap - EXIT;
     "$BT/aapt2" compile --dir "$INJ_RRO/res" -o "$WORK/inj_rro.zip"
     "$BT/aapt2" link -o "$WORK/inj_rro.apk" -I "$AJ" --manifest "$INJ_RRO/AndroidManifest.xml" \
         --min-sdk-version 35 --target-sdk-version 37 "$WORK/inj_rro.zip"
@@ -1272,6 +1482,8 @@ else
         --out "$OUT/OneOSPhoneInjection.apk" "$WORK/inj_rro-aligned.apk"
     rm -f "$OUT/OneOSPhoneInjection.apk.idsig"
     echo "built $OUT/oneos-telephony.jar, oneos-telephony.sha256 and OneOSPhoneInjection.apk (signal poll through TeleService's TelephonyComponentFactory injection)"
+    ) &
+    pool_note inj-rro $!
 fi
 rm -rf "$WORK/inj" "$WORK/TeleService.apk" "$WORK/telephony-common.jar"
 
@@ -1295,7 +1507,7 @@ rm -f "$OUT/framework_patched.jar" "$OUT/libcamera_client_patched.so" "$OUT/libc
 # phones: the host tables here are One UI 9's; One UI 8's camera numbering is not on the server yet).
 # The guest's camera then does not work; everything else is built as usual.
 # 0.5.22 first assumed a One UI image (One UI 9.5 S948BXXU6ZZKN) spoke the phone's ICameraService.
-IMAGE_ONEUI=$("$DEBUGFS" -R "cat /system/build.prop" "$IMG" 2>/dev/null | sed -n 's/^ro.build.version.oneui=//p' | head -n 1)
+IMAGE_ONEUI=$(cat "$IMGROOT/system/build.prop" 2>/dev/null | sed -n 's/^ro.build.version.oneui=//p' | head -n 1)
 # (It is not: One UI 9.5's ICameraService has injectSessionParamsN at 9, so every later code is
 # One UI 9.0's next method. A One UI image gets the bridge like any other.)
 # One UI 9.5's software floating features for guest_prepare.sh's merge (switcher/patches/oneui95_floating_add.txt).
@@ -1308,7 +1520,7 @@ if [ "${ONEOS_NO_CAMERA_ABI:-0}" = 1 ]; then
     echo "camera bridge: left out (ONEOS_NO_CAMERA_ABI=1)"
     rm -f "$WORK/framework-cam.jar"
 elif in_image /system/framework/framework.jar; then
-    [ -f "$WORK/framework-cam.jar" ] || "$DEBUGFS" -R "dump /system/framework/framework.jar $WORK/framework-cam.jar" "$IMG" 2>/dev/null
+    [ -f "$WORK/framework-cam.jar" ] || dump "/system/framework/framework.jar" "$WORK/framework-cam.jar"
     "$ROOT/scripts/patch-framework-camera.sh" "$WORK/framework-cam.jar" "$OUT"
     rm -f "$WORK/framework-cam.jar"
 fi
@@ -1317,8 +1529,8 @@ fi
 if [ "${ONEOS_NO_CAMERA_NATIVE:-0}" = 1 ]; then
     echo "camera bridge: native client libraries left out (ONEOS_NO_CAMERA_NATIVE=1)"
 elif [ "${ONEOS_NO_CAMERA_ABI:-0}" != 1 ] && in_image /system/lib64/libcamera_client.so && in_image /system/lib64/libcameracompatbilityinfo.so; then
-    "$DEBUGFS" -R "dump /system/lib64/libcamera_client.so $WORK/libcamera_client.so" "$IMG" 2>/dev/null
-    "$DEBUGFS" -R "dump /system/lib64/libcameracompatbilityinfo.so $WORK/libcameracompatbilityinfo.so" "$IMG" 2>/dev/null
+    dump "/system/lib64/libcamera_client.so" "$WORK/libcamera_client.so"
+    dump "/system/lib64/libcameracompatbilityinfo.so" "$WORK/libcameracompatbilityinfo.so"
     "$ROOT/scripts/patch-camera-native.sh" "$WORK/libcamera_client.so" "$WORK/libcameracompatbilityinfo.so" "$OUT"
     rm -f "$WORK/libcamera_client.so" "$WORK/libcameracompatbilityinfo.so"
 fi
@@ -1335,7 +1547,7 @@ fi
 # framework_patched.jar (that set's boot image is not used already).
 rm -f "$OUT/telephony-common_patched.jar"
 if [ -f "$OUT/framework_patched.jar" ] && in_image /system/framework/telephony-common.jar; then
-    "$DEBUGFS" -R "dump /system/framework/telephony-common.jar $WORK/telephony-common.jar" "$IMG" 2>/dev/null
+    dump "/system/framework/telephony-common.jar" "$WORK/telephony-common.jar"
     "$ROOT/scripts/patch-built-jar.sh" "$WORK/telephony-common.jar" "$ROOT/switcher/patches/guest_smsc_international.py" "$WORK/telephony-common_smsc.jar"
     "$ROOT/scripts/patch-built-jar.sh" "$WORK/telephony-common_smsc.jar" "$ROOT/switcher/patches/guest_sms_invalid_response.py" "$OUT/telephony-common_patched.jar"
     rm -f "$WORK/telephony-common.jar" "$WORK/telephony-common_smsc.jar"
@@ -1417,7 +1629,7 @@ fi
 # below: the Find N6 and Find X9 Ultra CN images share one binary; the Find X9
 # Ultra IN image (CPH2841IN) has the same code 0x5b0 later (0x471178, after
 # AIBinder_getExtension, before IQtiComposer3Client::fromBinder), same bytes.
-"$DEBUGFS" -R "dump /system/bin/surfaceflinger $WORK/surfaceflinger" "$IMG" 2>/dev/null
+dump "/system/bin/surfaceflinger" "$WORK/surfaceflinger"
 ONEOS_IMAGE_ONEUI="$IMAGE_ONEUI" python3 -I - "$WORK/surfaceflinger" "$OUT/surfaceflinger_patched" <<'PYEOF'
 import hashlib, os, sys
 src, dst = sys.argv[1], sys.argv[2]
@@ -1511,7 +1723,7 @@ PYEOF
 # scalar branch every other scalar type takes (entry 0x1ef, 0x4658c), as AOSP
 # does. Only the exact build below; the image's library otherwise.
 rm -f "$OUT/libsensorservice_patched.so"
-"$DEBUGFS" -R "dump /system/lib64/libsensorservice.so $WORK/libsensorservice.so" "$IMG" 2>/dev/null
+dump "/system/lib64/libsensorservice.so" "$WORK/libsensorservice.so"
 python3 -I - "$WORK/libsensorservice.so" "$OUT/libsensorservice_patched.so" <<'PYEOF'
 import hashlib, os, struct, sys
 src, dst = sys.argv[1], sys.argv[2]
@@ -1547,7 +1759,7 @@ rm -f "$WORK/libsensorservice.so"
 # 0x1ca28 becomes "b 0x1cec0", the loop's own "retries used up" exit (mov w0, #-0x70): the
 # same -112 result and state as after 21 tries, at once. guest_prepare.sh binds it.
 rm -f "$OUT/libcomposer_ext_patched.so"
-"$DEBUGFS" -R "dump /system/system_ext/lib64/libcomposer_ext.so $WORK/libcomposer_ext.so" "$IMG" 2>/dev/null
+dump "/system/system_ext/lib64/libcomposer_ext.so" "$WORK/libcomposer_ext.so"
 python3 -I - "$WORK/libcomposer_ext.so" "$OUT/libcomposer_ext_patched.so" <<'PYEOF'
 import hashlib, os, sys
 src, dst = sys.argv[1], sys.argv[2]
@@ -1574,7 +1786,7 @@ rm -f "$WORK/libcomposer_ext.so"
 # drew on the Fold's inner panel only, the cover black when started folded.
 for l in libbootanimation_preapex libbootanimation; do
     rm -f "$OUT/${l}_patched.so" "$WORK/$l.so"
-    "$DEBUGFS" -R "dump /system/lib64/$l.so $WORK/$l.so" "$IMG" 2>/dev/null
+    dump "/system/lib64/$l.so" "$WORK/$l.so"
     [ -s "$WORK/$l.so" ] || continue
     python3 -I "$ROOT/scripts/patch-bootanim-multidisplay.py" "$WORK/$l.so" "$OUT/${l}_patched.so" || rm -f "$OUT/${l}_patched.so"
 done
@@ -1586,9 +1798,10 @@ done
 # chooses 8x2 only for windows at least 800dp wide; guest_prepare.sh binds it in the guest's /oem/overlay. Built only if
 # the image's layout is still the 4x4 one it was written against.
 RRO="$ROOT/switcher/overlays/wallpapers_fold_grid"
-"$DEBUGFS" -R "dump /my_stock/priv-app/Wallpapers/Wallpapers.apk $WORK/Wallpapers.apk" "$IMG" 2>/dev/null
+dump "/my_stock/priv-app/Wallpapers/Wallpapers.apk" "$WORK/Wallpapers.apk"
 LAYOUT=$("$BT/aapt2" dump resources "$WORK/Wallpapers.apk" 2>/dev/null | grep -A1 ' layout/personal_card_fold_large_layout$' | sed -n 's/.*(file) \([^ ]*\) type=XML.*/\1/p')
 if [ -n "$LAYOUT" ] && "$BT/aapt2" dump xmltree --file "$LAYOUT" "$WORK/Wallpapers.apk" | grep -q 'columnCount(0x[0-9a-f]*)=4'; then
+    ( trap - EXIT;
     "$BT/aapt2" compile --dir "$RRO/res" -o "$WORK/rro.zip"
     "$BT/aapt2" link -o "$WORK/rro.apk" -I "$AJ" --manifest "$RRO/AndroidManifest.xml" \
         --min-sdk-version 35 --target-sdk-version 36 "$WORK/rro.zip"
@@ -1598,6 +1811,8 @@ if [ -n "$LAYOUT" ] && "$BT/aapt2" dump xmltree --file "$LAYOUT" "$WORK/Wallpape
         --out "$OUT/OneOSWallpapersFoldGrid.apk" "$WORK/rro-aligned.apk"
     rm -f "$OUT/OneOSWallpapersFoldGrid.apk.idsig"
     echo "built $OUT/OneOSWallpapersFoldGrid.apk (Wallpapers responsive fold grid)"
+    ) &
+    pool_note wallpapers-rro $!
 else
     rm -f "$OUT/OneOSWallpapersFoldGrid.apk"
     echo "Wallpapers.apk: fold card layout not as expected, grid overlay not built"
@@ -1615,33 +1830,34 @@ patch_apk_dex() {
         echo "$(basename "$1"): no $4, $5: not built"
         return 0
     fi
-    rm -rf "$WORK/pad"
-    java -jar "$APKTOOL" d -q -f -r -o "$WORK/pad" "$1"
-    if PAD_DIRS=$(python3 -I "$ROOT/switcher/patches/$3" "$WORK/pad") && [ -n "$PAD_DIRS" ]; then
+    # Unique per call: patch_apk_dex units run in the pool below.
+    PADW=$(mktemp -d "$WORK/pad.XXXXXX")
+    java -jar "$APKTOOL" d -q -f -r -o "$PADW/pad" "$1"
+    if PAD_DIRS=$(python3 -I "$ROOT/switcher/patches/$3" "$PADW/pad") && [ -n "$PAD_DIRS" ]; then
         # Rebuild the dex files the patcher changed only (one per line it printed);
         # the others are left out of the build, and each goes back in turn.
-        for d in "$WORK"/pad/smali*; do
+        for d in "$PADW"/pad/smali*; do
             echo "$PAD_DIRS" | grep -qx "$(basename "$d")" || rm -rf "$d"
         done
-        java -jar "$APKTOOL" b -q -o "$WORK/pad-rebuilt.apk" "$WORK/pad"
-        rm -rf "$WORK/pad-dex" "$WORK/pad-dex.jar" && mkdir -p "$WORK/pad-dex"
+        java -jar "$APKTOOL" b -q -o "$PADW/pad-rebuilt.apk" "$PADW/pad"
+        rm -rf "$PADW/pad-dex" "$PADW/pad-dex.jar" && mkdir -p "$PADW/pad-dex"
         PAD_IN="$1"; PAD_N=0; PAD_ALL=""
         for PAD_DIR in $PAD_DIRS; do
             PAD_DEX="$(echo "$PAD_DIR" | sed 's/^smali_//; s/^smali$/classes/').dex"
-            unzip -q -o "$WORK/pad-rebuilt.apk" "$PAD_DEX" -d "$WORK/pad-dex"
-            (cd "$WORK/pad-dex" && zip -q -0 "$WORK/pad-dex.jar" "$PAD_DEX")
+            unzip -q -o "$PADW/pad-rebuilt.apk" "$PAD_DEX" -d "$PADW/pad-dex"
+            (cd "$PADW/pad-dex" && zip -q -0 "$PADW/pad-dex.jar" "$PAD_DEX")
             PAD_N=$((PAD_N + 1))
-            python3 -I "$ROOT/scripts/apk-replace-dex.py" "$PAD_IN" "$PAD_DEX" "$WORK/pad-dex/$PAD_DEX" "$WORK/pad-step$PAD_N.apk"
-            PAD_IN="$WORK/pad-step$PAD_N.apk"; PAD_ALL="$PAD_ALL $PAD_DEX"
+            python3 -I "$ROOT/scripts/apk-replace-dex.py" "$PAD_IN" "$PAD_DEX" "$PADW/pad-dex/$PAD_DEX" "$PADW/pad-step$PAD_N.apk"
+            PAD_IN="$PADW/pad-step$PAD_N.apk"; PAD_ALL="$PAD_ALL $PAD_DEX"
         done
-        python3 -I "$ROOT/scripts/check-dex.py" "$WORK/pad-dex.jar"
+        python3 -I "$ROOT/scripts/check-dex.py" "$PADW/pad-dex.jar"
         mv -f "$PAD_IN" "$2"
-        rm -f "$WORK"/pad-step*.apk
+        rm -f "$PADW"/pad-step*.apk
         echo "built $2 ($5,$PAD_ALL)"
     else
         echo "$(basename "$1"): $5: not built (see above)"
     fi
-    rm -rf "$WORK/pad" "$WORK/pad-rebuilt.apk" "$WORK/pad-dex" "$WORK/pad-dex.jar"
+    rm -rf "$PADW"
 }
 
 # vivo's launcher stays a bar phone's (switcher/patches/vivo_launcher.py, with
@@ -1653,12 +1869,15 @@ patch_apk_dex() {
 # it was made from (BBKLauncher2_patched.apk.src_sha256) and a build it pins.
 rm -f "$OUT/BBKLauncher2_patched.apk" "$OUT/BBKLauncher2_patched.apk.src_sha256"
 if in_image /system/framework/vivo-services.jar && in_image /system/app/BBKLauncher2/BBKLauncher2.apk; then
-    "$DEBUGFS" -R "dump /system/app/BBKLauncher2/BBKLauncher2.apk $WORK/BBKLauncher2.apk" "$IMG" 2>/dev/null
+    ( trap - EXIT;
+    dump "/system/app/BBKLauncher2/BBKLauncher2.apk" "$WORK/BBKLauncher2.apk"
     patch_apk_dex "$WORK/BBKLauncher2.apk" "$OUT/BBKLauncher2_patched.apk" vivo_launcher.py \
         "ro.vivo.device.type" "its own device type kept"
     [ ! -f "$OUT/BBKLauncher2_patched.apk" ] ||
         sha256sum "$WORK/BBKLauncher2.apk" | cut -d' ' -f1 > "$OUT/BBKLauncher2_patched.apk.src_sha256"
     rm -f "$WORK/BBKLauncher2.apk"
+    ) &
+    pool_note bbk-launcher $!
 fi
 
 # HyperOS's wallpaper app on a one-panel phone (switcher/patches/
@@ -1672,10 +1891,13 @@ for p in /product/app/MiWallpaper/MiWallpaper.apk /system/product/app/MiWallpape
     in_image "$p" && { MIWP=$p; break; }
 done
 if [ -n "$MIWP" ]; then
-    "$DEBUGFS" -R "dump $MIWP $WORK/MiWallpaper.apk" "$IMG" 2>/dev/null
+    ( trap - EXIT;
+    dump "$MIWP" "$WORK/MiWallpaper.apk"
     patch_apk_dex "$WORK/MiWallpaper.apk" "$OUT/MiWallpaper_patched.apk" hyperos_miwallpaper_null.py \
         'Lcom/miui/miwallpaper/utils/WallpaperTypeUtils;' "wallpaper app starts with an unknown effect type"
     rm -f "$WORK/MiWallpaper.apk"
+    ) &
+    pool_note miwallpaper $!
 else
     echo "MiWallpaper.apk: not in the image, nothing to patch"
 fi
@@ -1687,12 +1909,15 @@ fi
 rm -f "$OUT/OplusGestureUI_patched.apk" "$OUT/OplusGestureUI_patched.apk.src_sha256"
 OGU=/system/system_ext/app/OplusGestureUI/OplusGestureUI.apk
 if in_image "$OGU"; then
-    "$DEBUGFS" -R "dump $OGU $WORK/OplusGestureUI.apk" "$IMG" 2>/dev/null
+    ( trap - EXIT;
+    dump "$OGU" "$WORK/OplusGestureUI.apk"
     patch_apk_dex "$WORK/OplusGestureUI.apk" "$OUT/OplusGestureUI_patched.apk" coloros_lift_wake.py \
         'Lcom/oplus/gesture/server/ScreenOffGestureService;' "raise to wake from a Galaxy's pick-up sensor"
     [ -f "$OUT/OplusGestureUI_patched.apk" ] &&
         sha256sum "$WORK/OplusGestureUI.apk" | cut -d' ' -f1 > "$OUT/OplusGestureUI_patched.apk.src_sha256"
     rm -f "$WORK/OplusGestureUI.apk"
+    ) &
+    pool_note oplus-gesture $!
 else
     echo "OplusGestureUI.apk: not in the image, nothing to patch"
 fi
@@ -1731,13 +1956,14 @@ sb_cfgs() {
 }
 rm -f "$OUT/OneOSPixelStatusBar.apk"
 if in_image "$SYSUI"; then
-    "$DEBUGFS" -R "dump $SYSUI $WORK/SystemUIGoogle.apk" "$IMG" 2>/dev/null
+    dump "$SYSUI" "$WORK/SystemUIGoogle.apk"
     "$BT/aapt2" dump resources "$WORK/SystemUIGoogle.apk" > "$WORK/sysui_res.txt" 2>/dev/null || true
     SB_MISSING=""
     for d in $SB_DIMENS; do
         grep -q " dimen/$d\$" "$WORK/sysui_res.txt" || SB_MISSING="$SB_MISSING $d"
     done
     SB_OVERLAYABLE=$("$BT/aapt2" dump overlayable "$WORK/SystemUIGoogle.apk" 2>/dev/null | head -n 3) || true
+    ( trap - EXIT;
     if [ -n "$SB_MISSING" ]; then
         echo "$(basename "$SYSUI"): no dimen$SB_MISSING, status bar overlay not built"
     elif [ -n "$SB_OVERLAYABLE" ]; then
@@ -1770,6 +1996,8 @@ if in_image "$SYSUI"; then
             echo "built $OUT/OneOSPixelStatusBar.apk (Pixel status bar insets: $(tr '\n' ' ' < "$WORK/sb_cfgs.txt"))"
         fi
     fi
+    ) &
+    pool_note pixel-statusbar $!
 else
     echo "SystemUIGoogle.apk (or an AOSP SystemUI.apk): not in the image, no status bar overlay"
 fi
@@ -1798,7 +2026,7 @@ QS_RRO="$ROOT/switcher/overlays/nothing_tablet_qs"
 QS_BOOLS="config_use_split_notification_shade config_use_large_screen_shade_header"
 rm -f "$OUT/OneOSTabletQs.apk" "$OUT/SystemUI_patched.apk"
 if [ -n "$QS_SYSUI" ]; then
-    "$DEBUGFS" -R "dump $QS_SYSUI $WORK/SystemUI.apk" "$IMG" 2>/dev/null
+    dump "$QS_SYSUI" "$WORK/SystemUI.apk"
     "$BT/aapt2" dump resources "$WORK/SystemUI.apk" > "$WORK/qs_res.txt" 2>/dev/null || true
     QS_MISSING=""
     for b in $QS_BOOLS; do
@@ -1814,6 +2042,7 @@ if [ -n "$QS_SYSUI" ]; then
         # scaled from the image's own, and the overlay enabled above Nothing's
         # own, with no effect. The panel draws at a density of its own
         # (SystemUI_patched.apk below).
+        ( trap - EXIT;
         "$BT/aapt2" compile --dir "$QS_RRO/res" -o "$WORK/qs.zip"
         "$BT/aapt2" link -o "$WORK/qs.apk" -I "$AJ" --manifest "$QS_RRO/AndroidManifest.xml" \
             --min-sdk-version 35 --target-sdk-version 36 --no-resource-deduping "$WORK/qs.zip"
@@ -1823,6 +2052,8 @@ if [ -n "$QS_SYSUI" ]; then
             --out "$OUT/OneOSTabletQs.apk" "$WORK/qs-aligned.apk"
         rm -f "$OUT/OneOSTabletQs.apk.idsig"
         echo "built $OUT/OneOSTabletQs.apk (split shade and large-screen header from sw600dp)"
+        ) &
+        pool_note qs-rro $!
     fi
     # Nothing's quick settings panel at the screen's own density on a panel of
     # sw600dp and up (switcher/patches/nothing_qs_density.py): it lays itself
@@ -1833,9 +2064,12 @@ if [ -n "$QS_SYSUI" ]; then
     # digests of an APK on a system partition, still reads the platform
     # certificate. Only for the build the patch was written for: the patcher
     # refuses any other body.
+    ( trap - EXIT;
     patch_apk_dex "$WORK/SystemUI.apk" "$OUT/SystemUI_patched.apk" nothing_qs_density.py \
         'Lcom/nothing/systemui/qs/workspace/workspace/CellLayoutKt;' \
         "quick settings at the screen's density from sw600dp"
+    ) &
+    pool_note systemui-density $!
 else
     echo "SystemUI.apk: not in the image, no tablet quick settings overlay"
 fi
@@ -1850,10 +2084,13 @@ for p in /system_ext/priv-app/NothingLauncher3/NothingLauncher3.apk /system/syst
 done
 rm -f "$OUT/NothingLauncher3_patched.apk"
 if [ -n "$LAUNCHER" ]; then
-    "$DEBUGFS" -R "dump $LAUNCHER $WORK/NothingLauncher3.apk" "$IMG" 2>/dev/null
+    ( trap - EXIT;
+    dump "$LAUNCHER" "$WORK/NothingLauncher3.apk"
     patch_apk_dex "$WORK/NothingLauncher3.apk" "$OUT/NothingLauncher3_patched.apk" nothing_launcher_drawer.py \
         'Lcom/nothing/launcher/allapps/smart/z;' "drawer category boxes per row from the width"
     rm -f "$WORK/NothingLauncher3.apk"
+    ) &
+    pool_note nothing-launcher $!
 else
     echo "NothingLauncher3.apk: not in the image, drawer left as it is"
 fi
@@ -1871,7 +2108,8 @@ for p in /system/system_ext/priv-app/SettingsGoogle/SettingsGoogle.apk /system_e
 done
 rm -f "$OUT/SettingsGoogle_patched.apk" "$OUT/SettingsGoogle_patched.apk.src_sha256"
 if [ -n "$SG_APK" ]; then
-    "$DEBUGFS" -R "dump $SG_APK $WORK/SettingsGoogle.apk" "$IMG" 2>/dev/null
+    ( trap - EXIT;
+    dump "$SG_APK" "$WORK/SettingsGoogle.apk"
     patch_apk_dex "$WORK/SettingsGoogle.apk" "$WORK/SettingsGoogle_face.apk" pixel_face_enroll_pct.py \
         'Lcom/google/android/settings/future/biometrics/faceenroll/SegmentedRingController;' "face enrolment progress"
     # Then side fingerprint enrolment (pixel_sfps_pause_enroll.py): on a Galaxy with a side sensor Google's screen
@@ -1895,6 +2133,8 @@ if [ -n "$SG_APK" ]; then
     [ ! -f "$OUT/SettingsGoogle_patched.apk" ] ||
         sha256sum "$WORK/SettingsGoogle.apk" | cut -d' ' -f1 > "$OUT/SettingsGoogle_patched.apk.src_sha256"
     rm -f "$WORK/SettingsGoogle.apk"
+    ) &
+    pool_note settingsgoogle $!
 else
     echo "SettingsGoogle.apk: not in the image, face enrolment left as it is"
 fi
@@ -1906,6 +2146,7 @@ NA_RRO="$ROOT/switcher/overlays/nothing_about"
 rm -f "$OUT/OneOSNtAbout.apk" "$OUT"/OneOSNtAbout?*.apk
 for p in /system_ext/priv-app/NothingSettings/NothingSettings.apk /system/system_ext/priv-app/NothingSettings/NothingSettings.apk; do
     in_image "$p" || continue
+    ( trap - EXIT;
     "$BT/aapt2" compile --dir "$NA_RRO/res" -o "$WORK/na.zip"
     # No --min-sdk-version: it would drop the -v4 of values-xxhdpi-v4, and the
     # pictures must match Nothing's drawable-xxhdpi-v4 exactly to win.
@@ -1945,6 +2186,8 @@ for p in /system_ext/priv-app/NothingSettings/NothingSettings.apk /system/system
         rm -f "$OUT/OneOSNtAbout$v.apk.idsig" "$WORK/np.apk" "$WORK/np-aligned.apk" "$WORK/nl.zip"
         echo "built $OUT/OneOSNtAbout$v.apk (Nothing About phone, $v)"
     done
+    ) &
+    pool_note nothing-about $!
     break
 done
 
@@ -1953,6 +2196,7 @@ done
 BR_RRO="$ROOT/switcher/overlays/samsung_brightness_range"
 rm -f "$OUT/OneOSBrightnessRange.apk" "$OUT/OneOSBrightnessRange34.apk"
 if in_image /system_ext/framework/nt-telephony-common.jar || in_image /system/system_ext/framework/nt-telephony-common.jar; then
+    ( trap - EXIT;
     "$BT/aapt2" compile --dir "$BR_RRO/res" -o "$WORK/br.zip"
     "$BT/aapt2" link -o "$WORK/br.apk" -I "$AJ" --manifest "$BR_RRO/AndroidManifest.xml" \
         --min-sdk-version 35 --target-sdk-version 36 --no-resource-deduping "$WORK/br.zip"
@@ -1973,6 +2217,8 @@ if in_image /system_ext/framework/nt-telephony-common.jar || in_image /system/sy
         --out "$OUT/OneOSBrightnessRange34.apk" "$WORK/br34-aligned.apk"
     rm -f "$OUT/OneOSBrightnessRange34.apk.idsig"
     echo "built $OUT/OneOSBrightnessRange34.apk (One UI's brightness range, brightnessMaximum 3.4)"
+    ) &
+    pool_note brightness-rro $!
 fi
 
 # Essential Space from a double press of power (switcher/overlays/
@@ -1980,6 +2226,7 @@ fi
 NE_RRO="$ROOT/switcher/overlays/nothing_essential_key"
 rm -f "$OUT/OneOSNtEssentialKey.apk"
 if in_image /product/overlayfs_origin/system/noth/priv-app/EssentialSpace/EssentialSpace.apk; then
+    ( trap - EXIT;
     "$BT/aapt2" compile --dir "$NE_RRO/res" -o "$WORK/ne.zip"
     "$BT/aapt2" link -o "$WORK/ne.apk" -I "$AJ" --manifest "$NE_RRO/AndroidManifest.xml" \
         --min-sdk-version 35 --target-sdk-version 36 --no-resource-deduping "$WORK/ne.zip"
@@ -1989,6 +2236,8 @@ if in_image /product/overlayfs_origin/system/noth/priv-app/EssentialSpace/Essent
         --out "$OUT/OneOSNtEssentialKey.apk" "$WORK/ne-aligned.apk"
     rm -f "$OUT/OneOSNtEssentialKey.apk.idsig"
     echo "built $OUT/OneOSNtEssentialKey.apk (Essential Space on a double press of power)"
+    ) &
+    pool_note essential-rro $!
 fi
 
 # Per-panel display cutout for the Z Fold (switcher/overlays/fold_display_cutout).
@@ -2005,7 +2254,8 @@ CO_ARRAYS="config_displayUniqueIdArray config_displayCutoutPathArray"
 CO_DIMENS="status_bar_height status_bar_height_default status_bar_height_portrait"
 rm -f "$OUT/OneOSFoldCutout.apk"
 if in_image /system/framework/framework-res.apk; then
-    "$DEBUGFS" -R "dump /system/framework/framework-res.apk $WORK/framework-res.apk" "$IMG" 2>/dev/null
+    ( trap - EXIT;
+    dump "/system/framework/framework-res.apk" "$WORK/framework-res.apk"
     "$BT/aapt2" dump resources "$WORK/framework-res.apk" > "$WORK/co_res.txt" 2>/dev/null || true
     CO_MISSING=""
     for a in $CO_ARRAYS; do
@@ -2051,9 +2301,13 @@ if in_image /system/framework/framework-res.apk; then
         rm -f "$OUT/OneOSFoldCutout.apk.idsig"
         echo "built $OUT/OneOSFoldCutout.apk (inner panel no cutout and 24dp status bar, $CO_NOTE and 54dp)"; rm -rf "$WORK/co_res"
     fi
+    ) &
+    pool_note fold-cutout $!
 else
     echo "framework-res.apk: not in the image, no fold cutout overlay"
 fi
+
+pool_sync
 
 # The guest's own APEX payloads, which guest_prepare.sh loop-mounts into the
 # container ($STAGE/<name>_payload.img). Extracting them on the phone picked up
@@ -2080,13 +2334,13 @@ EXTRA=""
 # One UI 9.5 (S948BXXU6ZZKN) brings modules One UI 9.0 does not have at all (telephonycore,
 # npumanager, webapp): the guest's derive_classpath found no fragment for them and the zygote
 # died preloading SystemServiceRegistry (NoClassDefFoundError, A36 first run 2026-11-18).
-if "$DEBUGFS" -R "cat /system/build.prop" "$IMG" 2>/dev/null | grep -q '^ro.build.version.oneui='; then
+if cat "$IMGROOT/system/build.prop" 2>/dev/null | grep -q '^ro.build.version.oneui='; then
     EXTRA="telephonycore npumanager webapp"
     echo "One UI image: also the image's $EXTRA (modules One UI 9.0 has none of)"
 fi
 # A preview image (the Android 18 Developer Preview: codename DEV): its statsd and uprobestats too (guest_prepare.sh
 # mounts them; One UI's statsd lacks the newer symbols its framework uses).
-if "$DEBUGFS" -R "cat /system/build.prop" "$IMG" 2>/dev/null | grep '^ro.build.version.codename=' | grep -qv '=REL$'; then
+if cat "$IMGROOT/system/build.prop" 2>/dev/null | grep '^ro.build.version.codename=' | grep -qv '=REL$'; then
     EXTRA="$EXTRA os.statsd uprobestats"
     echo "preview image: also the image's os.statsd uprobestats"
 fi
@@ -2101,7 +2355,7 @@ for name in art i18n runtime sdkext nfcservices tethering crashrecovery cellbroa
     # com.google.android.<name>.capex: Google's own GSI (the Android 18 preview).
     for f in com.android.$name.apex com.android.$name.capex com.google.android.$name.apex com.google.android.$name.capex \
              com.google.android.${name}_compressed.apex com.google.android.${name}_tplus_compressed.apex; do
-        "$DEBUGFS" -R "dump /system/apex/$f $WORK/m.capex" "$IMG" 2>/dev/null
+        dump "/system/apex/$f" "$WORK/m.capex"
         [ -s "$WORK/m.capex" ] || continue
         # Compressed (original_apex inside) or a plain APEX.
         if unzip -l "$WORK/m.capex" original_apex >/dev/null 2>&1; then
@@ -2151,8 +2405,12 @@ fi
 # inside and it is com.google.android.gms; deploy-phone.sh pushes it like the
 # other payloads.
 EXTRACT_EROFS=${EXTRACT_EROFS:-$ROOT/mysticgsi/tools/bin/Linux/x86_64/extract.erofs}
-GMSAPEX=$("$DEBUGFS" -R "ls -p /system/product/apex" "$IMG" 2>/dev/null |
-    awk -F/ '$6 ~ /^com\.google\.android\.gmssystem.*\.apex$/ { print $6; exit }')
+GMSAPEX=""
+for f in "$IMGROOT"/system/product/apex/com.google.android.gmssystem*.apex; do
+    [ -f "$f" ] || continue
+    GMSAPEX=$(basename "$f")
+    break
+done
 # Pixel's layout: its product PrebuiltGmsCore folder (app_chimera) waiting for
 # the APK; vivo OriginOS 17's: product priv-app/GmsCore with only GmsCore's m
 # folder (guest_prepare.sh presents the APK in whichever the image has). The
@@ -2171,7 +2429,7 @@ if [ -z "$GMSAPEX" ]; then
 else
     [ -x "$EXTRACT_EROFS" ] || { echo "payload gmssystem: $EXTRACT_EROFS missing, cannot check the payload" >&2; exit 1; }
     rm -f "$WORK/g.apex" "$WORK/g.capex"
-    "$DEBUGFS" -R "dump /system/product/apex/$GMSAPEX $WORK/g.capex" "$IMG" 2>/dev/null
+    dump "/system/product/apex/$GMSAPEX" "$WORK/g.capex"
     [ -s "$WORK/g.capex" ] || { echo "payload gmssystem: could not dump /system/product/apex/$GMSAPEX" >&2; exit 1; }
     # Compressed (original_apex inside) or a plain APEX, as above.
     if unzip -l "$WORK/g.capex" original_apex >/dev/null 2>&1; then
@@ -2239,7 +2497,7 @@ rm -f "$OUT/vivo-service-wifi_patched.jar" "$OUT/vivo-service-wifi-ex-impl_patch
 [ ! -f "$OUT/wifi_payload.img" ] || "$DEBUGFS" -R "dump /javalib/vivo-service-wifi.jar $WORK/vivo-service-wifi.jar" "$OUT/wifi_payload.img" 2>/dev/null
 VWI=/system/framework/vivo-service-wifi-ex-impl.jar
 if in_image $VWI; then
-    "$DEBUGFS" -R "dump $VWI $WORK/vivo-service-wifi-ex-impl.jar" "$IMG" 2>/dev/null
+    dump "$VWI" "$WORK/vivo-service-wifi-ex-impl.jar"
 fi
 for VW in vivo-service-wifi:wifi vivo-service-wifi-ex-impl:impl; do
     VWN=${VW%%:*}; VWM=${VW#*:}
@@ -2298,7 +2556,7 @@ rm -f "$WORK/framework-wifi.jar"
 for VL in libinputflinger libinputservice libandroid_servers; do
     rm -f "$OUT/${VL}_patched.so" "$WORK/$VL.so"
     in_image /system/framework/vivo-services.jar || continue
-    "$DEBUGFS" -R "dump /system/lib64/$VL.so $WORK/$VL.so" "$IMG" 2>/dev/null
+    dump "/system/lib64/$VL.so" "$WORK/$VL.so"
     [ -s "$WORK/$VL.so" ] || continue
     python3 -I - "$WORK/$VL.so" "$OUT/${VL}_patched.so" <<'PYEOF'
 import os, sys
@@ -2355,8 +2613,8 @@ fi
 # brightness on). Phone builds only (ro.vivo.device.type=phone in the image).
 rm -f "$OUT/vivo-framework_patched.jar"
 if in_image /system/framework/vivo-framework.jar &&
-   "$DEBUGFS" -R "cat /system/build.prop" "$IMG" 2>/dev/null | grep -qx 'ro.vivo.device.type=phone'; then
-    "$DEBUGFS" -R "dump /system/framework/vivo-framework.jar $WORK/vivo-framework.jar" "$IMG" 2>/dev/null
+   cat "$IMGROOT/system/build.prop" 2>/dev/null | grep -qx 'ro.vivo.device.type=phone'; then
+    dump "/system/framework/vivo-framework.jar" "$WORK/vivo-framework.jar"
     rm -rf "$WORK/vf" "$WORK/vf-rebuilt.jar"
     java -jar "$APKTOOL" d -q -f -r -o "$WORK/vf" "$WORK/vivo-framework.jar"
     DIRS=$(python3 -I "$ROOT/switcher/patches/vivo_brightness.py" "$WORK/vf")
@@ -2385,7 +2643,7 @@ fi
 # rebuilt. Nothing is written when the image has no such check.
 rm -f "$OUT/oplus-framework_patched.jar"
 if in_image /system/framework/oplus-framework.jar; then
-    "$DEBUGFS" -R "dump /system/framework/oplus-framework.jar $WORK/oplus-framework.jar" "$IMG" 2>/dev/null
+    dump "/system/framework/oplus-framework.jar" "$WORK/oplus-framework.jar"
     rm -rf "$WORK/of" "$WORK/of-rebuilt.jar"
     java -jar "$APKTOOL" d -q -f -r -o "$WORK/of" "$WORK/oplus-framework.jar"
     DIRS=$(python3 -I "$ROOT/switcher/patches/oplus_ims_provision.py" "$WORK/of")
@@ -2425,12 +2683,14 @@ if in_image /system/framework/vivo-services.jar && [ -r "$VCI" ]; then
     # read it off and never did). Names from the system binaries that use the store.
     : > "$WORK/vivo-native-features.txt"
     for d in /system/bin /system/bin/hw /system/lib64 /system/system_ext/bin /system/system_ext/lib64; do
-        for f in $("$DEBUGFS" -R "ls -p $d" "$IMG" 2>/dev/null | awk -F/ '$3 ~ /^1/ {print $6}'); do
-            "$DEBUGFS" -R "dump $d/$f $WORK/vnf" "$IMG" 2>/dev/null
+        [ -d "$IMGROOT$d" ] || continue
+        for fp in "$IMGROOT$d"/*; do
+            # Regular files only (the debugfs ls -p mode check skipped symlinks).
+            [ -f "$fp" ] && [ ! -L "$fp" ] || continue
             # A binary may use the store without naming a feature (no match is no
             # error: set -e ended the 11th CN set's build here).
-            if grep -aq "vendor.vivo.hardware.configstore" "$WORK/vnf" 2>/dev/null; then
-                strings -n 8 "$WORK/vnf" | { grep -E '^vivo\.[a-z0-9_.]+$' || :; } >> "$WORK/vivo-native-features.txt"
+            if grep -aq "vendor.vivo.hardware.configstore" "$fp" 2>/dev/null; then
+                strings -n 8 "$fp" | { grep -E '^vivo\.[a-z0-9_.]+$' || :; } >> "$WORK/vivo-native-features.txt"
             fi
         done
     done
