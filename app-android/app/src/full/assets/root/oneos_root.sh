@@ -1456,7 +1456,7 @@ check_files() { # <names>
             wn = split(list, a, " ")
             for (i = 1; i <= wn; i++) if (a[i] != "") { want[a[i]] = 1; wcnt++ }
         }
-        /\S/ {
+        NF {
             rows++
             if (NF != 2 || $1 !~ /^[0-9a-f]{64}$/ || !($2 in want) || ($2 in seen)) { bad = $2; exit }
             seen[$2] = 1
