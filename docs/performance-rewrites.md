@@ -338,7 +338,7 @@ from ~50 s/reboot to thaw time, setup from ~15 min to a few minutes of
 local work (downloads excluded), overlay rebuilds from full to
 one-jar-at-a-time.
 
-## Implementation status (2026-12-09, fork commits `5ac8fc0`..`f87fd19`)
+## Implementation status (2026-12-09, fork commits `5ac8fc0`..`460fb57`)
 
 Done and device/test verified where noted:
 
@@ -373,6 +373,17 @@ Done and device/test verified where noted:
 8. Overlay build: rdump-once extraction, SHA cache, parallel jar/RRO
    pool, in-process patcher host (default on), pure-Python dex verifier.
    Dexlib2 instruction-level patcher conversion **not** done.
+   Equivalence-verified on-device against the real Lineage image
+   (cold + warm-cache `make-overlays.sh` runs to completion): 26/42
+   `packages/lineage.sha256` pins match byte-exactly (every payload and
+   native-patched output); the jar/APK pins differ only at container
+   level (replaced-dex zip timestamps, APK signing key, aapt2/apktool
+   versions on this machine) with entry contents run-to-run stable, and
+   `services_patched.jar` differs by the intended
+   `guest_force_aidl_fingerprint` Lineage-shape fix below (the old
+   chain failed on this image). Two verifier bugs found by the run and
+   fixed: dex-041 headers/container tables, and `move-result` after
+   `invoke-polymorphic`/`invoke-custom`.
 9. Dynamic one-shot helpers (`zygote_exec` 891 KB -> 8 KB in temp
    builds), `-Os -flto --strip-all`, 16 KiB page-size flags, grant
    caching, BPF batch mode (call sites not converted: they are
@@ -383,11 +394,9 @@ Done and device/test verified where noted:
 10. `:app` R8 full mode + shrinkResources, generated `SetPins` (no more
     reflective pins), hand-written baseline profile, dexlib2 removed
     from the APK (minimal DEX reader, validated against a real
-    dex-041 `services.jar` on-device). **Not build-verified here**: the
-    SESL9/oneui-design artifacts need the GitHub Packages token
-    (401 in the audit environment) — one credentialed
-    `:app:assembleProbeRelease` + smoke launch must confirm R8 keeps
-    and the packaged `baseline.prof` before a release ships it.
+    dex-041 `services.jar` on-device). Build-verified on-device with a
+    credentialed `:app:assembleProbeRelease` (9.8 MB APK, packaged
+    `baseline.prof`, installed and launched clean).
 11. Universal set lists in every APK (series split now only gates packed
     files in test builds). Moving the 24 MB script pack out of the APK
     **not** done: it needs release-side artifact generation for the
@@ -406,7 +415,6 @@ Pre-existing test failures on this machine, verified identical on a
 clean tree: `test-coloros-vrr-auto-config` (4F),
 `test-coloros-services-fod-wake-patch` (3F+4E),
 `test-coloros-vrr-auto-runtime-patch` wiring (2F),
-`test-guest-panel-fit` activator parse (1F, Termux sh strictness),
 `test-google-snapshot` hardlink EPERM in Termux tmp (1F),
 `test-guest-security` Rust harness offline (1F), `check-shell.py`
 apostrophe note in `oneos_switch.sh`.
