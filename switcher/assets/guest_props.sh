@@ -3088,6 +3088,16 @@ store-on)
     ;;
 restore-persist)
     if [ "$PROP_DOMAIN" = 1 ]; then
+        # Nothing to restore, but the session is over: clear the marker or
+        # the app's "put One UI's settings back first" gate can never pass.
+        # The normal return never hit this (remove runs first, drops
+        # prop_domain.active and takes the legacy path below); after a hard
+        # reset nothing runs remove, and this early exit left
+        # persist_session.active in place forever, looping recover on the
+        # gate. --recover only runs when this boot is not the session's, so
+        # the domain is certainly dead: drop its marker too.
+        rm -f "$MARK"
+        [ "$2" = "--recover" ] && rm -f "$STAGE/prop_domain.active"
         echo "guest_props: private property domain: One UI's persist props were never changed, nothing to restore"
         exit 0
     fi
