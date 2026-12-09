@@ -1842,17 +1842,26 @@ if [ -f /data/guest_audio.flag ]; then
     # PING starts lazy services), give it a few seconds, then set the
     # guest-visible value (the broker's areas, this namespace) to match
     # what servicemanager actually has.
+    # Through --prop-seed, not setprop: the seeded ro.* prop is write-once
+    # in the guest areas too (the broker refuses the change, and the host
+    # prop is read-only), while seed updates bypass that rule on the
+    # shared area mappings.
+    avx_seed() {
+        printf '%s\n' "ro.audio.ihaladaptervendorextension_enabled=$1" > /data/local/tmp/.avx_seed.$$
+        /system/xbin/oneos_prop_broker --prop-seed /dev/__properties__ /data/local/tmp/.avx_seed.$$ 2>/dev/null || true
+        rm -f /data/local/tmp/.avx_seed.$$
+    }
     if service check android.media.audio.IHalAdapterVendorExtension/default 2>/dev/null | grep -q ": found"; then
-        setprop ro.audio.ihaladaptervendorextension_enabled true
+        avx_seed true
     else
         timeout 2 service call android.media.audio.IHalAdapterVendorExtension/default 1598968902 >/dev/null 2>&1 || true
         n=0
         while [ $n -lt 20 ] && ! service check android.media.audio.IHalAdapterVendorExtension/default 2>/dev/null | grep -q ": found"; do n=$((n + 1)); sleep 0.2; done
         if service check android.media.audio.IHalAdapterVendorExtension/default 2>/dev/null | grep -q ": found"; then
-            setprop ro.audio.ihaladaptervendorextension_enabled true
+            avx_seed true
             echo "[Pivoted Root] audio HAL extension found after wake (${n}00ms): vendor extension enabled for the guest"
         else
-            setprop ro.audio.ihaladaptervendorextension_enabled false
+            avx_seed false
             echo "[Pivoted Root] no audio HAL vendor extension: ro.audio.ihaladaptervendorextension_enabled=false for the guest audioserver"
         fi
     fi

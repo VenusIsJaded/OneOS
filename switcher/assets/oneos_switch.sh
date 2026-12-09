@@ -2616,7 +2616,9 @@ if [ "${ONEOS_GUEST_AUDIO:-1}" = "1" ]; then
                 grep -qxF "$AVX" "$STAGE/guest_props.added" 2>/dev/null || echo "$AVX" >> "$STAGE/guest_props.added"
             fi
             if [ -f "$STAGE/prop_domain.active" ]; then
-                echo "Audio: IHalAdapterVendorExtension/default found; guest value aligned in guest_start (domain mode, host prop untouched)"
+                printf '%s\n' "$AVX=true" > "$STAGE/.avx_seed.$$" && "$STAGE/guest_root" --prop-seed "$STAGE/prop_areas" "$STAGE/.avx_seed.$$" 2>/dev/null || true
+                rm -f "$STAGE/.avx_seed.$$"
+                echo "Audio: IHalAdapterVendorExtension/default found; guest value seeded true (domain mode, host prop untouched)"
             else
                 "$RP" -n "$AVX" true 2>/dev/null &&
                     echo "Audio: $AVX=true for the session (IHalAdapterVendorExtension/default found after HAL restart; host had '${avx_cur:-unset}', declared=$avx_decl)"
@@ -2628,7 +2630,9 @@ if [ "${ONEOS_GUEST_AUDIO:-1}" = "1" ]; then
                 # guest_start aligns it at audioserver start. Setting the
                 # host prop here would only strand it false (the domain
                 # return restores nothing).
-                echo "Audio: no IHalAdapterVendorExtension/default after HAL restart; guest value aligned in guest_start (domain mode, host prop untouched); declared=$avx_decl"
+                printf '%s\n' "$AVX=false" > "$STAGE/.avx_seed.$$" && "$STAGE/guest_root" --prop-seed "$STAGE/prop_areas" "$STAGE/.avx_seed.$$" 2>/dev/null || true
+                rm -f "$STAGE/.avx_seed.$$"
+                echo "Audio: no IHalAdapterVendorExtension/default after HAL restart; guest value seeded false (domain mode, host prop untouched); declared=$avx_decl"
             else
                 "$RP" -n "$AVX" false 2>/dev/null &&
                     echo "Audio: $AVX=false for the session (no IHalAdapterVendorExtension with One UI's audioserver stopped; declared=$avx_decl)"
