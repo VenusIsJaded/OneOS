@@ -34,6 +34,9 @@ host_part_mounts() {
     awk '$5 ~ /^\/(system|system_ext|product|vendor|vendor_dlkm|odm|odm_dlkm|oem|prism|optics|my_[a-z_]+)(\/|$)/ {print $5}' /proc/self/mountinfo | sort
 }
 host_part_mounts > "$STAGE/host_part_mounts.before"
+# A plan left by a prepare that was killed mid-run (the mount plan helper,
+# below). The current run's $$ is different; nothing else uses these names.
+rm -f "$STAGE"/.mount_plan.* "$STAGE"/.mount_plan_fail.* 2>/dev/null
 # Nor may a host /data tree still be bridged from a session that never
 # returned: refuse, and let the return (reboot) clean up.
 [ -r "$STAGE/bridges.sh" ] || { echo "ERROR: $STAGE/bridges.sh missing"; exit 4; }
@@ -103,6 +106,129 @@ plain_dir_tree() { # <dir>: true iff dir is a real directory with no symlink ins
     [ -d "$1" ] && [ ! -L "$1" ] || return 1
     _pdt_out=$(find "$1" -type l -print -quit 2>/dev/null) || return 1
     [ -z "$_pdt_out" ]
+}
+# OneOS: the mount plan. Most mounts in a section do not depend on one
+# another, but each one starts a busybox process, and that startup is most of
+# its cost (section 9 makes about 104 independent binds). On the S25 Ultra
+# 104 binds took 580-770 ms one after another and 270-360 ms through the plan.
+# Independent mounts are written to a plan and made together by mplan_run(),
+# a bounded number of busybox shells at a time. Only mounts whose targets are
+# distinct, and that no later step in the same block reads, belong in a plan;
+# anything ordered stays a plain "$BB mount" call.
+#
+# Each line is <op> TAB <source> TAB <target>. Ops: bind (stderr kept),
+# bind-q (stderr dropped, as the old "2>/dev/null" sites had it) and rbind.
+# One plan at a time. mplan_reset() starts a new one; mplan_run() makes it,
+# removes every plan file and leaves the failed targets in $MPLAN_FAILED
+# (empty when every mount was made). A plan that cannot be written fails the
+# step: $STAGE is this script's own staging area and nothing else here works
+# without writes.
+MPLAN=""
+MPLAN_FAIL="$STAGE/.mount_plan_fail.$$"
+MPLAN_FAILED=""
+MPLAN_MIN=8
+# The running shell is Android's mksh, where printf is not a builtin: a
+# printf per plan line costs more than the mounts it describes (measured:
+# 104 lines took 1.3 s, more than the 104 mounts themselves). echo is a
+# builtin, and neither mksh's nor busybox's echo expands backslashes without
+# -e, so a literal tab is safe in a plan line. One printf here, not per line.
+MPLAN_TAB=$(printf '\t')
+mplan_clean() {
+    [ -n "$MPLAN" ] && rm -f "$MPLAN" "$MPLAN".* 2>/dev/null
+    rm -f "$MPLAN_FAIL" "$MPLAN_FAIL".* 2>/dev/null
+    MPLAN=""
+}
+mplan_reset() {
+    mplan_clean
+    MPLAN_FAILED=""
+    MPLAN="$STAGE/.mount_plan.$$"
+    : > "$MPLAN" && : > "$MPLAN_FAIL" || {
+        mplan_clean; echo "ERROR: cannot write the mount plan in $STAGE"; exit 3; }
+}
+mplan_add() { # <op> <source> <target>
+    [ -n "$MPLAN" ] || mplan_reset
+    echo "$1${MPLAN_TAB}$2${MPLAN_TAB}$3" >> "$MPLAN" || {
+        mplan_clean; echo "ERROR: cannot write the mount plan in $STAGE"; exit 3; }
+}
+mplan_bind()   { mplan_add bind   "$1" "$2"; }
+mplan_bind_q() { mplan_add bind-q "$1" "$2"; }
+mplan_rbind()  { mplan_add rbind  "$1" "$2"; }
+mplan_run() { # [jobs]: make the plan; 0 when all were made, 1 when some failed
+    MPLAN_FAILED=""
+    _mp_lines=0
+    [ -n "$MPLAN" ] && [ -f "$MPLAN" ] && _mp_lines=$(wc -l < "$MPLAN" | tr -d ' ')
+    case "$_mp_lines" in ''|*[!0-9]*) _mp_lines=0 ;; esac
+    if [ "$_mp_lines" -eq 0 ]; then
+        mplan_clean
+        return 0
+    fi
+    _mp_jobs=$1
+    case "$_mp_jobs" in
+        ''|*[!0-9]*) _mp_jobs=$("$BB" nproc 2>/dev/null || nproc 2>/dev/null || echo 2) ;;
+    esac
+    case "$_mp_jobs" in ''|*[!0-9]*) _mp_jobs=2 ;; esac
+    [ "$_mp_jobs" -lt 2 ] && _mp_jobs=2
+    [ "$_mp_jobs" -gt 8 ] && _mp_jobs=8
+    # A handful of mounts is cheaper in one worker than split across
+    # several: the workers' own startup would cost more than the overlap
+    # saves.
+    [ "$_mp_lines" -lt "$MPLAN_MIN" ] && _mp_jobs=1
+    _mp_worker='bb=$1; chunk=$2; fail=$3
+tab=$(printf "\t")
+while IFS=$tab read -r op src dst; do
+    [ -n "$op" ] || continue
+    case $op in
+        bind)   "$bb" mount --bind "$src" "$dst" ;;
+        bind-q) "$bb" mount --bind "$src" "$dst" 2>/dev/null ;;
+        rbind)  "$bb" mount --rbind "$src" "$dst" ;;
+        *) echo "$dst" >> "$fail" || exit 1; continue ;;
+    esac || { echo "$dst" >> "$fail" || exit 1; }
+done < "$chunk"
+'
+    _mp_i=0
+    _mp_pids=""
+    if [ "$_mp_jobs" -eq 1 ]; then
+        "$BB" sh -c "$_mp_worker" mplan "$BB" "$MPLAN" "$MPLAN_FAIL.0" &
+        _mp_pids=$!
+    else
+        while [ "$_mp_i" -lt "$_mp_jobs" ]; do
+            : > "$MPLAN.$_mp_i"
+            _mp_i=$((_mp_i + 1))
+        done
+        _mp_i=0
+        while IFS= read -r _mp_line; do
+            _mp_sel=$((_mp_i % _mp_jobs))
+            echo "$_mp_line" >> "$MPLAN.$_mp_sel"
+            _mp_i=$((_mp_i + 1))
+        done < "$MPLAN"
+        _mp_i=0
+        while [ "$_mp_i" -lt "$_mp_jobs" ]; do
+            if [ -s "$MPLAN.$_mp_i" ]; then
+                "$BB" sh -c "$_mp_worker" mplan "$BB" "$MPLAN.$_mp_i" "$MPLAN_FAIL.$_mp_i" &
+                _mp_pids="$_mp_pids $!"
+            fi
+            _mp_i=$((_mp_i + 1))
+        done
+    fi
+    _mp_bad=0
+    for _mp_p in $_mp_pids; do
+        wait "$_mp_p" || _mp_bad=1
+    done
+    if [ "$_mp_jobs" -eq 1 ]; then
+        cat "$MPLAN_FAIL.0" >> "$MPLAN_FAIL" 2>/dev/null || true
+    else
+        _mp_i=0
+        while [ "$_mp_i" -lt "$_mp_jobs" ]; do
+            [ -s "$MPLAN_FAIL.$_mp_i" ] && cat "$MPLAN_FAIL.$_mp_i" >> "$MPLAN_FAIL"
+            _mp_i=$((_mp_i + 1))
+        done
+    fi
+    while IFS= read -r _mp_line; do
+        MPLAN_FAILED="$MPLAN_FAILED $_mp_line"
+    done < "$MPLAN_FAIL"
+    [ -n "$MPLAN_FAILED" ] && _mp_bad=1
+    mplan_clean
+    return "$_mp_bad"
 }
 # The framework jars must be the ones built with the storage, installd and
 # power guards (scripts/make-overlays.sh records their hashes in guards.txt).
@@ -1566,13 +1692,17 @@ farm_dir() {
     # Private before the farm goes over the target: a shared bind would show the farm here too.
     $BB mount --make-rprivate "$fd_o" || { $BB umount -l "$fd_o"; $BB umount -l "$fd_f"; return 1; }
     $BB mount --bind "$fd_f" "$fd_t" || { $BB umount -l "$fd_o"; $BB umount -l "$fd_f"; return 1; }
+    # The entries are distinct and nothing reads the farm until this returns,
+    # so they go through the mount plan together (one worker for a small farm).
+    mplan_reset
     for fd_e in "$fd_o"/* "$fd_o"/.[!.]*; do
         [ -e "$fd_e" ] && [ ! -L "$fd_e" ] || continue
-        $BB mount --rbind "$fd_e" "$fd_t/${fd_e##*/}" || {
-            awk -v r="$fd_t/" 'index($2, r) == 1 {print $2}' /proc/mounts | sort -r | while read -r m; do $BB umount -l "$m"; done
-            $BB umount -l "$fd_t"; $BB umount -l "$fd_o"; $BB umount -l "$fd_f"; return 1
-        }
+        mplan_rbind "$fd_e" "$fd_t/${fd_e##*/}"
     done
+    if ! mplan_run 8; then
+        awk -v r="$fd_t/" 'index($2, r) == 1 {print $2}' /proc/mounts | sort -r | while read -r m; do $BB umount -l "$m"; done
+        $BB umount -l "$fd_t"; $BB umount -l "$fd_o"; $BB umount -l "$fd_f"; return 1
+    fi
     $BB mount -o remount,ro "$fd_f" 2>/dev/null
     return 0
 }
@@ -1607,10 +1737,14 @@ merge_up() {
         # shellcheck disable=SC2046
         farm_dir "$mu_p" "$mu_w/f$mu_i" $(awk -v d="$mu_d" '$1 == d {print $2}' "$mu_w/groups") || return 1
     done
+    # The layer's files are distinct, and every farm above is in place, so the
+    # binds go through the mount plan together.
+    mplan_reset
     while read -r mu_r; do
         [ -s "$mu_u/$mu_r" ] || continue
-        $BB mount --bind "$mu_u/$mu_r" "$mu_t/$mu_r" || return 1
+        mplan_bind "$mu_u/$mu_r" "$mu_t/$mu_r"
     done < "$mu_w/made"
+    mplan_run 8 || return 1
     echo "$mu_i"
     return 0
 }
@@ -1785,10 +1919,15 @@ if [ -f "$STAGE/data/oneos_root/enabled" ] && [ ! -d "$ROOTFS/system/xbin" ]; th
             chmod 755 "$GF" "$GF/xbin"
             $BB chcon -R u:object_r:system_file:s0 "$GF" 2>/dev/null || true
             if $BB mount --bind "$ROOTFS/system" "$GOR" && $BB mount --bind "$GF" "$ROOTFS/system"; then
+                # Distinct entries of the image, nothing read until all are in
+                # place: the mount plan makes them together.
+                mplan_reset
                 for e in "$GOR"/* "$GOR"/.[!.]*; do
                     [ -e "$e" ] && [ ! -L "$e" ] || continue
-                    if $BB mount --bind "$e" "$ROOTFS/system/${e##*/}"; then fn=$((fn + 1)); else fok=0; break; fi
+                    mplan_bind "$e" "$ROOTFS/system/${e##*/}"
+                    fn=$((fn + 1))
                 done
+                mplan_run 8 || fok=0
             else
                 fok=0
             fi
@@ -2301,10 +2440,15 @@ if { [ -d /system_ext/apex ] && [ -d "$GUEST_SYSTEM_EXT" ]; } || [ $INJ = 1 ] ||
                 chmod 755 "$FARM" "$FARM/apex"
                 $BB chcon -R u:object_r:system_file:s0 "$FARM" 2>/dev/null || true
                 if $BB mount --bind "$GUEST_SYSTEM_EXT" "$FORIG" && $BB mount --bind "$FARM" "$GUEST_SYSTEM_EXT"; then
+                    # Distinct entries of the image, nothing read until all are
+                    # in place: the mount plan makes them together.
+                    mplan_reset
                     for e in "$FORIG"/* "$FORIG"/.[!.]*; do
                         [ -e "$e" ] && [ ! -L "$e" ] || continue
-                        if $BB mount --bind "$e" "$GUEST_SYSTEM_EXT/${e##*/}"; then fn=$((fn + 1)); else fok=0; break; fi
+                        mplan_bind "$e" "$GUEST_SYSTEM_EXT/${e##*/}"
+                        fn=$((fn + 1))
                     done
+                    mplan_run 8 || fok=0
                 else
                     fok=0
                 fi
@@ -9557,12 +9701,29 @@ if [ "${ONEOS_BRING_LIVE_VIEW:-1}" = 1 ] && mkdir -p "$OUV" && chmod 700 "$OUV";
         fi
     done
 fi
+# OneOS: one mount-table read for all of them (this loop started an awk per
+# bridge), and the binds, all on distinct host paths, through the mount plan
+# together. The identity check below is the gate: a bind that failed leaves
+# its host path unbridged and stops the guest.
+BRIDGED_NOW=" $(awk -v list="$BRIDGES" '
+    BEGIN { n = split(list, a, " "); for (i = 1; i <= n; i++) { split(a[i], kv, ":"); want["/data/" kv[1]] = 1 } }
+    $5 in want { print $5 }
+' /proc/self/mountinfo | tr '\n' ' ') "
+mplan_reset
 for pair in $BRIDGES; do
     h=${pair%%:*}; s=${pair#*:}
     mkdir -p "$STAGE/data/$s" 2>/dev/null || true
-    if [ -d "/data/$h" ] && ! awk -v p="/data/$h" '$5 == p { f = 1; exit } END { exit !f }' /proc/self/mountinfo; then
-        $BB mount --bind "$STAGE/data/$s" "/data/$h" 2>/dev/null && echo "Bridged /data/$h -> $STAGE/data/$s"
-    fi
+    [ -d "/data/$h" ] || continue
+    case "$BRIDGED_NOW" in *" /data/$h "*) continue ;; esac
+    mplan_bind_q "$STAGE/data/$s" "/data/$h"
+done
+mplan_run 8 || true
+for pair in $BRIDGES; do
+    h=${pair%%:*}; s=${pair#*:}
+    [ -d "/data/$h" ] || continue
+    case "$BRIDGED_NOW" in *" /data/$h "*) continue ;; esac
+    case " $MPLAN_FAILED " in *" /data/$h "*) continue ;; esac
+    echo "Bridged /data/$h -> $STAGE/data/$s"
 done
 # Every one of them must now be the staged copy, or the guest is not started.
 _bpaths=""
@@ -10988,10 +11149,19 @@ for a in /apex/*; do
     APEX_DIRS="$APEX_DIRS $ROOTFS/apex/$base"
 done
 [ -z "$APEX_DIRS" ] || $BB mkdir -p $APEX_DIRS || true
-for base in $APEX_TODO; do
-    $BB mount --bind "/apex/$base" "$ROOTFS/apex/$base" 2>/dev/null || true
-    echo "Bound $base -> $ROOTFS/apex/$base"
-done
+# OneOS: the binds are independent (distinct siblings under the fresh /apex
+# tmpfs), so they go through the mount plan together. A failure was ignored
+# before and is still: the guest's apexd view is checked by the boot itself.
+if [ -n "$APEX_TODO" ]; then
+    mplan_reset
+    for base in $APEX_TODO; do
+        mplan_bind_q "/apex/$base" "$ROOTFS/apex/$base"
+    done
+    mplan_run 8 || true
+    for base in $APEX_TODO; do
+        echo "Bound $base -> $ROOTFS/apex/$base"
+    done
+fi
 
 # OneOS: the versioned dirs (com.android.tethering@<version>, the paths host
 # apexd reports to the guest's PackageManagerService) only exist now, so
