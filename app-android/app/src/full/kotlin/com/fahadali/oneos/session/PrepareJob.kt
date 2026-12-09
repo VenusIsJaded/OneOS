@@ -554,7 +554,7 @@ object PrepareJob : BackgroundJob<PrepareJob.State>(State(), "oneos-prepare") {
         // SetDownloader computed in its write loop, and no separate verify
         // pass re-opens the asset or the downloaded copy here.
         var badFile: String? = null
-        verb(app, Step.FILES, RootScript.Verb.RECEIVE_MANY, emptyList(), RootShell.Feed { out ->
+        val many = RootVerbs.run(app, RootScript.Verb.RECEIVE_MANY, emptyList(), RootShell.Feed { out ->
             for ((i, f) in toSend.withIndex()) {
                 val fileBase = base
                 val stepBase = sentFiles
@@ -576,8 +576,36 @@ object PrepareJob : BackgroundJob<PrepareJob.State>(State(), "oneos-prepare") {
                 sentFiles += f.bytes
                 bytes(base, 0, stepDone = sentFiles, force = true) { line(f.bytes) }
             }
-        })
-        badFile?.let { throw Stop(AppText.get(R.string.job_prepare_app_file_damaged, it)) }
+        }) { detail(stepText(it)) }
+        if (cancelled) throw Stop(STOPPED)
+        if (!many.ok && many.problem?.contains("newer guest_root") == true) {
+            // The staged guest_root predates --recv-batch (an app update over
+            // an older prepared stage): send file by file. receive also
+            // stages the new guest_root, so the next setup is one session.
+            base = filesBytes - toSend.sumOf { it.bytes }
+            sentFiles = 0
+            for ((i, f) in toSend.withIndex()) {
+                val fileBase = base
+                val stepBase = sentFiles
+                fun line(n: Long) = AppText.get(R.string.job_prepare_file_progress, i + 1, toSend.size, Units.bytes(stepBase + n), Units.bytes(filesBytes))
+                bytes(fileBase, 0, stepDone = stepBase, force = true) { line(0) }
+                val md = MessageDigest.getInstance("SHA-256")
+                var sent = 0L
+                verb(app, Step.FILES, RootScript.Verb.RECEIVE, listOf(f.name, f.bytes.toString(), f.sha256), RootShell.Feed { out ->
+                    AppAssets.open(app, f).use { input ->
+                        sent = copy(input, out, md) { n -> bytes(fileBase, n, stepDone = stepBase + n) { line(n) } }
+                    }
+                })
+                if (sent != f.bytes || Hashes.hex(md.digest()) != f.sha256) throw Stop(AppText.get(R.string.job_prepare_app_file_damaged, f.name))
+                base += f.bytes
+                sentFiles += f.bytes
+                bytes(base, 0, stepDone = sentFiles, force = true) { line(f.bytes) }
+            }
+        } else {
+            if (!many.ok) throw Stop(AppText.get(R.string.job_prepare_step_problem, Step.FILES.label, many.problem))
+            if (many.reply.infos.isNotEmpty() || many.reply.results.isNotEmpty()) update(state.copy(infos = state.infos + many.reply.infos + many.reply.results))
+            badFile?.let { throw Stop(AppText.get(R.string.job_prepare_app_file_damaged, it)) }
+        }
 
         // 6. installd table, 7. session.env.
         step(Step.TABLE)
