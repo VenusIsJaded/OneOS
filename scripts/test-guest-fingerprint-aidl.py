@@ -52,6 +52,33 @@ class GuestFingerprintTest(unittest.TestCase):
             self.assertIn("invoke-virtual {p1}, Landroid/hardware/fingerprint/FingerprintSensorConfigurations;->getResetLockoutRequiresHardwareAuthToken()Z", patched)
             self.assertEqual(1, patched.count("getResetLockoutRequiresHardwareAuthToken"))
 
+    def test_patcher_handles_lineage_public_final_shape(self):
+        # LineageOS 24: public final getProviders, .locals 2, flag read into p1.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / REL
+            path.parent.mkdir(parents=True)
+            path.write_text(
+                ".class public Lcom/android/server/biometrics/sensors/fingerprint/FingerprintService;\n"
+                ".method public final getProviders(Landroid/hardware/fingerprint/FingerprintSensorConfigurations;)Ljava/util/List;\n"
+                "    .locals 2\n\n"
+                "    invoke-virtual {p1}, Landroid/hardware/fingerprint/FingerprintSensorConfigurations;->getResetLockoutRequiresHardwareAuthToken()Z\n\n"
+                "    move-result p1\n"
+                "    invoke-interface {p0, v1, p1}, Some;->get(Landroid/util/Pair;Z)Ljava/lang/Object;\n"
+                "    move-result-object p0\n"
+                "    return-object p0\n"
+                ".end method\n"
+            )
+            result = self.run_patcher(tmp)
+            self.assertEqual(0, result.returncode, result.stderr)
+            patched = path.read_text()
+            self.assertIn(".locals 3", patched)
+            self.assertIn('const-string v2, "android.hardware.biometrics.fingerprint.IFingerprint/default"', patched)
+            self.assertIn("invoke-static {v2}, Landroid/os/ServiceManager;->getService", patched)
+            self.assertIn("if-eqz v2, :oneos_fingerprint_hidl", patched)
+            self.assertIn("const/4 p1, 0x1", patched)
+            self.assertIn("move-result p1", patched)
+            self.assertEqual(1, patched.count("getResetLockoutRequiresHardwareAuthToken"))
+
     def test_patcher_fails_closed_when_the_framework_has_no_fingerprint_service(self):
         with tempfile.TemporaryDirectory() as tmp:
             result = self.run_patcher(tmp)

@@ -61,6 +61,46 @@ NEW = """{indent}# OneOS: the image's flag names its own HAL's transport (false 
 """
 
 
+# LineageOS 24's shape (Android 17): getProviders is public final with
+# .locals 2 and the flag read lands in p1 itself (the config is dead after
+# it). One spare register (v2) is enough for the same check.
+METHOD_B = """.method public final getProviders(Landroid/hardware/fingerprint/FingerprintSensorConfigurations;)Ljava/util/List;
+    .locals 2
+"""
+METHOD_B_NEW = """.method public final getProviders(Landroid/hardware/fingerprint/FingerprintSensorConfigurations;)Ljava/util/List;
+    .locals 3
+"""
+INVOKE_B = re.compile(
+    r"(?m)^(?P<indent>[ \t]*)"
+    r"invoke-virtual \{p1\}, Landroid/hardware/fingerprint/FingerprintSensorConfigurations;->"
+    r"getResetLockoutRequiresHardwareAuthToken\(\)Z[ \t]*\n"
+    r"(?:[ \t]*\n)?"
+    r"(?P<move>[ \t]*)move-result p1[ \t]*\n"
+)
+NEW_B = """{indent}# OneOS: the image's flag names its own HAL's transport (false = HIDL 2.1).
+{indent}# Ask the phone instead: the AIDL instance is there on every AIDL HAL, and
+{indent}# its absence leaves a HIDL image with the value it shipped.
+{indent}const-string v2, "android.hardware.biometrics.fingerprint.IFingerprint/default"
+
+{indent}invoke-static {{v2}}, Landroid/os/ServiceManager;->getService(Ljava/lang/String;)Landroid/os/IBinder;
+
+{indent}move-result-object v2
+
+{indent}if-eqz v2, :oneos_fingerprint_hidl
+
+{indent}const/4 p1, 0x1
+
+{indent}goto :oneos_fingerprint_transport
+
+{indent}:oneos_fingerprint_hidl
+{indent}invoke-virtual {{p1}}, Landroid/hardware/fingerprint/FingerprintSensorConfigurations;->getResetLockoutRequiresHardwareAuthToken()Z
+
+{indent}move-result p1
+
+{indent}:oneos_fingerprint_transport
+"""
+
+
 def find(root, rel_suffix):
     hits = [os.path.join(d, f) for d, _, fs in os.walk(root) for f in fs
             if os.path.join(d, f).endswith(rel_suffix)]
@@ -74,14 +114,18 @@ def main(root):
                        "fingerprint", "FingerprintService.smali")
     path = find(root, rel)
     src = open(path).read()
-    if src.count(METHOD) != 1:
+    if src.count(METHOD) == 1:
+        pattern, replacement, method_old, method_new = INVOKE, NEW, METHOD, METHOD_NEW
+    elif src.count(METHOD_B) == 1:
+        pattern, replacement, method_old, method_new = INVOKE_B, NEW_B, METHOD_B, METHOD_B_NEW
+    else:
         sys.exit(f"{rel}: getProviders is not there once with .locals 4")
-    hits = list(INVOKE.finditer(src))
+    hits = list(pattern.finditer(src))
     if len(hits) != 1:
         sys.exit(f"{rel}: the getResetLockoutRequiresHardwareAuthToken read is not there once (found {len(hits)})")
     m = hits[0]
-    src = src[:m.start()] + NEW.format(indent=m.group("indent")) + src[m.end():]
-    src = src.replace(METHOD, METHOD_NEW, 1)
+    src = src[:m.start()] + replacement.format(indent=m.group("indent")) + src[m.end():]
+    src = src.replace(method_old, method_new, 1)
     open(path, "w").write(src)
     print("FingerprintService.getProviders: AIDL sensor when the AIDL HAL is registered, "
           "the image's flag otherwise", file=sys.stderr)
