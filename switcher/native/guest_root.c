@@ -61,6 +61,19 @@
  *        The property_broker v2 modes (see property_broker.c), included
  *        below with its main suppressed and forwarded to its entry point.
  *
+ *   --recv-batch <partdir> <manifest>
+ *        Read the receive-many stream from stdin (one root session for a
+ *        whole setup): per file a fixed 160-byte header
+ *        (<bytes:16><sha256:64><name:80>, space-padded) then the payload.
+ *        Every read requests exactly the bytes it needs — shell dd/head
+ *        over-read a pipe into their buffers and discard the excess,
+ *        which misaligns the next header. Payloads land in
+ *        <partdir>/<name>.part, SHA-256 verified; per file one stdout
+ *        line "OK <sha> <name>", or "BAD <name|-> <reason>" (hdr, name,
+ *        space, short, sha, write) with exit 2. Names must be listed in
+ *        the manifest (one per line); exit 0 on clean EOF, 1 on setup/IO
+ *        errors. The caller owns placement (attic, mode, rename).
+ *
  *   --sample-read    Read NUL-delimited file paths from stdin until EOF
  *        (find ... -print0 | guest_root --sample-read, as used by
  *        check_host_apex.sh to probe APEX files without reading them whole).
@@ -71,6 +84,7 @@
  */
 #define _GNU_SOURCE
 #include <sys/socket.h>
+#include <sys/statvfs.h>
 #include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/mount.h>
@@ -1265,6 +1279,194 @@ static int copy_patch_mode(const char *src, const char *dst, const char *specfil
     printf("%s\n", hex);
     return 0;
 }
+/* ---- --recv-batch ---- */
+/* Returns bytes read (short only at EOF), -1 on error. Each read()
+ * requests exactly the remaining count, so a pipe is never over-read
+ * (the failure mode of shell dd/head framing on this stream). */
+static int rb_read_full(unsigned char *buf, size_t len) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t r = read(0, buf + done, len - done);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) break;
+        done += (size_t)r;
+    }
+    return (int)done;
+}
+/* Copy a fixed-width space-padded field to out (NUL-terminated, trimmed). */
+static void rb_field(char *out, size_t outsz, const unsigned char *field, size_t flen) {
+    size_t start = 0, end = flen;
+    while (start < end && field[start] == ' ') start++;
+    while (end > start && field[end - 1] == ' ') end--;
+    size_t n = end - start;
+    if (n >= outsz) n = outsz - 1;
+    memcpy(out, field + start, n);
+    out[n] = '\0';
+}
+static int rb_name_ok(const char *name, char (*manifest)[81], int nmanifest) {
+    size_t len = strlen(name);
+    if (!len || len > 80 || name[0] == '.') return 0;
+    if (strchr(name, '/') || !strcmp(name, "..")) return 0;
+    for (int i = 0; i < nmanifest; i++) {
+        if (!strcmp(name, manifest[i])) return 1;
+    }
+    return 0;
+}
+static int rb_bad(const char *name, const char *reason) {
+    printf("BAD %s %s\n", name, reason);
+    fflush(stdout);
+    return 2;
+}
+static int recv_batch_mode(const char *partdir, const char *manifest_path) {
+    /* Manifest: one allowed basename per line. */
+    static char manifest[4096][81];
+    int nmanifest = 0;
+    FILE *mf = fopen(manifest_path, "re");
+    if (!mf) {
+        fprintf(stderr, "recv-batch: manifest %s: %s\n", manifest_path, strerror(errno));
+        return 1;
+    }
+    char line[256];
+    while (fgets(line, sizeof(line), mf)) {
+        size_t n = strlen(line);
+        while (n && (line[n - 1] == '\n' || line[n - 1] == '\r' || line[n - 1] == ' ')) line[--n] = '\0';
+        if (!n) continue;
+        if (nmanifest >= 4096 || n > 80) {
+            fclose(mf);
+            fprintf(stderr, "recv-batch: manifest too large or name too long\n");
+            return 1;
+        }
+        memcpy(manifest[nmanifest], line, n + 1);
+        nmanifest++;
+    }
+    fclose(mf);
+    unsigned char hdr[160];
+    unsigned char *buf = malloc(65536);
+    if (!buf) return 1;
+    for (;;) {
+        int got = rb_read_full(hdr, sizeof(hdr));
+        if (got == 0) break; /* clean EOF */
+        if (got < 0) {
+            fprintf(stderr, "recv-batch: read header: %s\n", strerror(errno));
+            free(buf);
+            return 1;
+        }
+        if (got < (int)sizeof(hdr)) {
+            free(buf);
+            return rb_bad("-", "hdr");
+        }
+        char bytes_s[17], sha_s[65], name[81];
+        rb_field(bytes_s, sizeof(bytes_s), hdr, 16);
+        rb_field(sha_s, sizeof(sha_s), hdr + 16, 64);
+        rb_field(name, sizeof(name), hdr + 80, 80);
+        unsigned long long total = 0;
+        int bad_bytes = !bytes_s[0];
+        for (const char *p = bytes_s; *p && !bad_bytes; p++) {
+            if (*p < '0' || *p > '9') bad_bytes = 1;
+        }
+        if (!bad_bytes) {
+            errno = 0;
+            char *end = NULL;
+            total = strtoull(bytes_s, &end, 10);
+            if (errno || !end || *end || total > 268435456ULL) bad_bytes = 1;
+        }
+        int bad_sha = strlen(sha_s) != 64;
+        for (int i = 0; sha_s[i] && !bad_sha; i++) {
+            if (hexval((unsigned char)sha_s[i]) < 0) bad_sha = 1;
+        }
+        if (bad_bytes || bad_sha) {
+            free(buf);
+            return rb_bad(name[0] ? name : "-", "hdr");
+        }
+        if (!strcmp(name, "system.raw") || !rb_name_ok(name, manifest, nmanifest)) {
+            free(buf);
+            return rb_bad(name[0] ? name : "-", "name");
+        }
+        struct statvfs sv;
+        if (statvfs(partdir, &sv) == 0) {
+            unsigned long long free_bytes = (unsigned long long)sv.f_bavail * (unsigned long long)sv.f_frsize;
+            if (free_bytes < total + 1073741824ULL) {
+                free(buf);
+                return rb_bad(name, "space");
+            }
+        }
+        char path[1024];
+        if (snprintf(path, sizeof(path), "%s/%s.part", partdir, name) >= (int)sizeof(path)) {
+            free(buf);
+            return rb_bad(name, "name");
+        }
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd < 0) {
+            fprintf(stderr, "recv-batch: %s: %s\n", path, strerror(errno));
+            free(buf);
+            return 1;
+        }
+        struct sha256_ctx ctx;
+        sha256_init(&ctx);
+        unsigned long long remaining = total;
+        int rc = 0;
+        while (remaining) {
+            size_t want = remaining > 65536 ? 65536 : (size_t)remaining;
+            int r = rb_read_full(buf, want);
+            if (r < 0) {
+                fprintf(stderr, "recv-batch: read %s: %s\n", name, strerror(errno));
+                close(fd);
+                unlink(path);
+                free(buf);
+                return 1;
+            }
+            if ((size_t)r != want) {
+                (void)rb_bad(name, "short");
+                close(fd);
+                unlink(path);
+                rc = 2;
+                break;
+            }
+            sha256_update(&ctx, buf, want);
+            if (write_all(fd, buf, want) < 0) {
+                (void)rb_bad(name, "write");
+                close(fd);
+                unlink(path);
+                rc = 2;
+                break;
+            }
+            remaining -= want;
+        }
+        if (rc) {
+            free(buf);
+            return rc;
+        }
+        if (close(fd) < 0) {
+            unlink(path);
+            free(buf);
+            return rb_bad(name, "write");
+        }
+        unsigned char digest[32];
+        char hex[65];
+        sha256_final(&ctx, digest);
+        for (int i = 0; i < 32; i++) sprintf(hex + i * 2, "%02x", digest[i]);
+        hex[64] = '\0';
+        int sha_bad = 0;
+        for (int i = 0; i < 64; i++) {
+            char c = sha_s[i];
+            if (c >= 'A' && c <= 'F') c = (char)(c - 'A' + 'a');
+            if (c != hex[i]) sha_bad = 1;
+        }
+        if (sha_bad) {
+            unlink(path);
+            free(buf);
+            return rb_bad(name, "sha");
+        }
+        printf("OK %s %s\n", hex, name);
+        fflush(stdout);
+    }
+    free(buf);
+    return 0;
+}
+
 /* ---- --bpf-batch ----
  * The standalone oneos_bpf_ringbuf implementation is included (its main is
  * suppressed) and driven through its refactored dispatch function, so the
@@ -1507,6 +1709,10 @@ int main(int argc,char **argv) {
     if(argc>=2&&!strcmp(argv[1],"--copy-patch")){
         if(argc!=5){fprintf(stderr,"Usage: guest_root --copy-patch <src> <dst> <specfile>\n");return 2;}
         return copy_patch_mode(argv[2],argv[3],argv[4]);
+    }
+    if(argc>=2&&!strcmp(argv[1],"--recv-batch")){
+        if(argc!=4){fprintf(stderr,"Usage: guest_root --recv-batch <partdir> <manifest>\n");return 2;}
+        return recv_batch_mode(argv[2],argv[3]);
     }
     if(argc>=2&&!strcmp(argv[1],"--bpf-batch")){
         if(argc!=3){fprintf(stderr,"Usage: guest_root --bpf-batch <specfile>\n");return 2;}

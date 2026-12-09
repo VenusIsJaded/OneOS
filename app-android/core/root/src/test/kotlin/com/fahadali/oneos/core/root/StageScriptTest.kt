@@ -55,6 +55,35 @@ class StageScriptTest {
             when (n) {
                 "host_installd.txt" -> Shipped.installdFixture.readBytes()
                 "guest_props.sh" -> "echo \"fake guest_props \$1\"\nexit \${FAKE_RC:-0}\n".toByteArray()
+                // receive-many's framed stream needs exact reads shell dd/head cannot
+                // do on a pipe (they buffer and discard); the real binary is
+                // guest_root --recv-batch, stubbed here with the same protocol.
+                "guest_root" -> """
+                    #!/usr/bin/env python3
+                    import sys, hashlib, os
+                    if len(sys.argv) != 4 or sys.argv[1] != "--recv-batch": sys.exit(2)
+                    partdir, manifest = sys.argv[2], sys.argv[3]
+                    names = set(open(manifest).read().split())
+                    inp = sys.stdin.buffer
+                    while True:
+                        hdr = inp.read(160)
+                        if not hdr: break
+                        if len(hdr) < 160:
+                            print("BAD - hdr", flush=True); sys.exit(2)
+                        size = int(hdr[0:16].decode().strip())
+                        sha = hdr[16:80].decode().strip()
+                        name = hdr[80:160].decode().strip()
+                        if name not in names or name == "system.raw":
+                            print("BAD " + name + " name", flush=True); sys.exit(2)
+                        data = inp.read(size)
+                        if len(data) < size:
+                            print("BAD " + name + " short", flush=True); sys.exit(2)
+                        if hashlib.sha256(data).hexdigest() != sha:
+                            print("BAD " + name + " sha", flush=True); sys.exit(2)
+                        open(os.path.join(partdir, name + ".part"), "wb").write(data)
+                        print("OK " + sha + " " + name, flush=True)
+                    sys.exit(0)
+                """.trimIndent().toByteArray()
                 else -> "$n stand-in\n".toByteArray()
             }
         }

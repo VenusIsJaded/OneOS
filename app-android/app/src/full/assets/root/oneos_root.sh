@@ -1716,35 +1716,53 @@ receive_payload() {
 }
 
 # receive-many (rewrite 7): every set file in one su session instead of one
-# fork+launcher per file (~100 per setup). Stream: per file a fixed
-# 160-byte header (<bytes:16> <sha256:64> <name:80>, space-padded, no
-# newline mixing with the payloads) then exactly <bytes> payload bytes.
-# system.raw stays on receive (its cache/link dance is its own). Failure
-# semantics match receive per file: files already placed stay recorded,
-# the failing one refuses/dies exactly as receive would.
+# fork+launcher per file (~100 per setup). The framed stream (fixed
+# 160-byte headers + payloads) is consumed by guest_root --recv-batch with
+# exact-count reads: shell dd/head over-read a pipe into their buffers and
+# discard the excess, which misaligns the next header (proven on-device
+# with a slow writer). The helper writes verified .part files and prints
+# OK/BAD lines; placement (attic, mode, rename, record) stays here, exactly
+# as receive does it. system.raw stays on receive.
 do_receive_many() {
     [ $# -eq 0 ] || usage "receive-many"
     need_plan
     idle_or_refuse
-    _rm_n=0
-    _rm_hdrfile="$STAGE/incoming/.receive_many_hdr.$$"
-    while true; do
-        dd bs=160 count=1 > "$_rm_hdrfile" 2>/dev/null || break
-        [ -s "$_rm_hdrfile" ] || break
-        _rm_bytes=$(cut -c1-16 "$_rm_hdrfile" | tr -d ' ')
-        _rm_sum=$(cut -c17-80 "$_rm_hdrfile" | tr -d ' ')
-        _rm_name=$(cut -c81-160 "$_rm_hdrfile" | tr -d ' ')
-        is_dec "$_rm_bytes" && is_hex64 "$_rm_sum" || usage "receive-many header"
-        [ -n "$_rm_name" ] || usage "receive-many header (no name)"
-        case "$_rm_name" in */*|.*) usage "receive-many header (bad name $_rm_name)" ;; esac
-        [ "$_rm_name" != system.raw ] || refuse "system.raw goes through receive"
-        in_list "$_rm_name" "$P_FILES" || refuse "$_rm_name is not a file of $P_SET"
-        ge 268435456 "$_rm_bytes" || refuse "$_rm_name is too large"
-        mkdir -p "$STAGE/incoming" || die "could not make the incoming folder"
-        receive_payload "$_rm_name" "$_rm_bytes" "$_rm_sum" "$(file_mode "$_rm_name")"
-        _rm_n=$((_rm_n + 1))
-    done
-    rm -f "$_rm_hdrfile"
+    mkdir -p "$STAGE/incoming" || die "could not make the incoming folder"
+    _rm_manifest="$STAGE/incoming/.receive_many_manifest.$$"
+    _rm_log="$STAGE/incoming/.receive_many_log.$$"
+    printf '%s\n' $P_FILES > "$_rm_manifest" || die "could not write the receive-many manifest"
+    # Probe: an older guest_root answers --recv-batch with its usage error
+    # (exit 2); the new one exits 0 on the empty stream.
+    printf '' | "$STAGE/guest_root" --recv-batch "$STAGE/incoming" "$_rm_manifest" >/dev/null 2>&1; _rm_rc=$?
+    [ "$_rm_rc" != 2 ] || { rm -f "$_rm_manifest"; die "receive-many needs a newer guest_root (update the prepared system to this build)"; }
+    "$STAGE/guest_root" --recv-batch "$STAGE/incoming" "$_rm_manifest" > "$_rm_log"; _rm_rc=$?
+    _rm_n=0; _rm_bad=""
+    while read -r _rm_st _rm_sha _rm_name _rm_reason; do
+        case "$_rm_st" in
+            OK)
+                _rm_part="$STAGE/incoming/$_rm_name.part"
+                _rm_dst="$STAGE/$_rm_name"
+                if [ -L "$_rm_dst" ] || { [ -e "$_rm_dst" ] && [ ! -f "$_rm_dst" ]; }; then to_attic "$_rm_name"; fi
+                step "receive $_rm_name"
+                own "$_rm_part" "$(file_mode "$_rm_name")" && mv -f "$_rm_part" "$_rm_dst" || die "could not put $_rm_name in place"
+                record_received "$_rm_sha" "$_rm_name"
+                _rm_n=$((_rm_n + 1))
+                ;;
+            BAD) _rm_bad="$_rm_sha $_rm_name" ;;
+        esac
+    done < "$_rm_log"
+    rm -f "$_rm_manifest" "$_rm_log"
+    if [ -n "$_rm_bad" ]; then
+        _rm_bname=${_rm_bad%% *}; _rm_breason=${_rm_bad#* }
+        case "$_rm_breason" in
+            sha) refuse "$_rm_bname does not match its SHA-256" ;;
+            short) refuse "$_rm_bname arrived short" ;;
+            space) refuse "not enough free space for $_rm_bname" ;;
+            name) refuse "$_rm_bname is not a file of $P_SET" ;;
+            *) refuse "receive-many header bad ($_rm_bname)" ;;
+        esac
+    fi
+    [ "$_rm_rc" = 0 ] || die "receive-many failed"
     say "@@OK receive-many $_rm_n files"
 }
 
