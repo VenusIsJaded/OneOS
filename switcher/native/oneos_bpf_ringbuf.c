@@ -99,50 +99,93 @@ static void raise_memlock(void) {
     if (setrlimit(RLIMIT_MEMLOCK, &rl) != 0) perror("setrlimit RLIMIT_MEMLOCK");
 }
 
-/* The SELinux label of another entry in the same folder (the module's own maps). */
-static int copy_label(const char *path) {
-    char dir[512], label[256], probe[1024];
-    snprintf(dir, sizeof(dir), "%s", path);
-    char *slash = strrchr(dir, '/');
-    if (!slash) return -1;
-    *slash = 0;
+/*
+ * SELinux labels are read from a folder once per process and cached per
+ * (directory, kind): a batch run (guest_root --bpf-batch) pins several
+ * objects in the same folder (e.g. /sys/fs/bpf/netd_shared) and must not
+ * re-scan the directory for every pin. state: 1 = label cached, 2 = miss
+ * cached (no usable label there; do not rescan this process).
+ */
+struct label_cache_entry {
+    char dir[512];
+    char label[256];
+    ssize_t len;
+    int prog;
+    int state;
+};
+static struct label_cache_entry label_cache[16];
+static int label_cache_next;
+
+static struct label_cache_entry *label_cache_slot(const char *dir, int prog, int create) {
+    for (size_t i = 0; i < sizeof(label_cache) / sizeof(label_cache[0]); i++) {
+        struct label_cache_entry *e = &label_cache[i];
+        if (e->state && e->prog == prog && strcmp(e->dir, dir) == 0) return e;
+    }
+    if (!create) return NULL;
+    struct label_cache_entry *e = &label_cache[label_cache_next];
+    label_cache_next = (label_cache_next + 1) % (int)(sizeof(label_cache) / sizeof(label_cache[0]));
+    memset(e, 0, sizeof(*e));
+    snprintf(e->dir, sizeof(e->dir), "%s", dir);
+    e->prog = prog;
+    return e;
+}
+
+/* The label of the first entry with prefix ("map_"/"prog_") in dir other
+ * than exclude; on success the label is copied to label[] and its length
+ * returned, else -1. */
+static ssize_t scan_dir_label(const char *dir, const char *prefix, size_t plen,
+                              const char *exclude, char *label, size_t label_cap) {
+    char probe[1024];
     DIR *d = opendir(dir);
     if (!d) return -1;
     struct dirent *e;
     ssize_t n = -1;
     while ((e = readdir(d))) {
-        if (e->d_name[0] == '.' || strncmp(e->d_name, "map_", 4) != 0) continue;
-        snprintf(probe, sizeof(probe), "%s/%s", dir, e->d_name);
-        if (strcmp(probe, path) == 0) continue;
-        n = getxattr(probe, "security.selinux", label, sizeof(label));
+        if (strncmp(e->d_name, prefix, plen) != 0) continue;
+        int m = snprintf(probe, sizeof(probe), "%s/%s", dir, e->d_name);
+        if (m < 0 || (size_t)m >= sizeof(probe)) continue;
+        if (strcmp(probe, exclude) == 0) continue;
+        n = getxattr(probe, "security.selinux", label, label_cap);
         if (n > 0) break;
     }
     closedir(d);
-    if (n <= 0) return -1;
+    return n;
+}
+
+static int copy_label_kind(const char *path, int prog) {
+    char dir[512], label[256];
+    int m = snprintf(dir, sizeof(dir), "%s", path);
+    if (m < 0 || (size_t)m >= sizeof(dir)) return -1;
+    char *slash = strrchr(dir, '/');
+    if (!slash) return -1;
+    *slash = 0;
+    if (dir[0] == '\0') snprintf(dir, sizeof(dir), "/");
+    struct label_cache_entry *cached = label_cache_slot(dir, prog, 0);
+    if (cached) {
+        if (cached->state == 2) return -1;
+        return setxattr(path, "security.selinux", cached->label, (size_t)cached->len, 0);
+    }
+    ssize_t n = scan_dir_label(dir, prog ? "prog_" : "map_", prog ? 5 : 4, path, label, sizeof(label));
+    struct label_cache_entry *slot = label_cache_slot(dir, prog, 1);
+    if (n <= 0) {
+        if (slot) slot->state = 2;
+        return -1;
+    }
+    if (slot) {
+        memcpy(slot->label, label, (size_t)n);
+        slot->len = n;
+        slot->state = 1;
+    }
     return setxattr(path, "security.selinux", label, (size_t)n, 0);
 }
 
+/* The SELinux label of another entry in the same folder (the module's own maps). */
+static int copy_label(const char *path) { return copy_label_kind(path, 0); }
+
 /* The label of another program in the same folder, else of a map there. */
 static int copy_prog_label(const char *path) {
-    char dir[512], label[256], probe[1024];
-    snprintf(dir, sizeof(dir), "%s", path);
-    char *slash = strrchr(dir, '/');
-    if (!slash) return -1;
-    *slash = 0;
-    DIR *d = opendir(dir);
-    if (!d) return -1;
-    struct dirent *e;
-    ssize_t n = -1;
-    while ((e = readdir(d))) {
-        if (strncmp(e->d_name, "prog_", 5) != 0) continue;
-        snprintf(probe, sizeof(probe), "%s/%s", dir, e->d_name);
-        if (strcmp(probe, path) == 0) continue;
-        n = getxattr(probe, "security.selinux", label, sizeof(label));
-        if (n > 0) break;
-    }
-    closedir(d);
-    if (n <= 0) return copy_label(path);
-    return setxattr(path, "security.selinux", label, (size_t)n, 0);
+    if (copy_label_kind(path, 1) == 0) return 0;
+    return copy_label(path);
 }
 
 static int sockops_create(const char *path) {
@@ -287,8 +330,12 @@ static int array_create(const char *path, unsigned long key, unsigned long value
     return 0;
 }
 
-int main(int argc, char **argv) {
-    raise_memlock();
+/* The whole subcommand dispatch, factored out of main() so guest_root's
+ * --bpf-batch can run many of these in one process (raising the memlock
+ * limit once and reusing the label cache above) instead of one exec per
+ * pin. main() below is only a thin wrapper for the standalone binary;
+ * guest_root defines ONEOS_BPF_NO_MAIN and calls this directly. */
+static int oneos_bpf_ringbuf_dispatch(int argc, char **argv) {
     if (argc >= 6 && strcmp(argv[1], "array-create") == 0)
         return array_create(argv[2], strtoul(argv[3], NULL, 0), strtoul(argv[4], NULL, 0), strtoul(argv[5], NULL, 0));
     if (argc >= 4 && strcmp(argv[1], "alias") == 0) return ringbuf_alias(argv[2], argv[3]);
@@ -326,3 +373,10 @@ int main(int argc, char **argv) {
     printf("created %s (%lu bytes)\n", path, bytes);
     return 0;
 }
+
+#ifndef ONEOS_BPF_NO_MAIN
+int main(int argc, char **argv) {
+    raise_memlock();
+    return oneos_bpf_ringbuf_dispatch(argc, argv);
+}
+#endif
