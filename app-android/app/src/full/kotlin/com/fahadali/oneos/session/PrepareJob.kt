@@ -546,28 +546,38 @@ object PrepareJob : BackgroundJob<PrepareJob.State>(State(), "oneos-prepare") {
         bytes(base, 0, stepDone = sentFiles, force = true) {
             if (toSend.isEmpty()) AppText.get(R.string.job_prepare_all_in_place, files.size) else AppText.get(R.string.job_prepare_some_in_place, keptNames.size, files.size)
         }
-        for ((i, f) in toSend.withIndex()) {
-            val fileBase = base
-            val stepBase = sentFiles
-            // "File 3 of 9 · 120 MB of 600 MB": files sent of those that changed, bytes of the whole set.
-            fun line(n: Long) = AppText.get(R.string.job_prepare_file_progress, i + 1, toSend.size, Units.bytes(stepBase + n), Units.bytes(filesBytes))
-            bytes(fileBase, 0, stepDone = stepBase, force = true) { line(0) }
-            // The bytes must be read to be sent, so this hash is fused with that single
-            // read (rewrite 3): a downloaded file was already verified by the digest
-            // SetDownloader computed in its write loop, and no separate verify pass
-            // re-opens the asset or the downloaded copy here.
-            val md = MessageDigest.getInstance("SHA-256")
-            var sent = 0L
-            verb(app, Step.FILES, RootScript.Verb.RECEIVE, listOf(f.name, f.bytes.toString(), f.sha256), RootShell.Feed { out ->
+        // One receive-many run for every file (rewrite 7): one su session
+        // instead of one fork+launcher per file. Per file: a fixed 160-byte
+        // header (<bytes:16><sha256:64><name:80>, space-padded), then the
+        // payload, hashed here while it streams exactly as before (rewrite
+        // 3): a downloaded file was already verified by the digest
+        // SetDownloader computed in its write loop, and no separate verify
+        // pass re-opens the asset or the downloaded copy here.
+        var badFile: String? = null
+        verb(app, Step.FILES, RootScript.Verb.RECEIVE_MANY, emptyList(), RootShell.Feed { out ->
+            for ((i, f) in toSend.withIndex()) {
+                val fileBase = base
+                val stepBase = sentFiles
+                // "File 3 of 9 · 120 MB of 600 MB": files sent of those that changed, bytes of the whole set.
+                fun line(n: Long) = AppText.get(R.string.job_prepare_file_progress, i + 1, toSend.size, Units.bytes(stepBase + n), Units.bytes(filesBytes))
+                bytes(fileBase, 0, stepDone = stepBase, force = true) { line(0) }
+                require(f.name.length <= 80) { "file name too long for receive-many: ${f.name}" }
+                out.write(String.format("%-16s%-64s%-80s", f.bytes.toString(), f.sha256, f.name).toByteArray(Charsets.US_ASCII))
+                val md = MessageDigest.getInstance("SHA-256")
+                var sent = 0L
                 AppAssets.open(app, f).use { input ->
                     sent = copy(input, out, md) { n -> bytes(fileBase, n, stepDone = stepBase + n) { line(n) } }
                 }
-            })
-            if (sent != f.bytes || Hashes.hex(md.digest()) != f.sha256) throw Stop(AppText.get(R.string.job_prepare_app_file_damaged, f.name))
-            base += f.bytes
-            sentFiles += f.bytes
-            bytes(base, 0, stepDone = sentFiles, force = true) { line(f.bytes) }
-        }
+                if (sent != f.bytes || Hashes.hex(md.digest()) != f.sha256) {
+                    badFile = f.name
+                    throw java.io.IOException("damaged: ${f.name}")
+                }
+                base += f.bytes
+                sentFiles += f.bytes
+                bytes(base, 0, stepDone = sentFiles, force = true) { line(f.bytes) }
+            }
+        })
+        badFile?.let { throw Stop(AppText.get(R.string.job_prepare_app_file_damaged, it)) }
 
         // 6. installd table, 7. session.env.
         step(Step.TABLE)

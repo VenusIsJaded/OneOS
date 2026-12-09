@@ -1628,7 +1628,7 @@ do_begin() {
     fi
     # The last preparation's records: the new one writes its own, and a
     # half-prepared stage has none (the app and the scripts then refuse).
-    to_attic .oneos_stage files.sha256 stage.identity system.raw.id session.env host_installd.table
+    to_attic .oneos_stage files.sha256 stage.identity prop_domain.active system.raw.id session.env host_installd.table
     echo "$B_PROFILE $B_IMAGE $B_SET $B_CODE $E" > "$PLAN" && own "$PLAN" 0644 || die "could not write the plan"
     say "@@OK begin $mode"
 }
@@ -1689,20 +1689,63 @@ do_receive() {
         say "@@OK receive $name"
         return 0
     fi
+    receive_payload "$name" "$bytes" "$sum" "$mode"
+}
+
+# One received file's payload: space check, stream from stdin to .part,
+# verify, put in place, record. Shared by receive (above) and receive-many;
+# stdin must be positioned at the payload. $4 is the mode file_mode gave it.
+receive_payload() {
+    _rp_name=$1; _rp_bytes=$2; _rp_sum=$3; _rp_mode=$4
+    _rp_dst="$STAGE/$_rp_name"
+    if [ -L "$_rp_dst" ] || { [ -e "$_rp_dst" ] && [ ! -f "$_rp_dst" ]; }; then to_attic "$_rp_name"; fi
     set -- $(stat -f -c '%a %S' "$STAGE" 2>/dev/null)
-    [ $# -eq 2 ] && ge "$(awk -v a="$1" -v s="$2" 'BEGIN { printf "%.0f", a * s }')" "$(awk -v b="$bytes" 'BEGIN { printf "%.0f", b + 1073741824 }')" ||
-        refuse "not enough free space for $name"
-    part="$STAGE/incoming/$name.part"
-    rm -f "$part"
-    step "receive $name $bytes"
-    head -c "$bytes" > "$part" || { rm -f "$part"; die "could not write $name"; }
-    got=$(stat -c %s "$part")
-    [ "$got" = "$bytes" ] || { rm -f "$part"; refuse "$name arrived with $got of $bytes bytes"; }
-    step "verify $name"
-    [ "$(sha "$part")" = "$sum" ] || { rm -f "$part"; refuse "$name does not match its SHA-256"; }
-    own "$part" "$mode" && mv -f "$part" "$dst" || die "could not put $name in place"
-    record_received "$sum" "$name"
-    say "@@OK receive $name"
+    [ $# -eq 2 ] && ge "$(awk -v a="$1" -v s="$2" 'BEGIN { printf "%.0f", a * s }')" "$(awk -v b="$_rp_bytes" 'BEGIN { printf "%.0f", b + 1073741824 }')" ||
+        refuse "not enough free space for $_rp_name"
+    _rp_part="$STAGE/incoming/$_rp_name.part"
+    rm -f "$_rp_part"
+    step "receive $_rp_name $_rp_bytes"
+    head -c "$_rp_bytes" > "$_rp_part" || { rm -f "$_rp_part"; die "could not write $_rp_name"; }
+    _rp_got=$(stat -c %s "$_rp_part")
+    [ "$_rp_got" = "$_rp_bytes" ] || { rm -f "$_rp_part"; refuse "$_rp_name arrived with $_rp_got of $_rp_bytes bytes"; }
+    step "verify $_rp_name"
+    [ "$(sha "$_rp_part")" = "$_rp_sum" ] || { rm -f "$_rp_part"; refuse "$_rp_name does not match its SHA-256"; }
+    own "$_rp_part" "$_rp_mode" && mv -f "$_rp_part" "$_rp_dst" || die "could not put $_rp_name in place"
+    record_received "$_rp_sum" "$_rp_name"
+    say "@@OK receive $_rp_name"
+}
+
+# receive-many (rewrite 7): every set file in one su session instead of one
+# fork+launcher per file (~100 per setup). Stream: per file a fixed
+# 160-byte header (<bytes:16> <sha256:64> <name:80>, space-padded, no
+# newline mixing with the payloads) then exactly <bytes> payload bytes.
+# system.raw stays on receive (its cache/link dance is its own). Failure
+# semantics match receive per file: files already placed stay recorded,
+# the failing one refuses/dies exactly as receive would.
+do_receive_many() {
+    [ $# -eq 0 ] || usage "receive-many"
+    need_plan
+    idle_or_refuse
+    _rm_n=0
+    _rm_hdrfile="$STAGE/incoming/.receive_many_hdr.$$"
+    while true; do
+        dd bs=160 count=1 > "$_rm_hdrfile" 2>/dev/null || break
+        [ -s "$_rm_hdrfile" ] || break
+        _rm_bytes=$(cut -c1-16 "$_rm_hdrfile" | tr -d ' ')
+        _rm_sum=$(cut -c17-80 "$_rm_hdrfile" | tr -d ' ')
+        _rm_name=$(cut -c81-160 "$_rm_hdrfile" | tr -d ' ')
+        is_dec "$_rm_bytes" && is_hex64 "$_rm_sum" || usage "receive-many header"
+        [ -n "$_rm_name" ] || usage "receive-many header (no name)"
+        case "$_rm_name" in */*|.*) usage "receive-many header (bad name $_rm_name)" ;; esac
+        [ "$_rm_name" != system.raw ] || refuse "system.raw goes through receive"
+        in_list "$_rm_name" "$P_FILES" || refuse "$_rm_name is not a file of $P_SET"
+        ge 268435456 "$_rm_bytes" || refuse "$_rm_name is too large"
+        mkdir -p "$STAGE/incoming" || die "could not make the incoming folder"
+        receive_payload "$_rm_name" "$_rm_bytes" "$_rm_sum" "$(file_mode "$_rm_name")"
+        _rm_n=$((_rm_n + 1))
+    done
+    rm -f "$_rm_hdrfile"
+    say "@@OK receive-many $_rm_n files"
 }
 
 do_keep_raw() {
@@ -1852,7 +1895,7 @@ do_finish() {
         [ -e "$f" ] || [ -L "$f" ] || continue
         [ -d "$f" ] && [ ! -L "$f" ] && continue
         n=${f##*/}
-        in_list "$n" "$P_FILES system.raw system.raw.id files.sha256 stage.identity session.env host_installd.table .oneos_update" && continue
+        in_list "$n" "$P_FILES system.raw system.raw.id files.sha256 stage.identity prop_domain.active session.env host_installd.table .oneos_update" && continue
         case "$n" in
             *.log|persist_props.snapshot|persist_session.active|guest_locale|guest_props.added|guest_props.overridden|guest_props.boot|guest_props.blanked|guest_props.blanked.boot|\
             host_wifi_on|host_adb_on|host_mobile_data|host_supplicant_svc|host_apex.before|host_apex.after|guest_mntns|guest_rootdev) continue ;;
@@ -3366,13 +3409,13 @@ do_bring_clear() {
 [ -n "$T" ] || [ "$(id -u)" = 0 ] || refuse "not root"
 verb=$1
 case "$verb" in
-    begin|receive|keep-raw|keep-files|table|env|finish|launch|recover|restore|remove|remove-system|reset-data|selfupdate|guest-runtime|guest-module|guest-module-state|bring-collect|bring-clear|bring-forget|bring-catalog|debloat) migrate_legacy stage ;;
+    begin|receive|receive-many|keep-raw|keep-files|table|env|finish|launch|recover|restore|remove|remove-system|reset-data|selfupdate|guest-runtime|guest-module|guest-module-state|bring-collect|bring-clear|bring-forget|bring-catalog|debloat) migrate_legacy stage ;;
     old-list|purge) migrate_legacy copies ;;
 esac
 [ -d "$STAGE" ] && mine "$STAGE" || refuse "$STAGE is not root's folder"
 [ -d "$STAGE/bin" ] && mine "$STAGE/bin" || refuse "$STAGE/bin is not root's folder"
 case "$verb" in
-    begin|receive|keep-raw|keep-files|table|env|finish|launch|recover|restore|remove|remove-system|reset-data|tool-app|purge|selfupdate|guest-module|guest-module-state|bring-collect|bring-clear|bring-forget|bring-catalog|bring-add|debloat|guest-fp-clear) take_lock ;;
+    begin|receive|receive-many|keep-raw|keep-files|table|env|finish|launch|recover|restore|remove|remove-system|reset-data|tool-app|purge|selfupdate|guest-module|guest-module-state|bring-collect|bring-clear|bring-forget|bring-catalog|bring-add|debloat|guest-fp-clear) take_lock ;;
 esac
 [ $# -gt 0 ] && shift
 case "$verb" in
@@ -3381,6 +3424,7 @@ case "$verb" in
     guest-module-state) do_guest_module_state "$@" ;;
     begin) do_begin "$@" ;;
     receive) do_receive "$@" ;;
+    receive-many) do_receive_many "$@" ;;
     keep-raw) do_keep_raw "$@" ;;
     keep-files) do_keep_files "$@" ;;
     table) do_table "$@" ;;

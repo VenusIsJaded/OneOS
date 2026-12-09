@@ -76,6 +76,9 @@ object RootScript {
         GUEST_MODULE_STATE("guest-module-state", Stdin.NONE),
         BEGIN("begin", Stdin.SCRIPT),
         RECEIVE("receive", Stdin.DATA),
+
+        /** Every set file in one run (rewrite 7): fixed 160-byte headers then payloads on stdin. */
+        RECEIVE_MANY("receive-many", Stdin.DATA),
         KEEP_RAW("keep-raw", Stdin.NONE),
 
         /** Set files the stage already has, recorded without being sent again (0.4.42): stdin is the set's sha256 list. */
@@ -246,6 +249,7 @@ object RootScript {
                 arg(1, DEC, "a size")
                 arg(2, HEX64, "a SHA-256")
             }
+            Verb.RECEIVE_MANY -> need(0)
             Verb.KEEP_RAW -> {
                 need(2)
                 arg(0, DEC, "a size")

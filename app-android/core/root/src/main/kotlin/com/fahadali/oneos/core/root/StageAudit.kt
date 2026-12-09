@@ -407,13 +407,15 @@ object ShellScan {
  * phone's user data, reboots, settings, package wipes or mounts.
  */
 object StageAudit {
-    val VERBS = listOf("guest-runtime", "guest-module", "guest-module-state", "begin", "receive", "keep-raw", "keep-files", "table", "env", "finish", "launch", "recover", "old-list", "purge", "restore", "remove", "remove-system", "tool-app", "reset-data", "guest-fp-clear", "selfupdate", "bring-collect", "bring-clear", "bring-status", "bring-forget", "bring-catalog", "bring-add", "debloat")
+    val VERBS = listOf("guest-runtime", "guest-module", "guest-module-state", "begin", "receive", "receive-many", "keep-raw", "keep-files", "table", "env", "finish", "launch", "recover", "old-list", "purge", "restore", "remove", "remove-system", "tool-app", "reset-data", "guest-fp-clear", "selfupdate", "bring-collect", "bring-clear", "bring-status", "bring-forget", "bring-catalog", "bring-add", "debloat")
 
     val ALLOWED: Set<String> = setOf(
         "umask", "[", "echo", "printf", "id", "stat", "awk", "sed", "grep", "sort", "head", "tail", "cut", "tr", "wc",
         "cat", "ls", "mkdir", "mv", "cp", "rm", "chown", "chmod", "sha256sum", "date", "getprop", "pm", "getevent", "du",
         "env", "unset", "export", "set", "read", "exit", "return", "shift", "true", "false", "break", "continue", "exec",
         "trap", "am", "od", "find", "sleep", "wait",
+        // receive-many reads each fixed 160-byte header with dd (output always to a stage file).
+        "dd",
         // copy-on-write staging: a stage links the one verified image in $IMG_CACHE.
         "ln",
         // 0.5.17: tool-app off stops the one process whose program is that app's libtimer.so (tool_pids).
@@ -432,7 +434,7 @@ object StageAudit {
     )
 
     /** Path expressions that are the stage or under it (variables the audit checks the assignments of). */
-    private val STAGE_VARS = setOf("STAGE", "ATTIC", "PLAN", "RECEIVED", "part", "dst", "S", "F", "upd", "upapk", "LOCK", "NEW")
+    private val STAGE_VARS = setOf("STAGE", "ATTIC", "PLAN", "RECEIVED", "part", "dst", "S", "F", "upd", "upapk", "LOCK", "NEW", "_rp_part", "_rp_dst", "_rm_hdrfile")
 
     /** Helpers that write their first argument; their call sites must pass a stage path. */
     private val WRITE_HELPERS = setOf("own", "mkdir_mine", "bring_drop", "bring_aside", "bring_clearout")

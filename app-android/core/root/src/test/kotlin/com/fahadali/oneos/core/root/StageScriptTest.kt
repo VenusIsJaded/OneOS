@@ -73,6 +73,17 @@ class StageScriptTest {
 
         fun receiveRaw() = fr.run(RootScript.Verb.RECEIVE, "system.raw", raw.size.toString(), Hashes.sha256(raw), stdin = raw)
 
+        /** receive-many stream: per file a 160-byte header then the payload. */
+        fun receiveMany(names: Collection<String> = files.keys) = fr.run(
+            RootScript.Verb.RECEIVE_MANY,
+            stdin = names.fold(ByteArray(0)) { acc, n ->
+                val b = files.getValue(n)
+                val header = String.format("%-16s%-64s%-80s", b.size.toString(), Hashes.sha256(b), n).toByteArray()
+                assertEquals(160, header.size)
+                acc + header + b
+            },
+        )
+
         fun table(fingerprint: String = fr.props.getValue("ro.build.fingerprint")): FakeRoot.Run {
             val t = InstalldTableFormat.write(
                 fingerprint, "/system/framework/framework.jar", Hashes.sha256(fr.frameworkJar),
@@ -162,6 +173,30 @@ class StageScriptTest {
         assertEquals(SessionEnv.generate(s.profile), File(stage, "session.env").readText())
         assertFalse(File(stage, "session/current.json").exists())
         assertFalse(File(stage, "takeover_app.log").exists())
+    }
+
+    @Test
+    fun receiveManyPreparesTheWholeStageInOneRun() = eachShell { fr ->
+        val s = Stager(fr)
+        s.ok(s.begin())
+        s.ok(s.receiveMany())
+        assertTrue("receive-many put every file in place:\n${File(fr.stage, "files.sha256").exists()}",
+            s.files.keys.all { File(fr.stage, it).isFile })
+        s.ok(s.receiveRaw())
+        s.ok(s.table())
+        s.ok(s.env())
+        s.ok(s.finish())
+        val sums = ShaList.parse(File(fr.stage, "files.sha256").readText())
+        assertEquals((RootScript.SCRIPTS + s.set.names).toSet(), sums.entries.keys)
+        refused(s.launch(), "test root: every launch check passed")
+        // A bad name in the stream refuses like receive does.
+        val s2 = Stager(fr)
+        s2.ok(s2.begin("keep"))
+        val bad = fr.run(
+            RootScript.Verb.RECEIVE_MANY,
+            stdin = String.format("%-16s%-64s%-80s", "1", "0".repeat(64), "not-a-set-file.apk").toByteArray() + byteArrayOf(120),
+        )
+        refused(bad, "is not a file of")
     }
 
     @Test
