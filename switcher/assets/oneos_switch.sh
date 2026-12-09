@@ -7761,6 +7761,43 @@ if [ "$RETURN_MAX" -gt 0 ]; then
             # setup wizard on screen). From its dismissal, 120 s for the home.
             wm=0; [ \"\$(grep -c 'Dismissing bootanim' /data/local/tmp/ui_activator.log 2>/dev/null)\" -gt \"\${wmbase:-0}\" ] && wm=1
             [ \$wm = 1 ] && [ \$home = 0 ] && wmseen=\$((wmseen + 10))
+            # Boot watch: while the boot animation is still up, snapshot
+            # system_server's thread states and packages.xml growth every
+            # round, and at 40/70/100 s send SIGQUIT: ART dumps every Java
+            # stack to logcat (kept in $LOGS/boot.log) instead of waiting
+            # for the Watchdog's ~60 s blocked-thread dump (a first-boot PM
+            # hang was hard-reset at +52 s, before any dump). In-process
+            # dump only: debuggerd attaches froze S25-family phones (see
+            # the diag_90 stack note below). Mirrored to /sdcard/Download
+            # so a hard reset keeps it. Off: ONEOS_BOOTWATCH=0.
+            if [ \"${ONEOS_BOOTWATCH:-1}\" = 1 ] && [ \$wm = 0 ] && [ \$total -le 120 ]; then
+                [ \$total = 10 ] && : > $STAGE/bootwatch.log
+                SSP=\$(pidof system_server | awk '{print \$NF}')
+                {
+                  echo \"\$(date +%T) t=\${total}s system_server=\${SSP:-none} wm=\$wm home=\$home bootlog=\$(stat -c %s $LOGS/boot.log 2>/dev/null || echo absent)\"
+                  echo \"packages.xml: \$(stat -c '%s %Y' $STAGE/data/system/packages.xml 2>/dev/null || echo absent)\"
+                  if [ -n \"\$SSP\" ]; then
+                    echo \"main: state=\$(awk '{print \$3}' /proc/\$SSP/stat 2>/dev/null) wchan=\$(cat /proc/\$SSP/wchan 2>/dev/null)\"
+                    for tk in /proc/\$SSP/task/*; do
+                      read -r _l < \$tk/stat 2>/dev/null; _l=\${_l##*) }; st=\${_l%% *}
+                      [ \"\$st\" = D ] && echo \"D-thread tid=\${tk##*/} comm=\$(cat \$tk/comm 2>/dev/null) wchan=\$(cat \$tk/wchan 2>/dev/null)\"
+                    done
+                    for pn in artd installd; do
+                      pp=\$(pidof \$pn | awk '{print \$NF}')
+                      [ -n \"\$pp\" ] && echo \"\$pn pid=\$pp state=\$(awk '{print \$3}' /proc/\$pp/stat 2>/dev/null) wchan=\$(cat /proc/\$pp/wchan 2>/dev/null)\"
+                    done
+                  fi
+                } >> $STAGE/bootwatch.log 2>&1
+                cp -f $STAGE/bootwatch.log /sdcard/Download/oneos-bootwatch.log 2>/dev/null || true
+                case \$total in
+                  40|70|100)
+                    if [ -n \"\$SSP\" ]; then
+                      kill -3 \$SSP 2>/dev/null
+                      echo \"\$(date +%T) t=\${total}s SIGQUIT to system_server \$SSP: Java stacks in logcat\" >> $STAGE/bootwatch.log
+                      cp -f $STAGE/bootwatch.log /sdcard/Download/oneos-bootwatch.log 2>/dev/null || true
+                    fi ;;
+                esac
+            fi
             # Display diagnostics from inside the guest (its own screencap and
             # dumpsys talk to its own surfaceflinger), kept in the stage dir.
             dname=''
