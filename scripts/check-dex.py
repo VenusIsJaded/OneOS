@@ -119,55 +119,81 @@ class DexSection:
     """One dex (or one section of a 041 container) parsed and checked."""
 
     def __init__(self, data, base, size):
+        self.full = data
         self.data = data[base:base + size]
         self.base = base
         self.errors = []
         self.class_descriptors = set()
+        self._version = 0
         self._parse()
 
     def _fail(self, msg):
         self.errors.append(msg)
 
     def _u32(self, off):
-        return struct.unpack_from("<I", self.data, off)[0]
+        buf = self.full if self._version >= 41 else self.data
+        return struct.unpack_from("<I", buf, off)[0]
 
     def _u16(self, off):
-        return struct.unpack_from("<H", self.data, off)[0]
+        buf = self.full if self._version >= 41 else self.data
+        return struct.unpack_from("<H", buf, off)[0]
 
-    def _bounds(self, name, count, off, elem):
+    def _fu32(self, off):
+        return struct.unpack_from("<I", self.full, off)[0]
+
+    def _fu16(self, off):
+        return struct.unpack_from("<H", self.full, off)[0]
+
+    def _bounds(self, name, count, off, elem, limit=None):
         if count == 0:
             return
-        if off < HEADER_SIZE or off + count * elem > len(self.data):
+        if limit is None:
+            limit = len(self.full) if self._version >= 41 else len(self.data)
+        if off < HEADER_SIZE or off + count * elem > limit:
             self._fail(f"{name} table out of bounds (size={count}, off={off})")
 
     def _string(self, sid):
+        buf = self.full if self._version >= 41 else self.data
         off = self._string_offs[sid]
-        _, pos = _uleb128(self.data, off, len(self.data))
-        end = self.data.index(b"\x00", pos)
-        return self.data[pos:end].decode("utf-8", "replace")
+        _, pos = _uleb128(buf, off, len(buf))
+        end = buf.index(b"\x00", pos)
+        return buf[pos:end].decode("utf-8", "replace")
 
     def _type_desc(self, tid):
-        sid = struct.unpack_from("<I", self.data, self.type_ids_off + tid * 4)[0]
+        if self._version >= 41:
+            sid = struct.unpack_from("<I", self.full, self.type_ids_off + tid * 4)[0]
+        else:
+            sid = struct.unpack_from("<I", self.data, self.type_ids_off + tid * 4)[0]
         return self._string(sid)
 
     def _proto_sig(self, pid):
-        _, ret_tid, params_off = struct.unpack_from(
-            "<III", self.data, self.proto_ids_off + pid * 12)
+        if self._version >= 41:
+            _, ret_tid, params_off = struct.unpack_from(
+                "<III", self.full, self.proto_ids_off + pid * 12)
+        else:
+            _, ret_tid, params_off = struct.unpack_from(
+                "<III", self.data, self.proto_ids_off + pid * 12)
         params = ""
         if params_off:
-            if params_off + 4 > len(self.data):
+            _lim = len(self.full) if self._version >= 41 else len(self.data)
+            if params_off + 4 > _lim:
                 raise ValueError(f"proto {pid} parameter list out of bounds")
             count = self._u32(params_off)
-            if params_off + 4 + count * 2 > len(self.data):
+            if params_off + 4 + count * 2 > _lim:
                 raise ValueError(f"proto {pid} parameter list out of bounds")
+            _pbuf = self.full if self._version >= 41 else self.data
             params = "".join(
-                self._type_desc(struct.unpack_from("<H", self.data, params_off + 4 + i * 2)[0])
+                self._type_desc(struct.unpack_from("<H", _pbuf, params_off + 4 + i * 2)[0])
                 for i in range(count))
         return f"({params}){self._type_desc(ret_tid)}"
 
     def _method_sig(self, mid):
-        class_idx, proto_idx, name_idx = struct.unpack_from(
-            "<HHI", self.data, self.method_ids_off + mid * 8)
+        if self._version >= 41:
+            class_idx, proto_idx, name_idx = struct.unpack_from(
+                "<HHI", self.full, self.method_ids_off + mid * 8)
+        else:
+            class_idx, proto_idx, name_idx = struct.unpack_from(
+                "<HHI", self.data, self.method_ids_off + mid * 8)
         return f"{self._type_desc(class_idx)}->{self._string(name_idx)}{self._proto_sig(proto_idx)}"
 
     def _parse(self):
@@ -179,16 +205,17 @@ class DexSection:
         if magic[:4] != b"dex\n" or magic[7:8] != b"\x00" or not magic[4:7].isdigit():
             self._fail("bad dex magic")
             return
-        if self._u32(32) != len(d):
-            self._fail(f"file_size {self._u32(32)} != section size {len(d)}")
-        if self._u32(36) != HEADER_SIZE:
-            self._fail(f"header_size {self._u32(36)} != {HEADER_SIZE}")
-        if self._u32(40) != 0x12345678:
-            self._fail(f"endian_tag {self._u32(40):#x} != 0x12345678")
+        self._version = int(magic[4:7])
+        if struct.unpack_from("<I", d, 32)[0] != len(d):
+            self._fail(f"file_size {struct.unpack_from('<I', d, 32)[0]} != section size {len(d)}")
+        if struct.unpack_from("<I", d, 36)[0] < HEADER_SIZE:
+            self._fail(f"header_size {struct.unpack_from('<I', d, 36)[0]} < {HEADER_SIZE}")
+        if struct.unpack_from("<I", d, 40)[0] != 0x12345678:
+            self._fail(f"endian_tag {struct.unpack_from('<I', d, 40)[0]:#x} != 0x12345678")
         # Checksums cover the whole section.
         if bytes(d[12:32]) != hashlib.sha1(d[32:]).digest():
             self._fail("SHA-1 signature mismatch")
-        if self._u32(8) != zlib.adler32(d[12:]) & 0xFFFFFFFF:
+        if struct.unpack_from("<I", d, 8)[0] != zlib.adler32(d[12:]) & 0xFFFFFFFF:
             self._fail("Adler-32 checksum mismatch")
         (self.string_ids_size, self.string_ids_off) = struct.unpack_from("<II", d, 56)
         (self.type_ids_size, self.type_ids_off) = struct.unpack_from("<II", d, 64)
@@ -196,11 +223,15 @@ class DexSection:
         (self.field_ids_size, self.field_ids_off) = struct.unpack_from("<II", d, 80)
         (self.method_ids_size, self.method_ids_off) = struct.unpack_from("<II", d, 88)
         (self.class_defs_size, self.class_defs_off) = struct.unpack_from("<II", d, 96)
-        self._bounds("string_ids", self.string_ids_size, self.string_ids_off, 4)
-        self._bounds("type_ids", self.type_ids_size, self.type_ids_off, 4)
-        self._bounds("proto_ids", self.proto_ids_size, self.proto_ids_off, 12)
-        self._bounds("field_ids", self.field_ids_size, self.field_ids_off, 8)
-        self._bounds("method_ids", self.method_ids_size, self.method_ids_off, 8)
+        # In a 041 container the id tables are shared and their offsets are
+        # container-absolute (string_ids may live in a later section);
+        # class_defs and all data offsets stay section-relative.
+        _lim = len(self.full) if self._version >= 41 else None
+        self._bounds("string_ids", self.string_ids_size, self.string_ids_off, 4, _lim)
+        self._bounds("type_ids", self.type_ids_size, self.type_ids_off, 4, _lim)
+        self._bounds("proto_ids", self.proto_ids_size, self.proto_ids_off, 12, _lim)
+        self._bounds("field_ids", self.field_ids_size, self.field_ids_off, 8, _lim)
+        self._bounds("method_ids", self.method_ids_size, self.method_ids_off, 8, _lim)
         self._bounds("class_defs", self.class_defs_size, self.class_defs_off, 32)
         if self.errors:
             return
@@ -213,28 +244,34 @@ class DexSection:
         d = self.data
         # string_ids: offsets point at uleb128 length + NUL-terminated bytes.
         self._string_offs = []
+        _buf = self.full if self._version >= 41 else d
+        _rd32 = self._fu32 if self._version >= 41 else self._u32
         for i in range(self.string_ids_size):
-            off = self._u32(self.string_ids_off + i * 4)
-            if off < HEADER_SIZE or off >= len(d):
+            off = _rd32(self.string_ids_off + i * 4)
+            if off < HEADER_SIZE or off >= len(_buf):
                 self._fail(f"string {i} offset {off} out of bounds")
                 return
-            _, pos = _uleb128(d, off, len(d))
+            _, pos = _uleb128(_buf, off, len(_buf))
             try:
-                d.index(b"\x00", pos)
+                _buf.index(b"\x00", pos)
             except ValueError:
                 self._fail(f"string {i} at {off} is not NUL-terminated")
                 return
             self._string_offs.append(off)
         # type_ids -> string index in range.
         for i in range(self.type_ids_size):
-            sid = self._u32(self.type_ids_off + i * 4)
+            sid = _rd32(self.type_ids_off + i * 4)
             if sid >= self.string_ids_size:
                 self._fail(f"type {i} string index {sid} out of range")
                 return
         # proto_ids: the first word is the shorty string index, not a type.
         for i in range(self.proto_ids_size):
-            shorty, ret_tid, params_off = struct.unpack_from(
-                "<III", d, self.proto_ids_off + i * 12)
+            if self._version >= 41:
+                shorty, ret_tid, params_off = struct.unpack_from(
+                    "<III", self.full, self.proto_ids_off + i * 12)
+            else:
+                shorty, ret_tid, params_off = struct.unpack_from(
+                    "<III", d, self.proto_ids_off + i * 12)
             if shorty != NO_INDEX and shorty >= self.string_ids_size:
                 self._fail(f"proto {i} shorty string index {shorty} out of range")
                 return
@@ -242,11 +279,11 @@ class DexSection:
                 self._fail(f"proto {i} return type index {ret_tid} out of range")
                 return
             if params_off:
-                if params_off + 4 > len(d) or params_off < HEADER_SIZE:
+                if params_off + 4 > len(_buf) or params_off < HEADER_SIZE:
                     self._fail(f"proto {i} parameter list out of bounds")
                     return
                 count = self._u32(params_off)
-                if params_off + 4 + count * 2 > len(d):
+                if params_off + 4 + count * 2 > len(_buf):
                     self._fail(f"proto {i} parameter list out of bounds")
                     return
                 for j in range(count):
@@ -257,7 +294,7 @@ class DexSection:
         # field_ids.
         for i in range(self.field_ids_size):
             class_idx, type_idx, name_idx = struct.unpack_from(
-                "<HHI", d, self.field_ids_off + i * 8)
+                "<HHI", self.full if self._version >= 41 else d, self.field_ids_off + i * 8)
             if class_idx >= self.type_ids_size or type_idx >= self.type_ids_size:
                 self._fail(f"field {i} type index out of range")
                 return
@@ -267,7 +304,7 @@ class DexSection:
         # method_ids.
         for i in range(self.method_ids_size):
             class_idx, proto_idx, name_idx = struct.unpack_from(
-                "<HHI", d, self.method_ids_off + i * 8)
+                "<HHI", self.full if self._version >= 41 else d, self.method_ids_off + i * 8)
             if class_idx >= self.type_ids_size:
                 self._fail(f"method {i} class type index {class_idx} out of range")
                 return
@@ -281,7 +318,7 @@ class DexSection:
         for i in range(self.class_defs_size):
             (class_idx, _access, super_idx, interfaces_off, source_idx,
              _ann_off, class_data_off, _static_off) = struct.unpack_from(
-                "<IIIIIIII", d, self.class_defs_off + i * 32)
+                "<IIIIIIII", _buf, self.class_defs_off + i * 32)
             if class_idx >= self.type_ids_size:
                 self._fail(f"class_def {i} class type index {class_idx} out of range")
                 return
@@ -299,11 +336,11 @@ class DexSection:
                 self._check_class_data(class_data_off, desc)
 
     def _check_type_list(self, off, what):
-        if off < HEADER_SIZE or off + 4 > len(self.data):
+        if off < HEADER_SIZE or off + 4 > (len(self.full) if self._version >= 41 else len(self.data)):
             self._fail(f"{what} list out of bounds")
             return
         count = self._u32(off)
-        if off + 4 + count * 2 > len(self.data):
+        if off + 4 + count * 2 > (len(self.full) if self._version >= 41 else len(self.data)):
             self._fail(f"{what} list out of bounds")
             return
         for j in range(count):
@@ -312,7 +349,7 @@ class DexSection:
                 return
 
     def _check_class_data(self, off, desc):
-        d = self.data
+        d = self.full if self._version >= 41 else self.data
         if off < HEADER_SIZE or off >= len(d):
             self._fail(f"{desc} class_data out of bounds")
             return
@@ -345,7 +382,7 @@ class DexSection:
                     self._check_code(code_off, desc, method_idx)
 
     def _check_code(self, code_off, desc, method_idx):
-        d = self.data
+        d = self.full if self._version >= 41 else self.data
         if code_off < HEADER_SIZE or code_off + 16 > len(d):
             self._fail(f"{desc} code item at {code_off} out of bounds")
             return

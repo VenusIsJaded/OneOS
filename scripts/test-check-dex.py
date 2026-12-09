@@ -173,6 +173,17 @@ class PureDexTest(unittest.TestCase):
             _, problems = check_dex.check_dex_bytes(blob)
             self.assertTrue(problems, blob[:12])
 
+    def test_dex041_header_size_accepted(self):
+        # Android 17 dexes carry a 120-byte header (041); the verifier must
+        # accept header_size >= 112, not demand exactly 112 (the fixture
+        # builder emits 112, so flip the field and re-sign).
+        dex = bytearray(build_dex(VALID))
+        struct.pack_into("<I", dex, 36, 120)
+        dex[12:32] = hashlib.sha1(bytes(dex[32:])).digest()
+        struct.pack_into("<I", dex, 8, zlib.adler32(bytes(dex[12:])) & 0xFFFFFFFF)
+        _, problems = check_dex.check_dex_bytes(bytes(dex))
+        self.assertEqual(problems, [])
+
     def test_container_both_sections_checked(self):
         both = build_dex(VALID) + build_dex(VALID)
         classes, problems = check_dex.check_dex_bytes(both)
