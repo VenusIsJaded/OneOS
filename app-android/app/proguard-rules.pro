@@ -63,3 +63,7 @@
 -keep class android.os.SystemProperties {
     public static java.lang.String get(java.lang.String);
 }
+
+# oneui-design's QrCodeScanEngine references ML Kit barcode, an optional
+# dependency this app does not ship (found by the first R8 release build).
+-dontwarn com.google.mlkit.**
