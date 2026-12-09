@@ -27,26 +27,45 @@ class Phone:
         self.stamp = self.root / 'stamp'
         self.calls = self.root / 'calls'
         self.drop_target = str(self.root / 'dropped')
+        # Stub guest_root with --sample-read: report any path containing
+        # 'bad', exit 5; empty input (the probe) exits 0.
+        self.guest_root = self.root / 'guest_root_stub'
+        self.guest_root.write_text(
+            '#!/usr/bin/env python3\n'
+            'import sys\n'
+            'if len(sys.argv) < 2 or sys.argv[1] != "--sample-read": sys.exit(2)\n'
+            'bad = 0\n'
+            'for p in sys.stdin.buffer.read().split(b"\\0"):\n'
+            '    if b"bad" in p:\n'
+            '        print(p.decode()); bad = 5\n'
+            'sys.exit(bad)\n')
+        self.guest_root.chmod(0o755)
 
-    def look(self, label):
+    def look(self, label, extra_env=None):
         """(line, exit code, whether the files were read from disk, whether a stamp is left)"""
         self.calls.unlink(missing_ok=True)
         script = ('sync() { echo sync >> "$CALLS"; }\n' +
                   SOURCE.replace('/proc/sys/vm/drop_caches', self.drop_target))
+        env = dict(
+            os.environ,
+            ONEOS_APEX_STAMP=str(self.stamp),
+            ONEOS_APEX_INFO_LIST=str(self.root / 'apex/apex-info-list.xml'),
+            ONEOS_APEX_ROOT=str(self.root / 'apex'),
+            TMPDIR=str(self.root),
+            CALLS=str(self.calls),
+        )
+        if extra_env:
+            env.update(extra_env)
         out = subprocess.run(
             ['/bin/sh', '-c', script, 'check', label],
             capture_output=True,
             text=True,
-            env=dict(
-                os.environ,
-                ONEOS_APEX_STAMP=str(self.stamp),
-                ONEOS_APEX_INFO_LIST=str(self.root / 'apex/apex-info-list.xml'),
-                ONEOS_APEX_ROOT=str(self.root / 'apex'),
-                TMPDIR=str(self.root),
-                CALLS=str(self.calls),
-            ),
+            env=env,
         )
         return out.stdout.strip(), out.returncode, self.calls.exists(), self.stamp.exists()
+
+    def sampled(self, label):
+        return self.look(label, {'ONEOS_GUEST_ROOT': str(self.guest_root)})
 
 
 class HostApexStamp(unittest.TestCase):
@@ -224,6 +243,39 @@ class HostApexIncompleteWalk(unittest.TestCase):
         line, code, _, stamp = self.phone.look('after-inplace')
         self.assertEqual('[after-inplace] host APEXes on /data: 1 modules, 2 files, 0 unreadable (read from disk)', line)
         self.assertEqual((0, True), (code, stamp))
+
+    def test_sampled_look_needs_no_sync_or_drop_and_leaves_the_stamp(self):
+        line, code, disk, stamp = self.phone.sampled('after-inplace')
+        self.assertEqual('[after-inplace] host APEXes on /data: 1 modules, 2 files, 0 unreadable (sampled reads (direct))', line)
+        self.assertEqual((0, False, True), (code, disk, stamp))
+        # The next session's first look still trusts that stamp once.
+        line, code, disk, stamp = self.phone.sampled('before-setup')
+        self.assertEqual(0, code)
+        self.assertFalse(disk)
+        self.assertIn('page cache kept', line)
+
+    def test_sampled_bad_path_fails_closed_without_stamp(self):
+        bad = self.phone.root / 'apex/com.x/lib/badlib.so'
+        bad.write_text('x')
+        line, code, disk, stamp = self.phone.sampled('after-inplace')
+        self.assertIn('1 unreadable:', line)
+        self.assertIn(str(bad), line)
+        self.assertEqual((1, False, False), (code, disk, stamp))
+
+    def test_full_env_forces_the_whole_file_readback(self):
+        line, code, disk, stamp = self.phone.look(
+            'after-inplace',
+            {'ONEOS_GUEST_ROOT': str(self.phone.guest_root), 'ONEOS_APEX_FULL': '1'})
+        self.assertEqual('[after-inplace] host APEXes on /data: 1 modules, 2 files, 0 unreadable (read from disk)', line)
+        self.assertEqual((0, True, True), (code, disk, stamp))
+
+    def test_old_guest_root_without_sample_read_falls_back(self):
+        old = self.phone.root / 'guest_root_old'
+        old.write_text('#!/bin/sh\nexit 2\n')
+        old.chmod(0o755)
+        line, code, disk, stamp = self.phone.look('after-inplace', {'ONEOS_GUEST_ROOT': str(old)})
+        self.assertIn('(read from disk)', line)
+        self.assertEqual((0, True, True), (code, disk, stamp))
 
 
 if __name__ == '__main__':

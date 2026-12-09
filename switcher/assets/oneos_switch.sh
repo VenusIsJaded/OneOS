@@ -685,7 +685,11 @@ wait "$_dp1" "$_dp2" "$_dp3" 2>/dev/null
 echo "preflight: display id done $(date +%T)"
 grep -E 'activeMode=|[{]id=[0-9]+, hwcId=|peakRefreshRate=' "$STAGE/display_sf_host.txt" | head -n 120 | cut -c1-400 >> "$STAGE/display_modes_host.log"
 echo "preflight: display sf done $(date +%T)"
-timeout 10 dumpsys display 2>/dev/null > "$STAGE/display_host.txt"
+# The parallel dump above normally fills this; only re-dump when it timed
+# out empty or without the mode lines the grep below needs (a second full
+# dumpsys display on the switch path costs seconds for the same bytes).
+grep -q 'mSupportedModes' "$STAGE/display_host.txt" 2>/dev/null ||
+    timeout 10 dumpsys display 2>/dev/null > "$STAGE/display_host.txt"
 timeout 5 dumpsys vibrator_manager 2>/dev/null > "$STAGE/vibrator_host.txt"
 # Lines cut at 3000 characters; a longer DisplayDeviceInfo keeps its panel port and
 # brightnessMaximum at the end, which guest_props.sh and guest_prepare.sh read (0.5.11:

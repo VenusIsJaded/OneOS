@@ -211,6 +211,77 @@ else
     sed 's/^/[Pivoted Root]   /' /data/derive_classpath.log 2>/dev/null | head -5
 fi
 
+# OneOS: odrefresh overlaps the service bring-up below instead of blocking
+# zygote. The compile decision (collector, jar stamp, fast path) is made
+# here, right after derive_classpath; the compile attempts themselves run
+# in a background subshell while vold/SurfaceFlinger/audio start, and the
+# odrefresh step near zygote waits for it and does the stamp/collector
+# bookkeeping. Nothing between here and zygote reads the boot image
+# odrefresh writes (all native services), and odrefresh already runs at
+# nice 10. ONEOS_GUEST_ODREFRESH=0 and ONEOS_GUEST_JIT_ZYGOTE=1 keep the
+# old behaviour (the JIT gate is normalised again at the JIT block below;
+# the raw values read the same here: unset or garbage JIT means 0).
+ODR=/apex/com.android.art/bin/odrefresh
+ODR_BG_PID=""; ODR_FAST=0
+if [ "${ONEOS_GUEST_ODREFRESH:-1}" != 0 ] && [ "${ONEOS_GUEST_JIT_ZYGOTE:-0}" != 1 ] && [ -x "$ODR" ]; then
+    ADC=/data/misc/apexdata/com.android.art
+    GCNOW="enable_uffd_gc=$(getprop ro.dalvik.vm.enable_uffd_gc)"
+    if [ "$(getprop ro.dalvik.vm.enable_uffd_gc)" = true ] &&
+       [ "$(getprop persist.device_config.runtime_native_boot.force_disable_uffd_gc)" != true ]; then
+        CCWANT=false
+    else
+        CCWANT=true
+    fi
+    boot_cc() { # the boot image's concurrent-copying value, or nothing
+        [ -f "$ADC/dalvik-cache/arm64/boot.oat" ] &&
+            head -c 4194304 "$ADC/dalvik-cache/arm64/boot.oat" 2>/dev/null | tr '\0' '\n' | grep -A 1 -x concurrent-copying | sed -n 2p
+    }
+    odrefresh_compile() { # the compile attempts; sets rc and CCHAVE
+        nice -n 10 timeout 300 "$ODR" --compile > /data/odrefresh.log 2>&1; rc=$?
+        if [ ! -f "$ADC/dalvik-cache/arm64/boot.art" ]; then
+            echo "--- no boot image of the guest's own after --compile (exit $rc): --force-compile" >> /data/odrefresh.log
+            nice -n 10 timeout 300 "$ODR" --force-compile >> /data/odrefresh.log 2>&1; rc=$?
+        else
+            case "$rc" in
+                0|79|80|81|82|124) ;;
+                *) if [ -n "$JARS" ] && [ "$(cat "$ADC/oneos_jars" 2>/dev/null)" != "$JARS" ]; then
+                       echo "--- --compile ended with exit $rc and the jars are not the ones the artifacts were made from: --force-compile" >> /data/odrefresh.log
+                       nice -n 10 timeout 300 "$ODR" --force-compile >> /data/odrefresh.log 2>&1; rc=$?
+                   else
+                       echo "--- --compile ended with exit $rc; the jars are the ones the artifacts were made from: kept" >> /data/odrefresh.log
+                   fi ;;
+            esac
+        fi
+        CCHAVE=$(boot_cc)
+        if [ -n "$CCHAVE" ] && [ "$CCHAVE" != "$CCWANT" ] && [ $(( $(date +%s) - t0 )) -lt 120 ]; then
+            echo "--- boot image concurrent-copying $CCHAVE, the zygote's $CCWANT: removed, --force-compile once more" >> /data/odrefresh.log
+            rm -rf "$ADC/dalvik-cache" "$ADC/cache-info.xml"
+            nice -n 10 timeout 240 "$ODR" --force-compile >> /data/odrefresh.log 2>&1; rc=$?
+            CCHAVE=$(boot_cc)
+        fi
+    }
+    mkdir -p "$ADC" /data/misc/odrefresh
+    CCHAVE=$(boot_cc)
+    if [ -d "$ADC/dalvik-cache" ] && { [ "$(cat "$ADC/oneos_gc" 2>/dev/null)" != "$GCNOW" ] || { [ -n "$CCHAVE" ] && [ "$CCHAVE" != "$CCWANT" ]; }; }; then
+        rm -rf "$ADC/dalvik-cache" "$ADC/cache-info.xml" "$ADC/oneos_gc"
+        echo "[Pivoted Root] odrefresh: artifacts made for another collector removed ($GCNOW now; their concurrent-copying ${CCHAVE:-unknown}, the zygote's $CCWANT)"
+    fi
+    _oifs=$IFS; IFS=:
+    # shellcheck disable=SC2086
+    set -- ${BOOTCLASSPATH:-} ${SYSTEMSERVERCLASSPATH:-} ${STANDALONE_SYSTEMSERVER_JARS:-}
+    IFS=$_oifs
+    JARS=$([ $# -gt 0 ] && stat -L -c '%s %Y %n' "$@" 2>/dev/null | cksum 2>/dev/null | awk '{ print $1 "-" $2 }')
+    t0=$(date +%s)
+    if [ -f "$ADC/dalvik-cache/arm64/boot.art" ] && [ -f "$ADC/dalvik-cache/arm64/boot.oat" ] &&
+       [ "$CCHAVE" = "$CCWANT" ] && [ -n "$JARS" ] && [ "$(cat "$ADC/oneos_jars" 2>/dev/null)" = "$JARS" ]; then
+        ODR_FAST=1
+        echo "odrefresh fast-path: boot.art/boot.oat current ($JARS, concurrent-copying $CCHAVE)" > /data/odrefresh.log
+    else
+        ( odrefresh_compile; echo "$rc" > /data/odrefresh.rc; echo "$CCHAVE" > /data/odrefresh.cc; echo "$t0" > /data/odrefresh.t0 ) </dev/null >/dev/null 2>&1 &
+        ODR_BG_PID=$!
+    fi
+fi
+
 # OneOS: every guest process, not just zygote, needs the guest class paths:
 # app_process tools (oplus_defrag's defrag_wrap, settings/cmd/am run by the
 # switch through nsenter) aborted with "Unable to find class
@@ -3997,26 +4068,52 @@ case "${ONEOS_GUEST_ODREFRESH:-}" in
     0|1) ;;
     *) ONEOS_GUEST_ODREFRESH=1 ;;
 esac
-if [ "$ONEOS_GUEST_ODREFRESH" = 1 ] && [ "$ONEOS_GUEST_JIT_ZYGOTE" != 1 ] && [ -x "$ODR" ]; then
+if [ -n "${ODR_BG_PID:-}" ]; then
+    # Compile ran in the background since derive_classpath; collect it.
+    wait "$ODR_BG_PID" 2>/dev/null
+    rc=$(cat /data/odrefresh.rc 2>/dev/null || echo 81)
+    CCHAVE=$(cat /data/odrefresh.cc 2>/dev/null)
+    t0=$(cat /data/odrefresh.t0 2>/dev/null || date +%s)
+elif [ "${ODR_FAST:-0}" = 1 ]; then
+    rc=0; t0=$(date +%s)
+elif [ "$ONEOS_GUEST_ODREFRESH" = 1 ] && [ "$ONEOS_GUEST_JIT_ZYGOTE" != 1 ] && [ -x "$ODR" ]; then
+    # Fallback (background start did not run: gate read differently there):
+    # the same decision and compile, inline, as before the overlap existed.
     ADC=/data/misc/apexdata/com.android.art
     GCNOW="enable_uffd_gc=$(getprop ro.dalvik.vm.enable_uffd_gc)"
-    # The collector the zygote will run (ART's SysPropSaysUffdGc on a uffd kernel):
-    # CMC, without read barriers, only with ro.dalvik.vm.enable_uffd_gc true and the
-    # force_disable flag off; CC otherwise. A boot image is usable only when its oat
-    # header's "concurrent-copying" says the same. The twelfth CN run's zygote ran CC
-    # and refused the guest's boot image ("read barrier state mismatch (oat file:
-    # false, runtime: true)"): artifacts made under One UI's CMC had stayed, because
-    # odrefresh --compile checks the jars, not the collector, and oneos_gc was
-    # written whatever odrefresh did. The header is read now, before and after.
     if [ "$(getprop ro.dalvik.vm.enable_uffd_gc)" = true ] &&
        [ "$(getprop persist.device_config.runtime_native_boot.force_disable_uffd_gc)" != true ]; then
         CCWANT=false
     else
         CCWANT=true
     fi
-    boot_cc() { # the boot image's concurrent-copying value, or nothing
+    boot_cc() {
         [ -f "$ADC/dalvik-cache/arm64/boot.oat" ] &&
             head -c 4194304 "$ADC/dalvik-cache/arm64/boot.oat" 2>/dev/null | tr '\0' '\n' | grep -A 1 -x concurrent-copying | sed -n 2p
+    }
+    odrefresh_compile() {
+        nice -n 10 timeout 300 "$ODR" --compile > /data/odrefresh.log 2>&1; rc=$?
+        if [ ! -f "$ADC/dalvik-cache/arm64/boot.art" ]; then
+            echo "--- no boot image of the guest's own after --compile (exit $rc): --force-compile" >> /data/odrefresh.log
+            nice -n 10 timeout 300 "$ODR" --force-compile >> /data/odrefresh.log 2>&1; rc=$?
+        else
+            case "$rc" in
+                0|79|80|81|82|124) ;;
+                *) if [ -n "$JARS" ] && [ "$(cat "$ADC/oneos_jars" 2>/dev/null)" != "$JARS" ]; then
+                       echo "--- --compile ended with exit $rc and the jars are not the ones the artifacts were made from: --force-compile" >> /data/odrefresh.log
+                       nice -n 10 timeout 300 "$ODR" --force-compile >> /data/odrefresh.log 2>&1; rc=$?
+                   else
+                       echo "--- --compile ended with exit $rc; the jars are the ones the artifacts were made from: kept" >> /data/odrefresh.log
+                   fi ;;
+            esac
+        fi
+        CCHAVE=$(boot_cc)
+        if [ -n "$CCHAVE" ] && [ "$CCHAVE" != "$CCWANT" ] && [ $(( $(date +%s) - t0 )) -lt 120 ]; then
+            echo "--- boot image concurrent-copying $CCHAVE, the zygote's $CCWANT: removed, --force-compile once more" >> /data/odrefresh.log
+            rm -rf "$ADC/dalvik-cache" "$ADC/cache-info.xml"
+            nice -n 10 timeout 240 "$ODR" --force-compile >> /data/odrefresh.log 2>&1; rc=$?
+            CCHAVE=$(boot_cc)
+        fi
     }
     mkdir -p "$ADC" /data/misc/odrefresh
     CCHAVE=$(boot_cc)
@@ -4024,77 +4121,37 @@ if [ "$ONEOS_GUEST_ODREFRESH" = 1 ] && [ "$ONEOS_GUEST_JIT_ZYGOTE" != 1 ] && [ -
         rm -rf "$ADC/dalvik-cache" "$ADC/cache-info.xml" "$ADC/oneos_gc"
         echo "[Pivoted Root] odrefresh: artifacts made for another collector removed ($GCNOW now; their concurrent-copying ${CCHAVE:-unknown}, the zygote's $CCWANT)"
     fi
-    # The jars the artifacts are made from (the boot class path's and the system
-    # server's: size, time and path). Only for the case below where odrefresh
-    # itself cannot say whether its artifacts are current.
     _oifs=$IFS; IFS=:
     # shellcheck disable=SC2086
     set -- ${BOOTCLASSPATH:-} ${SYSTEMSERVERCLASSPATH:-} ${STANDALONE_SYSTEMSERVER_JARS:-}
     IFS=$_oifs
     JARS=$([ $# -gt 0 ] && stat -L -c '%s %Y %n' "$@" 2>/dev/null | cksum 2>/dev/null | awk '{ print $1 "-" $2 }')
     t0=$(date +%s)
-    # Fast path across soft reboots and same-image switches: when a complete boot
-    # image with matching GC collector (CCWANT) and matching jar checksums
-    # (oneos_jars) already sits in $ADC/dalvik-cache/arm64, skip invoking
-    # odrefresh --compile (which on soft reboots deleted boot.art on exit 81 and
-    # triggered a 10 s --force-compile of all 93 files).
     if [ -f "$ADC/dalvik-cache/arm64/boot.art" ] && [ -f "$ADC/dalvik-cache/arm64/boot.oat" ] &&
        [ "$CCHAVE" = "$CCWANT" ] && [ -n "$JARS" ] && [ "$(cat "$ADC/oneos_jars" 2>/dev/null)" = "$JARS" ]; then
         rc=0
         echo "odrefresh fast-path: boot.art/boot.oat current ($JARS, concurrent-copying $CCHAVE)" > /data/odrefresh.log
     else
-        nice -n 10 timeout 300 "$ODR" --compile > /data/odrefresh.log 2>&1; rc=$?
+        odrefresh_compile
     fi
-    # odrefresh takes the image's own primary boot image as usable and compiles only
-    # the mainline extension on top of it, which dex2oat cannot load (OneOS's
-    # framework.jar), and aborts in no time (thirteenth run: 0 files). Without a boot
-    # image of the guest's own yet: all of it, once.
-    if [ ! -f "$ADC/dalvik-cache/arm64/boot.art" ]; then
-        echo "--- no boot image of the guest's own after --compile (exit $rc): --force-compile" >> /data/odrefresh.log
-        nice -n 10 timeout 300 "$ODR" --force-compile >> /data/odrefresh.log 2>&1; rc=$?
-    else
-        # odrefresh died instead of answering (ColorOS 17 trial, 11-10: exit 134,
-        # "assertion hasLastUpdateMillis() failed" on a module list entry;
-        # guest_prepare.sh gives every entry one now): its artifacts were not
-        # checked. Kept while the jars are the ones they were made from (ART
-        # checks the checksums itself and would only fall back to compiling in
-        # memory); other jars, after an update of the stage: all of it, once.
-        case "$rc" in
-            0|79|80|81|82|124) ;;
-            *) if [ -n "$JARS" ] && [ "$(cat "$ADC/oneos_jars" 2>/dev/null)" != "$JARS" ]; then
-                   echo "--- --compile ended with exit $rc and the jars are not the ones the artifacts were made from: --force-compile" >> /data/odrefresh.log
-                   nice -n 10 timeout 300 "$ODR" --force-compile >> /data/odrefresh.log 2>&1; rc=$?
-               else
-                   echo "--- --compile ended with exit $rc; the jars are the ones the artifacts were made from: kept" >> /data/odrefresh.log
-               fi ;;
-        esac
-    fi
-    case "$rc" in
-        0|80) [ -n "$JARS" ] && [ -f "$ADC/dalvik-cache/arm64/boot.art" ] && echo "$JARS" > "$ADC/oneos_jars" ;;
-    esac
-    CCHAVE=$(boot_cc)
-    # Once more only while the whole step stays near the 300 s the zygote waits for.
-    if [ -n "$CCHAVE" ] && [ "$CCHAVE" != "$CCWANT" ] && [ $(( $(date +%s) - t0 )) -lt 120 ]; then
-        echo "--- boot image concurrent-copying $CCHAVE, the zygote's $CCWANT: removed, --force-compile once more" >> /data/odrefresh.log
-        rm -rf "$ADC/dalvik-cache" "$ADC/cache-info.xml"
-        nice -n 10 timeout 240 "$ODR" --force-compile >> /data/odrefresh.log 2>&1; rc=$?
-        CCHAVE=$(boot_cc)
-    fi
-    if [ -n "$CCHAVE" ] && [ "$CCHAVE" != "$CCWANT" ]; then
-        # Never leave the zygote a boot image it refuses (it then builds one in memory
-        # in every start): without one it takes the image's, as before odrefresh.
-        rm -rf "$ADC/dalvik-cache" "$ADC/cache-info.xml" "$ADC/oneos_gc"
-        echo "[Pivoted Root] odrefresh: !!! its boot image is for the other collector (concurrent-copying $CCHAVE, the zygote's $CCWANT) after a second compile; removed"
-    elif [ -n "$CCHAVE" ]; then
-        echo "$GCNOW" > "$ADC/oneos_gc"
-    fi
-    # ART's odrefresh exit codes (exit_code.h): 0 okay, 79 compilation required,
-    # 80 compiled, 81 compilation failed, 82 cleanup failed.
-    case "$rc" in 0) w="current" ;; 79) w="compilation needed" ;; 80) w="compiled" ;; 81) w="compilation failed" ;; 82) w="cleanup failed" ;; 124) w="timed out" ;; *) w="exit $rc" ;; esac
-    echo "[Pivoted Root] odrefresh: $w in $(( $(date +%s) - t0 )) s ($(ls "$ADC/dalvik-cache/arm64" 2>/dev/null | wc -l) files in $ADC/dalvik-cache/arm64, concurrent-copying ${CCHAVE:-none}, the zygote's $CCWANT; /data/odrefresh.log)"
 else
     echo "[Pivoted Root] odrefresh: not run (ONEOS_GUEST_ODREFRESH=$ONEOS_GUEST_ODREFRESH, JIT zygote $ONEOS_GUEST_JIT_ZYGOTE)"
 fi
+case "$rc" in
+    0|80) [ -n "$JARS" ] && [ -f "$ADC/dalvik-cache/arm64/boot.art" ] && echo "$JARS" > "$ADC/oneos_jars" ;;
+esac
+if [ -n "$CCHAVE" ] && [ "$CCHAVE" != "$CCWANT" ]; then
+    rm -rf "$ADC/dalvik-cache" "$ADC/cache-info.xml" "$ADC/oneos_gc"
+    echo "[Pivoted Root] odrefresh: !!! its boot image is for the other collector (concurrent-copying $CCHAVE, the zygote's $CCWANT) after a second compile; removed"
+elif [ -n "$CCHAVE" ]; then
+    echo "$GCNOW" > "$ADC/oneos_gc"
+fi
+    # ART's odrefresh exit codes (exit_code.h): 0 okay, 79 compilation required,
+    # 80 compiled, 81 compilation failed, 82 cleanup failed.
+    if [ -n "${rc:-}" ]; then
+        case "$rc" in 0) w="current" ;; 79) w="compilation needed" ;; 80) w="compiled" ;; 81) w="compilation failed" ;; 82) w="cleanup failed" ;; 124) w="timed out" ;; *) w="exit $rc" ;; esac
+        echo "[Pivoted Root] odrefresh: $w in $(( $(date +%s) - t0 )) s ($(ls "$ADC/dalvik-cache/arm64" 2>/dev/null | wc -l) files in $ADC/dalvik-cache/arm64, concurrent-copying ${CCHAVE:-none}, the zygote's $CCWANT; /data/odrefresh.log)"
+    fi
 # Bring apps (0.4.75): the owner chose user apps on One UI and `bring-collect`
 # copied each one's APKs and its One UI data into /data/oneos_bring. Only the
 # restore script is written here; the UI Activator (oneos_switch.sh) runs it

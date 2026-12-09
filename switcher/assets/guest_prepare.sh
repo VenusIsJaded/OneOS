@@ -9084,13 +9084,18 @@ for cp_id in $chcon_pids; do wait "$cp_id" 2>/dev/null || true; done
 for d in data/user data/user_de; do
     [ -e "$STAGE/$d" ] || continue
     $BB chcon u:object_r:system_data_file:s0 "$STAGE/$d" 2>/dev/null || true
+    # Parallel like the blanket passes above: each non-zero user's tree is
+    # independent, and phones accumulate users (work profiles, secondary).
+    chcon_pids=""
     for u in "$STAGE/$d"/*; do
         [ -e "$u" ] || continue
         case "${u##*/}" in
             0) ;;
-            *) $BB chcon -h -R u:object_r:system_data_file:s0 "$u" 2>/dev/null || true ;;
+            *) $BB chcon -h -R u:object_r:system_data_file:s0 "$u" 2>/dev/null &
+               chcon_pids="$chcon_pids $!" ;;
         esac
     done
+    for cp_id in $chcon_pids; do wait "$cp_id" 2>/dev/null || true; done
 done
 # OneOS (0.4.44): an app folder keeps the label the guest gave it. Until 0.4.43 every app
 # folder went back to a bare "app_data_file:s0" here on each switch, and the guest's installd
