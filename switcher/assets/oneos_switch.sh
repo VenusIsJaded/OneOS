@@ -4217,7 +4217,7 @@ while true; do
                 pho=\$(\$PHO_FG /system/bin/cmd overlay fabricate --target com.android.settings --name OneOSPixelHalOff com.android.settings:bool/config_pixel_hal_features 0x12 0x0 2>&1 | tr '\\n' ' ' | cut -c1-120)
                 if \$PHO_FG /system/bin/cmd overlay list com.android.settings 2>/dev/null | grep -q 'OneOSPixelHalOff'; then
                     phe=\$(\$PHO_FG /system/bin/cmd overlay enable --user 0 com.android.shell:OneOSPixelHalOff 2>&1 | tr '\\n' ' ' | cut -c1-120)
-                    echo \"[UI Activator] fingerprint: Google Settings' Pixel HAL features off (config_pixel_hal_features; not an optical sensor)\${phe:+: \$phe}\"
+                    echo \"[UI Activator] fingerprint: Google Settings Pixel HAL features off - config_pixel_hal_features, not an optical sensor\${phe:+: \$phe}\"
                 else
                     echo \"[UI Activator] fingerprint: no config_pixel_hal_features in this Settings, left as it is\${pho:+ (\$pho)}\"
                 fi
@@ -4868,7 +4868,7 @@ while true; do
                         [ \"\$WANT_SW\" = 1 ] && MULTI_SW=1
                     fi
                 fi
-                echo \"[UI Activator] multi stub (\$MULTI_FLAGS): \$(head -n 3 $STAGE/edm_stub.log 2>/dev/null | tr '\n' '; ' || true); edm=\$(timeout 10 service check edmnativehelper 2>&1 | tr -d '\n'); cam=\$(timeout 10 service check media.camera.worker 2>&1 | tr -d '\n')\"
+                echo \"[UI Activator] multi stub \$MULTI_FLAGS: \$(head -n 3 $STAGE/edm_stub.log 2>/dev/null | tr '\n' '; ' || true); edm=\$(timeout 10 service check edmnativehelper 2>&1 | tr -d '\n'); cam=\$(timeout 10 service check media.camera.worker 2>&1 | tr -d '\n')\"
                 # HyperOS's gaze alert (Privacy Display: someone else is looking): Xiaomi's AON sensing
                 # service stand-in (patches/OneOSAon.java, in the same dex; guest_props.sh sets
                 # ro.miui.support.aon.facev2=1 so that com.xiaomi.aon asks for it). It counts faces with the
@@ -4877,7 +4877,7 @@ while true; do
                 if [ $GUEST_MIUI = 1 ] && [ \"${ONEOS_GUEST_AON:-1}\" = 1 ] && [ \"\$(getprop ro.miui.support.aon.facev2)\" = 1 ]; then
                     ($BB nohup $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/env CLASSPATH=/data/oneos_edm_stub.dex /system/bin/app_process /system/bin OneOSAon \$PID > $STAGE/aon_stub.log 2>&1 </dev/null &)
                     sleep 2
-                    echo \"[UI Activator] AON stub (HyperOS gaze alert): \$(head -n 1 $STAGE/aon_stub.log 2>/dev/null | tr -d '\n' || true)\"
+                    echo \"[UI Activator] AON stub - HyperOS gaze alert: \$(head -n 1 $STAGE/aon_stub.log 2>/dev/null | tr -d '\n' || true)\"
                 fi
                 # Samsung's call mic modes (Standard, Voice focus) in HyperOS (patches/OneOSMicMode.java, in the same
                 # dex): One UI's MicModeManager sets l_mic_input_control_mode (internet calls) and
@@ -4923,10 +4923,10 @@ while true; do
             if [ $GUEST_MIUI = 1 ] && [ \"${ONEOS_GUEST_MI_PAGES:-1}\" = 1 ]; then
                 if [ \"\$($BB nsenter -t \$PID -m /system/bin/getprop ro.vendor.audio.dolby.dax.support 2>/dev/null)\" != true ]; then
                     $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/pm disable com.miui.misound/com.miui.misound.HeadsetSettingsActivity >/dev/null 2>&1 &&
-                        echo \"[UI Activator] Mi Sound's settings page off (this phone has no Xiaomi sound effect)\"
+                        echo \"[UI Activator] Mi Sound settings page off - this phone has no Xiaomi sound effect\"
                 fi
                 $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/pm disable-user --user 0 com.miui.cloudservice >/dev/null 2>&1 &&
-                    echo \"[UI Activator] Mi Cloud off (no device id it accepts on a Galaxy)\"
+                    echo \"[UI Activator] Mi Cloud off - no device id it accepts on a Galaxy\"
             fi
             # Samsung's speaker tuning (experiment, 0.4.58). One UI's audioserver
             # runs Dolby (DAX3 with Samsung's speaker endpoint tuning), SoundBooster
@@ -4976,7 +4976,7 @@ while true; do
                         if [ \"\$ax_was_on\" = 1 ]; then
                             for ap in \$(/system/bin/pidof com.oplus.persist.multimedia 2>/dev/null); do kill \"\$ap\" 2>/dev/null || true; done
                         fi
-                        echo \"[UI Activator] sound fx: disabled com.oplus.audio.effectcenter/.service.AudioxService (stops 3 s AudioFlinger retry loop)\"
+                        echo \"[UI Activator] sound fx: disabled com.oplus.audio.effectcenter/.service.AudioxService - stops 3 s AudioFlinger retry loop\"
                     }
                 fi
             fi
@@ -5079,7 +5079,7 @@ while true; do
                                 $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/am force-stop com.qti.dpmserviceapp >/dev/null 2>&1 || true
                                 $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/am stopservice com.qti.dpmserviceapp/.dataservices >/dev/null 2>&1 || true
                             fi
-                            echo \"[UI Activator] qti trim: disabled \$qp (non-QTI host)\"
+                            echo \"[UI Activator] qti trim: disabled \$qp - non-QTI host\"
                         }
                     fi
                 done
@@ -5501,7 +5501,7 @@ while true; do
                 LM_KB=\$(awk '/^MemTotal:/ { print \$2; exit }' /proc/meminfo 2>/dev/null)
                 case \"\$LM_KB\" in
                     ''|*[!0-9]*)
-                        echo \"[UI Activator] Background freezer: use_freezer=\${FRZ_NOW:-?} debounce=5000 ms (AOSP cgroup v2 freezer)\" ;;
+                        echo \"[UI Activator] Background freezer: use_freezer=\${FRZ_NOW:-?} debounce=5000 ms - AOSP cgroup v2 freezer\" ;;
                     *)
                         if [ \"\$LM_KB\" -lt 11000000 ]; then
                             timeout 10 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/cmd device_config put activity_manager max_cached_processes 20 >/dev/null 2>&1 || true
@@ -5511,9 +5511,9 @@ while true; do
                                     ( sleep 30; kill -0 \$PID 2>/dev/null && timeout 10 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/env CLASSPATH=/data/oneos_edm_stub.dex /system/bin/app_process /system/bin OneOSEdmStub --set-process-limit -1 ) >/dev/null 2>&1 </dev/null &
                                 fi
                             fi
-                            echo \"[UI Activator] Background freezer & RAM: use_freezer=\${FRZ_NOW:-?} debounce=5000 ms, max_cached_processes=20, process_limit=-1 (host \${LM_KB} kB)\"
+                            echo \"[UI Activator] Background freezer & RAM: use_freezer=\${FRZ_NOW:-?} debounce=5000 ms, max_cached_processes=20, process_limit=-1 - host \${LM_KB} kB\"
                         else
-                            echo \"[UI Activator] Background freezer: use_freezer=\${FRZ_NOW:-?} debounce=5000 ms (host \${LM_KB} kB, default cache limit kept)\"
+                            echo \"[UI Activator] Background freezer: use_freezer=\${FRZ_NOW:-?} debounce=5000 ms - host \${LM_KB} kB, default cache limit kept\"
                         fi ;;
                 esac
             fi
@@ -5579,7 +5579,7 @@ while true; do
                     if [ \"\$oaa_keep\" = 1 ]; then
                         echo \"[UI Activator] OPPO AI OAA fallback: kept existing OAA/\$oaa_id payload\"
                     elif [ -f \"\$oaa_ver/.oneos_odm_ai\" ] && [ \"\$(cat \"\$oaa_ver/.oneos_odm_ai\" 2>/dev/null)\" = \"\$oaa_st\" ] && [ -f \"\$oaa_lib/libaiboost.so\" ]; then
-                        echo \"[UI Activator] OPPO AI OAA fallback: OAA/\$oaa_id/1000 already up to date (uid \$ai_uid)\"
+                        echo \"[UI Activator] OPPO AI OAA fallback: OAA/\$oaa_id/1000 already up to date - uid \$ai_uid\"
                     elif { [ -d \"\$oaa_root\" ] || { mkdir -p \"\$oaa_root\" && $BB chown \"\$ai_uid:\$ai_uid\" \"\$oaa_root\" && chmod 755 \"\$oaa_root\" && { $BB chcon \"\$oaa_ctx\" \"\$oaa_root\" 2>/dev/null || true; }; }; } &&
                          rm -rf \"\$oaa_ver\" && mkdir -p \"\$oaa_lib\" && cp $STAGE/odm_ai/lib64/libaiboost.so \"\$oaa_lib/\" &&
                          { [ ! -d $STAGE/odm_ai/lib64/aiframe ] || cp -R $STAGE/odm_ai/lib64/aiframe \"\$oaa_lib/\"; } &&
@@ -5589,7 +5589,7 @@ while true; do
                         find \"\$oaa_base\" -type d -exec chmod 755 {} +
                         find \"\$oaa_base\" -type f -exec chmod 644 {} +
                         $BB chcon -R \"\$oaa_ctx\" \"\$oaa_base\" 2>/dev/null || true
-                        echo \"[UI Activator] OPPO AI OAA fallback: seeded OAA/\$oaa_id/1000 for com.oplus.aiunit (uid \$ai_uid)\"
+                        echo \"[UI Activator] OPPO AI OAA fallback: seeded OAA/\$oaa_id/1000 for com.oplus.aiunit - uid \$ai_uid\"
                     else
                         echo \"[UI Activator] OPPO AI OAA fallback: failed to stage OAA/\$oaa_id/1000\"
                     fi

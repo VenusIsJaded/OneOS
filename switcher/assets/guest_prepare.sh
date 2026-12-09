@@ -745,7 +745,7 @@ if [ "${ONEOS_PROP_DOMAIN:-1}" = 1 ] && [ -x "$STAGE/guest_root" ]; then
             # for the broker's ctl.* forwarding (guest_start binds the
             # broker's own socket over property_service in the namespace).
             : > "$ROOTFS/dev/socket/.oneos_host_property_service" 2>/dev/null || true
-            mount --bind /dev/socket/property_service "$ROOTFS/dev/socket/.oneos_host_property_service" 2>/dev/null || true
+            $BB mount --bind /dev/socket/property_service "$ROOTFS/dev/socket/.oneos_host_property_service" 2>/dev/null || true
             : > "$STAGE/prop_domain.active"
             echo "Property domain: private property areas bound (guest_props seeds them; ONEOS_PROP_DOMAIN=0 keeps the shared area)"
         else
