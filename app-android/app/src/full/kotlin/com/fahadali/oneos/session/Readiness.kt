@@ -87,8 +87,9 @@ object Readiness {
         }
         val launch = SessionPrefs.lastLaunch(app) ?: return
         if (!launch.logsCollected && launch.endedSince() && logsTriedFor != launch.sessionId && check.phase == StageCheck.Phase.DONE) {
-            logsTriedFor = launch.sessionId
-            LogJob.start(app, auto = true)
+            // Only a started collection counts as tried: a start dropped
+            // because a mutating job began meanwhile is retried next tick.
+            if (LogJob.start(app, auto = true)) logsTriedFor = launch.sessionId
         }
     }
 }

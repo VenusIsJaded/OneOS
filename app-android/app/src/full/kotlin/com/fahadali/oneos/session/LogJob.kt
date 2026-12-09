@@ -92,8 +92,13 @@ object LogJob : BackgroundJob<LogJob.State>(State(), "oneos-logs") {
     }
 
     /** [auto]: Readiness started it after a return (no dialog: read-only, redacted, kept on the phone until shared). */
-    fun start(ctx: Context, auto: Boolean = false) {
-        if (state.busy || StageCheck.state.busy || PrepareJob.state.busy || LaunchJob.state.busy) return
+    fun start(ctx: Context, auto: Boolean = false): Boolean {
+        // StageCheck does not block a collection: both only read (its FULL
+        // check, installd derivation included, runs for a minute or more
+        // after a session, and a manual Collect tap then vanished with no
+        // feedback, the old bundle still offered as "collect again").
+        // Prepare and Launch still do: they write the stage being read.
+        if (state.busy || PrepareJob.state.busy || LaunchJob.state.busy) return false
         val app = ctx.applicationContext
         skipping = false
         update(State(Phase.RUNNING, AppText.get(R.string.job_prepare_checking_root), auto = auto, sessionId = SessionPrefs.lastLaunch(app)?.sessionId))
@@ -104,6 +109,7 @@ object LogJob : BackgroundJob<LogJob.State>(State(), "oneos-logs") {
                 else update(state.copy(phase = Phase.FAILED, detail = null, message = e.message ?: e.javaClass.simpleName))
             }
         }
+        return true
     }
 
     /** [onDone]: on the main thread once the restore ran, true when root said OK (0.5.59: the screen that asked carries on). */
