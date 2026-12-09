@@ -208,6 +208,8 @@ class StageScriptTest {
     fun receiveManyPreparesTheWholeStageInOneRun() = eachShell { fr ->
         val s = Stager(fr)
         s.ok(s.begin())
+        // guest_root bootstraps by single receive first, exactly as PrepareJob does.
+        s.ok(s.receive("guest_root"))
         s.ok(s.receiveMany())
         assertTrue("receive-many put every file in place:\n${File(fr.stage, "files.sha256").exists()}",
             s.files.keys.all { File(fr.stage, it).isFile })

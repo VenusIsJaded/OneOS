@@ -733,7 +733,7 @@ if [ "${ONEOS_PROP_DOMAIN:-1}" = 1 ] && [ -x "$STAGE/guest_root" ]; then
         "$STAGE/guest_root" --prop-seed "$STAGE/prop_areas" "$_pd_probe" >/dev/null 2>&1; _pd_rc=$?
     fi
     rm -f "$_pd_probe"
-    if [ "$_pd_rc" != 2 ]; then
+    if [ "$_pd_rc" = 0 ] || [ "$_pd_rc" = 1 ]; then
         $BB umount -l "$STAGE/prop_areas" 2>/dev/null || true
         if { $BB mount -t tmpfs -o size=128m,mode=755,context=u:object_r:property_data_file:s0 tmpfs "$STAGE/prop_areas" 2>/dev/null ||
              $BB mount -t tmpfs -o size=128m,mode=755 tmpfs "$STAGE/prop_areas"; } &&

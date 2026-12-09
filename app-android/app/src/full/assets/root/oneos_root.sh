@@ -1734,7 +1734,7 @@ do_receive_many() {
     # Probe: an older guest_root answers --recv-batch with its usage error
     # (exit 2); the new one exits 0 on the empty stream.
     printf '' | "$STAGE/guest_root" --recv-batch "$STAGE/incoming" "$_rm_manifest" >/dev/null 2>&1; _rm_rc=$?
-    [ "$_rm_rc" != 2 ] || { rm -f "$_rm_manifest"; die "receive-many needs a newer guest_root (update the prepared system to this build)"; }
+    [ "$_rm_rc" = 0 ] || { rm -f "$_rm_manifest"; die "receive-many needs a newer guest_root (update the prepared system to this build)"; }
     "$STAGE/guest_root" --recv-batch "$STAGE/incoming" "$_rm_manifest" > "$_rm_log"; _rm_rc=$?
     _rm_n=0; _rm_bad=""
     while read -r _rm_st _rm_sha _rm_name _rm_reason; do

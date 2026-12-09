@@ -546,6 +546,23 @@ object PrepareJob : BackgroundJob<PrepareJob.State>(State(), "oneos-prepare") {
         bytes(base, 0, stepDone = sentFiles, force = true) {
             if (toSend.isEmpty()) AppText.get(R.string.job_prepare_all_in_place, files.size) else AppText.get(R.string.job_prepare_some_in_place, keptNames.size, files.size)
         }
+        // Bootstrap: receive-many is executed by the stage's guest_root, so
+        // guest_root itself always goes first by single receive when the
+        // stage does not already hold the current bytes (keptNames). A fresh
+        // stage has no guest_root to probe, and the batch would die before
+        // it could stage the very binary it runs on.
+        val boot = toSend.firstOrNull { it.name == "guest_root" }
+        val manyFiles = if (boot != null) toSend - boot else toSend
+        if (boot != null) {
+            val md0 = MessageDigest.getInstance("SHA-256")
+            var sent0 = 0L
+            verb(app, Step.FILES, RootScript.Verb.RECEIVE, listOf(boot.name, boot.bytes.toString(), boot.sha256), RootShell.Feed { out ->
+                AppAssets.open(app, boot).use { input -> sent0 = copy(input, out, md0) }
+            })
+            if (sent0 != boot.bytes || Hashes.hex(md0.digest()) != boot.sha256) throw Stop(AppText.get(R.string.job_prepare_app_file_damaged, boot.name))
+            base += boot.bytes
+            sentFiles += boot.bytes
+        }
         // One receive-many run for every file (rewrite 7): one su session
         // instead of one fork+launcher per file. Per file: a fixed 160-byte
         // header (<bytes:16><sha256:64><name:80>, space-padded), then the
@@ -554,12 +571,15 @@ object PrepareJob : BackgroundJob<PrepareJob.State>(State(), "oneos-prepare") {
         // SetDownloader computed in its write loop, and no separate verify
         // pass re-opens the asset or the downloaded copy here.
         var badFile: String? = null
-        val many = RootVerbs.run(app, RootScript.Verb.RECEIVE_MANY, emptyList(), RootShell.Feed { out ->
-            for ((i, f) in toSend.withIndex()) {
+        val baseBeforeMany = base
+        val sentBeforeMany = sentFiles
+        val manyOffset = if (boot != null) 1 else 0
+        val many = if (manyFiles.isEmpty()) null else RootVerbs.run(app, RootScript.Verb.RECEIVE_MANY, emptyList(), RootShell.Feed { out ->
+            for ((i, f) in manyFiles.withIndex()) {
                 val fileBase = base
                 val stepBase = sentFiles
                 // "File 3 of 9 · 120 MB of 600 MB": files sent of those that changed, bytes of the whole set.
-                fun line(n: Long) = AppText.get(R.string.job_prepare_file_progress, i + 1, toSend.size, Units.bytes(stepBase + n), Units.bytes(filesBytes))
+                fun line(n: Long) = AppText.get(R.string.job_prepare_file_progress, i + 1 + manyOffset, toSend.size, Units.bytes(stepBase + n), Units.bytes(filesBytes))
                 bytes(fileBase, 0, stepDone = stepBase, force = true) { line(0) }
                 require(f.name.length <= 80) { "file name too long for receive-many: ${f.name}" }
                 out.write(String.format("%-16s%-64s%-80s", f.bytes.toString(), f.sha256, f.name).toByteArray(Charsets.US_ASCII))
@@ -578,16 +598,16 @@ object PrepareJob : BackgroundJob<PrepareJob.State>(State(), "oneos-prepare") {
             }
         }) { detail(stepText(it)) }
         if (cancelled) throw Stop(STOPPED)
-        if (!many.ok && many.problem?.contains("newer guest_root") == true) {
+        if (many != null && !many.ok && many.problem?.contains("newer guest_root") == true) {
             // The staged guest_root predates --recv-batch (an app update over
             // an older prepared stage): send file by file. receive also
             // stages the new guest_root, so the next setup is one session.
-            base = filesBytes - toSend.sumOf { it.bytes }
-            sentFiles = 0
-            for ((i, f) in toSend.withIndex()) {
+            base = baseBeforeMany
+            sentFiles = sentBeforeMany
+            for ((i, f) in manyFiles.withIndex()) {
                 val fileBase = base
                 val stepBase = sentFiles
-                fun line(n: Long) = AppText.get(R.string.job_prepare_file_progress, i + 1, toSend.size, Units.bytes(stepBase + n), Units.bytes(filesBytes))
+                fun line(n: Long) = AppText.get(R.string.job_prepare_file_progress, i + 1 + manyOffset, toSend.size, Units.bytes(stepBase + n), Units.bytes(filesBytes))
                 bytes(fileBase, 0, stepDone = stepBase, force = true) { line(0) }
                 val md = MessageDigest.getInstance("SHA-256")
                 var sent = 0L
@@ -601,7 +621,7 @@ object PrepareJob : BackgroundJob<PrepareJob.State>(State(), "oneos-prepare") {
                 sentFiles += f.bytes
                 bytes(base, 0, stepDone = sentFiles, force = true) { line(f.bytes) }
             }
-        } else {
+        } else if (many != null) {
             if (!many.ok) throw Stop(AppText.get(R.string.job_prepare_step_problem, Step.FILES.label, many.problem))
             if (many.reply.infos.isNotEmpty() || many.reply.results.isNotEmpty()) update(state.copy(infos = state.infos + many.reply.infos + many.reply.results))
             badFile?.let { throw Stop(AppText.get(R.string.job_prepare_app_file_damaged, it)) }
