@@ -280,11 +280,32 @@ bin_patch() { # <src> <dst> <expected-sha256|->
         COPYPATCH_OK=0
         [ -x "$STAGE/guest_root" ] && "$STAGE/guest_root" --plan /dev/null >/dev/null 2>&1 && COPYPATCH_OK=1
     fi
+    # Staging cache (rewrite 4): every patcher's output is a pure function
+    # of its pinned input, named here by the expected output SHA-256. A
+    # hit copies the cache file (still fused-verified against that SHA)
+    # instead of re-patching; a miss patches and populates the cache.
+    # In-place patches ($1 = $2) never cache.
+    if [ "$3" != - ] && [ "$1" != "$2" ] && [ -f "$STAGE/.binpatch_cache/$3" ]; then
+        if [ "$COPYPATCH_OK" = 1 ]; then
+            : > "$_bp_spec.empty"
+            _bp_got=$("$STAGE/guest_root" --copy-patch "$STAGE/.binpatch_cache/$3" "$2" "$_bp_spec.empty" 2>/dev/null) &&
+                [ "$_bp_got" = "$3" ] && { rm -f "$_bp_spec" "$_bp_spec.empty"; return 0; }
+            rm -f "$_bp_spec.empty"
+            echo "WARNING: cached patch $3 did not verify; re-patching"
+        elif cp "$STAGE/.binpatch_cache/$3" "$2" 2>/dev/null &&
+             [ "$($BB sha256sum "$2" 2>/dev/null | cut -d' ' -f1)" = "$3" ]; then
+            rm -f "$_bp_spec"; return 0
+        fi
+    fi
     if [ "$COPYPATCH_OK" = 1 ]; then
         _bp_got=$("$STAGE/guest_root" --copy-patch "$1" "$2" "$_bp_spec" 2>/dev/null) || { rm -f "$_bp_spec"; return 1; }
         rm -f "$_bp_spec"
-        [ "$3" = - ] || [ "$_bp_got" = "$3" ]
-        return
+        if [ "$3" = - ] || [ "$_bp_got" = "$3" ]; then
+            [ "$3" = - ] || [ "$1" = "$2" ] || { mkdir -p "$STAGE/.binpatch_cache" 2>/dev/null && cp "$2" "$STAGE/.binpatch_cache/$3" 2>/dev/null || true; }
+            [ "$3" = - ] || [ "$_bp_got" = "$3" ]
+            return
+        fi
+        return 1
     fi
     [ "$1" = "$2" ] || cp "$1" "$2" || { rm -f "$_bp_spec"; return 1; }
     while read -r _bp_seek _bp_dash _bp_hex; do
@@ -297,7 +318,12 @@ bin_patch() { # <src> <dst> <expected-sha256|->
         printf "$_bp_esc" | $BB dd of="$2" bs=1 seek=$((0x$_bp_seek)) conv=notrunc 2>/dev/null || { rm -f "$_bp_spec"; return 1; }
     done < "$_bp_spec"
     rm -f "$_bp_spec"
-    [ "$3" = - ] || [ "$($BB sha256sum "$2" | cut -d' ' -f1)" = "$3" ]
+    if [ "$3" = - ] || [ "$($BB sha256sum "$2" | cut -d' ' -f1)" = "$3" ]; then
+        [ "$3" = - ] || [ "$1" = "$2" ] || { mkdir -p "$STAGE/.binpatch_cache" 2>/dev/null && cp "$2" "$STAGE/.binpatch_cache/$3" 2>/dev/null || true; }
+        [ "$3" = - ] || [ "$($BB sha256sum "$2" | cut -d' ' -f1)" = "$3" ]
+        return
+    fi
+    return 1
 }
 bin_patch_file() { bin_patch "$1" "$1" "$2"; } # <file> <expected|->: patch in place
 
