@@ -107,9 +107,26 @@ copy_app() { # <package> <name>
     fi
     rm -rf "$new"
     mkdir "$new" && mkdir -p "$new/lib/arm64" || { WHY="cannot create $new"; return 1; }
-    while IFS= read -r source; do
-        cp "$source" "$new/${source##*/}" || { WHY="cannot copy $source (space?)"; return 1; }
-    done < "$CACHE/.$name.paths"
+    # One native plan run for all copies when the stage's guest_root has
+    # --plan (it reflinks same-fs copies instead of writing every byte);
+    # an older guest_root answers the empty-plan probe with its usage
+    # error and the cp loop below runs as before.
+    gr_plan=""
+    if [ -z "${GR_PLAN_OK:-}" ] && [ -x "$STAGE/guest_root" ] &&
+       "$STAGE/guest_root" --plan /dev/null >/dev/null 2>&1; then GR_PLAN_OK=1; fi
+    if [ "${GR_PLAN_OK:-0}" = 1 ]; then
+        gr_plan="$new/.copyplan.$$"
+        : > "$gr_plan" || { WHY="cannot write the copy plan"; return 1; }
+        while IFS= read -r source; do
+            printf 'copy\t%s\t%s\n' "$source" "$new/${source##*/}" >> "$gr_plan"
+        done < "$CACHE/.$name.paths"
+        "$STAGE/guest_root" --plan "$gr_plan" || { rm -f "$gr_plan"; WHY="cannot copy the APKs (space?)"; return 1; }
+        rm -f "$gr_plan"
+    else
+        while IFS= read -r source; do
+            cp "$source" "$new/${source##*/}" || { WHY="cannot copy $source (space?)"; return 1; }
+        done < "$CACHE/.$name.paths"
+    fi
     for apk in "$new"/*.apk; do
         # BusyBox awk treats the doubled slash escapes as the end of the
         # regex. Match path components instead, and check both commands:

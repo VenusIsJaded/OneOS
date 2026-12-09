@@ -127,7 +127,7 @@ class ColorOSScreenRecorderGlPatchTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Expected exactly one match"):
             sr_gl_patch.patch(apk_missing)
 
-    def test_guest_prepare_shell_wiring_and_octal_payloads(self):
+    def test_guest_prepare_shell_wiring_and_spec_payloads(self):
         gp_bytes = GUEST_PREPARE.read_bytes()
         self.assertNotIn(b"\r", gp_bytes, "guest_prepare.sh must use LF line endings")
         gp = gp_bytes.decode("utf-8")
@@ -140,13 +140,13 @@ class ColorOSScreenRecorderGlPatchTest(unittest.TestCase):
         self.assertIn("ColorOS ScreenRecorder: RenderGLTask bound for 30/60 FPS on non-QTI GPU", gp)
 
         fn_block = gp.split("coloros_screenrecorder_gl_patch()", 1)[1].split("    )\n", 1)[0]
-        dd_matches = re.findall(r"printf '((?:\\[0-7]{3})+)' \| \$BB dd of=\"\$2\" bs=1 seek=(\d+) conv=notrunc", fn_block)
-        self.assertEqual(6, len(dd_matches))
+        # bin_patch spec lines ("<offset-hex> - <bytes-hex>") replace the old
+        # printf|dd octal payloads; the bytes are the same.
+        spec_matches = re.findall(r"^([0-9a-f]+) - ([0-9a-f]+)$", fn_block, re.M)
+        self.assertEqual(6, len(spec_matches))
+        self.assertIn('bin_patch "$1" "$2" "$expected"', fn_block)
 
-        decoded_payloads = [
-            bytes(int(m, 8) for m in oct_str.split("\\")[1:])
-            for oct_str, _ in dd_matches
-        ]
+        decoded_payloads = [bytes.fromhex(h) for _, h in spec_matches]
         # Payloads [0] and [5] are matching local + central CRC32s; [2], [3], [4] are our 3 DEX edits
         self.assertEqual(decoded_payloads[0], decoded_payloads[5])
         self.assertEqual(sr_gl_patch.NEW_USE_GL_GATE, decoded_payloads[2])

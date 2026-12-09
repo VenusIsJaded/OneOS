@@ -111,10 +111,12 @@ plain_dir_tree() { # <dir>: true iff dir is a real directory with no symlink ins
 # another, but each one starts a busybox process, and that startup is most of
 # its cost (section 9 makes about 104 independent binds). On the S25 Ultra
 # 104 binds took 580-770 ms one after another and 270-360 ms through the plan.
-# Independent mounts are written to a plan and made together by mplan_run(),
-# a bounded number of busybox shells at a time. Only mounts whose targets are
-# distinct, and that no later step in the same block reads, belong in a plan;
-# anything ordered stays a plain "$BB mount" call.
+# Independent mounts are written to a plan and made together by mplan_run():
+# by guest_root --plan in one process when the stage's binary has it
+# (rewrite 1; the executor parallelises in-process), else by a bounded
+# number of busybox shells. Only mounts whose targets are distinct, and
+# that no later step in the same block reads, belong in a plan; anything
+# ordered stays a plain "$BB mount" call.
 #
 # Each line is <op> TAB <source> TAB <target>. Ops: bind (stderr kept),
 # bind-q (stderr dropped, as the old "2>/dev/null" sites had it) and rbind.
@@ -161,6 +163,34 @@ mplan_run() { # [jobs]: make the plan; 0 when all were made, 1 when some failed
     if [ "$_mp_lines" -eq 0 ]; then
         mplan_clean
         return 0
+    fi
+    # Native executor first (rewrite 1): one guest_root --plan process makes
+    # every mount in-process (barrier-parallel inside it) instead of a
+    # busybox shell per worker. An older guest_root answers the empty-plan
+    # probe with its usage error (exit 2) and the worker shells below run.
+    if [ -z "${GR_PLAN_OK:-}" ]; then
+        GR_PLAN_OK=0
+        [ -x "$STAGE/guest_root" ] && "$STAGE/guest_root" --plan /dev/null >/dev/null 2>&1 && GR_PLAN_OK=1
+    fi
+    if [ "$GR_PLAN_OK" = 1 ]; then
+        _mpn="$MPLAN.native"
+        _mp_raw="$MPLAN_FAIL.raw"
+        if awk -F'\t' 'BEGIN { OFS = "\t" }
+            $1 == "bind" || $1 == "bind-q" { print "mount", "-", $2, $3, "bind", "-" }
+            $1 == "rbind" { print "mount", "-", $2, $3, "rbind", "-" }
+            END { print "barrier" }' "$MPLAN" > "$_mpn" 2>/dev/null && [ -s "$_mpn" ]; then
+            "$STAGE/guest_root" --plan "$_mpn" 2>"$_mp_raw"; _mp_rc=$?
+            awk -F'\t' 'NR == FNR { dst[FNR] = $3; next }
+                /^FAIL / { split($0, a, " "); if (dst[a[2]] != "") print dst[a[2]] }' "$MPLAN" "$_mp_raw" > "$MPLAN_FAIL" 2>/dev/null
+            awk -F'\t' 'NR == FNR { op[FNR] = $1; next }
+                /^FAIL / { split($0, a, " "); if (op[a[2]] != "" && op[a[2]] != "bind-q") print }' "$MPLAN" "$_mp_raw" >&2
+            while IFS= read -r _mp_line; do
+                [ -n "$_mp_line" ] && MPLAN_FAILED="$MPLAN_FAILED $_mp_line"
+            done < "$MPLAN_FAIL"
+            [ -n "$MPLAN_FAILED" ] && _mp_rc=1
+            mplan_clean
+            return "$_mp_rc"
+        fi
     fi
     _mp_jobs=$1
     case "$_mp_jobs" in
@@ -230,6 +260,47 @@ done < "$chunk"
     mplan_clean
     return "$_mp_bad"
 }
+# OneOS: native binary patching for the runtime patchers below. One
+# guest_root --copy-patch call replaces cp + N printf|dd (2 forks each,
+# printf external under mksh) + the output sha256sum: it copies
+# (FICLONE/copy_file_range where the fs allows), pwrites every hunk from
+# the spec and prints the result's SHA-256, which the caller compares
+# with the expected one exactly as the old trailing sha256sum check did.
+# Hunks arrive on stdin as "<offset-hex> - <new-bytes-hex>" lines (the old
+# bytes are not verified: the destination SHA-256 is, as before). A stage
+# guest_root without --copy-patch (probed once, exit 2 like mplan) falls
+# back to the same cp + printf|dd + sha256sum mechanics driven by the
+# same spec, so an older stage still patches.
+COPYPATCH_OK=""
+_binpatch_n=0
+bin_patch() { # <src> <dst> <expected-sha256|->
+    _bp_spec="$STAGE/.binpatch.$$.${_binpatch_n}"; _binpatch_n=$((_binpatch_n + 1))
+    cat > "$_bp_spec" || return 1
+    if [ -z "$COPYPATCH_OK" ]; then
+        COPYPATCH_OK=0
+        [ -x "$STAGE/guest_root" ] && "$STAGE/guest_root" --plan /dev/null >/dev/null 2>&1 && COPYPATCH_OK=1
+    fi
+    if [ "$COPYPATCH_OK" = 1 ]; then
+        _bp_got=$("$STAGE/guest_root" --copy-patch "$1" "$2" "$_bp_spec" 2>/dev/null) || { rm -f "$_bp_spec"; return 1; }
+        rm -f "$_bp_spec"
+        [ "$3" = - ] || [ "$_bp_got" = "$3" ]
+        return
+    fi
+    [ "$1" = "$2" ] || cp "$1" "$2" || { rm -f "$_bp_spec"; return 1; }
+    while read -r _bp_seek _bp_dash _bp_hex; do
+        [ -n "$_bp_seek" ] && [ "$_bp_dash" = - ] && [ -n "$_bp_hex" ] || continue
+        _bp_esc=""; _bp_rest=$_bp_hex
+        while [ ${#_bp_rest} -ge 2 ]; do
+            _bp_esc="$_bp_esc\\x$(echo "$_bp_rest" | cut -c1-2)"
+            _bp_rest=$(echo "$_bp_rest" | cut -c3-)
+        done
+        printf "$_bp_esc" | $BB dd of="$2" bs=1 seek=$((0x$_bp_seek)) conv=notrunc 2>/dev/null || { rm -f "$_bp_spec"; return 1; }
+    done < "$_bp_spec"
+    rm -f "$_bp_spec"
+    [ "$3" = - ] || [ "$($BB sha256sum "$2" | cut -d' ' -f1)" = "$3" ]
+}
+bin_patch_file() { bin_patch "$1" "$1" "$2"; } # <file> <expected|->: patch in place
+
 # The framework jars must be the ones built with the storage, installd and
 # power guards (scripts/make-overlays.sh records their hashes in guards.txt).
 if [ ! -f "$STAGE/guards.txt" ]; then
@@ -2865,25 +2936,26 @@ fi
 # Offsets and CRCs are generated by scripts/oneui95-media-chip-patch.py.
 oneui95_hide_media_chip() ( # <pinned SystemUI.apk> <temporary APK>
     case "$($BB sha256sum "$1" | cut -d' ' -f1)" in
-        fd1e6fb5daa5785d172d05c5c9ce8904e7fa2858661abd4664a0bddaef98b928)
-            cp "$1" "$2" &&
-            printf '\321\301\026\173' | $BB dd of="$2" bs=1 seek=14664 conv=notrunc 2>/dev/null &&
-            printf '\007\333\214\132\320\055\251\267\360\367\000\105\006\206\011\354\272\044\361\321\016\055\232\234' | $BB dd of="$2" bs=1 seek=24938740 conv=notrunc 2>/dev/null &&
-            printf '\002' | $BB dd of="$2" bs=1 seek=29559229 conv=notrunc 2>/dev/null &&
-            printf '\321\301\026\173' | $BB dd of="$2" bs=1 seek=88814398 conv=notrunc 2>/dev/null || return 1
-            expected=dc42d20eb10acc7bfc9e58254659b72f2f87c4c946a69cad4f3881f2ea205360
-            ;;
-        e553e3a094bcbab84279ca6d17741204ebfe9853bee60e52016c96cecfdc9b33)
-            cp "$1" "$2" &&
-            printf '\337\063\047\307' | $BB dd of="$2" bs=1 seek=88797198 conv=notrunc 2>/dev/null &&
-            printf '\206\214\147\325\252\205\072\070\123\070\256\322\150\161\174\340\137\361\302\337\125\343\372\070' | $BB dd of="$2" bs=1 seek=113723616 conv=notrunc 2>/dev/null &&
-            printf '\002' | $BB dd of="$2" bs=1 seek=118344105 conv=notrunc 2>/dev/null &&
-            printf '\337\063\047\307' | $BB dd of="$2" bs=1 seek=142476094 conv=notrunc 2>/dev/null || return 1
-            expected=4953db136ec59ad16a8cc0b05aefa610af85634ff02297344e3f786d3acac377
-            ;;
+    fd1e6fb5daa5785d172d05c5c9ce8904e7fa2858661abd4664a0bddaef98b928)
+    expected=dc42d20eb10acc7bfc9e58254659b72f2f87c4c946a69cad4f3881f2ea205360
+    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+3948 - d1c1167b
+17c88f4 - 07db8c5ad02da9b7f0f70045068609ecba24f1d10e2d9a9c
+1c309bd - 02
+54b333e - d1c1167b
+HUNKS
+        ;;
+    e553e3a094bcbab84279ca6d17741204ebfe9853bee60e52016c96cecfdc9b33)
+    expected=4953db136ec59ad16a8cc0b05aefa610af85634ff02297344e3f786d3acac377
+    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+54af00e - df3327c7
+6c748e0 - 868c67d5aa853a385338aed268717ce05ff1c2df55e3fa38
+70dc9a9 - 02
+87e033e - df3327c7
+HUNKS
+        ;;
         *) return 1 ;;
     esac
-    [ "$($BB sha256sum "$2" | cut -d' ' -f1)" = "$expected" ]
 )
 
 oneui95_bind_systemui() {
@@ -3151,58 +3223,65 @@ coloros_services_fod_wake_expected() {
 }
 coloros_services_fod_wake_patch() ( # <pinned services_patched.jar> <temporary JAR> [skip_verify]
     case "$($BB sha256sum "$1" | cut -d' ' -f1)" in
-        091bb1664c3057e0b60ae656a2160e74528f1443c1e288fa19b23cdbeba1e5d9)
-            { [ "$1" = "$2" ] || cp "$1" "$2"; } &&
-            printf '\147\346\110\300' | $BB dd of="$2" bs=1 seek=12172935 conv=notrunc 2>/dev/null &&
-            printf '\017\333\176\224\210\237\357\030\067\272\327\076\361\173\050\134\030\202\356\242\104\264\302\326' | $BB dd of="$2" bs=1 seek=12172971 conv=notrunc 2>/dev/null &&
-            printf '\070\013\012\000\125\240\135\005\070\000\003\000\016\000\023\013\030\000\050\004\016\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=17926767 conv=notrunc 2>/dev/null &&
-            printf '\075\002\004\000\016\000\000\000\330\013\013\377\075\013\003\000\050\002\016\000\026\000\017\000\161\040\233\347\020\000\022\002\050\337\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=17926961 conv=notrunc 2>/dev/null &&
-            printf '\071\003\062\000\122\003\152\005\063\023\007\000\131\001\137\005\131\002\152\005\016\000\131\001\152\005\023\006\012\000\026\004\024\000\161\040\355\027\124\000\160\020\001\045\000\000\012\003\071\003\032\000\330\006\006\377\074\006\363\377\131\001\137\005\131\002\152\005\016\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=17927499 conv=notrunc 2>/dev/null &&
-            printf '\160\020\376\044\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=17927671 conv=notrunc 2>/dev/null &&
-            printf '\160\040\373\044\103\000\160\040\365\044\103\000\032\000\230\044\161\020\003\045\000\000\000\000' | $BB dd of="$2" bs=1 seek=17927743 conv=notrunc 2>/dev/null &&
-            printf '\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=17929031 conv=notrunc 2>/dev/null &&
-            printf '\147\346\110\300' | $BB dd of="$2" bs=1 seek=44779124 conv=notrunc 2>/dev/null || return 1
-            expected=6fee4640e0721af72761b94d28bbd308d87e4143b5b644dcba382ffd38ef5d3a
-            ;;
-        f025a06d1c99809129ea56643825e3a002d159e7cc149843563b03908ee594ae)
-            { [ "$1" = "$2" ] || cp "$1" "$2"; } &&
-            printf '\237\331\372\261' | $BB dd of="$2" bs=1 seek=4438 conv=notrunc 2>/dev/null &&
-            printf '\134\057\007\215\076\275\047\255\330\363\005\343\027\146\223\114\230\265\166\362\123\071\165\056' | $BB dd of="$2" bs=1 seek=4501 conv=notrunc 2>/dev/null &&
-            printf '\026\004\210\023\161\040\221\107\124\000\000\000\000\000\156\020\110\340\006\000\014\003\022\004\162\060\064\341\143\004\016\000' | $BB dd of="$2" bs=1 seek=11446701 conv=notrunc 2>/dev/null &&
-            printf '\123\334\320\077' | $BB dd of="$2" bs=1 seek=12173375 conv=notrunc 2>/dev/null &&
-            printf '\041\115\344\304\122\063\306\365\304\356\136\346\355\001\021\072\317\202\264\152\362\036\106\116' | $BB dd of="$2" bs=1 seek=12173437 conv=notrunc 2>/dev/null &&
-            printf '\016\000\000\000' | $BB dd of="$2" bs=1 seek=17928125 conv=notrunc 2>/dev/null &&
-            printf '\070\013\041\000\075\002\004\000\016\000\000\000\125\240\132\005\071\000\374\377\022\020\063\013\007\000\160\040\375\044\272\000\023\013\032\000\330\013\013\377\066\013\003\000\050\356\026\000\017\000\161\040\256\347\020\000\022\002\050\322\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=17928457 conv=notrunc 2>/dev/null &&
-            printf '\160\020\377\044\011\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=17929019 conv=notrunc 2>/dev/null &&
-            printf '\160\040\367\044\103\000\032\000\232\044\161\020\004\045\000\000\161\000\000\045\000\000\000\000' | $BB dd of="$2" bs=1 seek=17929061 conv=notrunc 2>/dev/null &&
-            printf '\016\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=17932881 conv=notrunc 2>/dev/null &&
-            printf '\032\001\204\044\161\020\017\045\001\000\014\002\032\000\232\044\156\040\135\347\040\000\012\000\071\000\051\000\026\002\030\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=17933287 conv=notrunc 2>/dev/null &&
-            printf '\032\001\211\044\161\040\022\045\020\000' | $BB dd of="$2" bs=1 seek=17934193 conv=notrunc 2>/dev/null &&
-            printf '\237\331\372\261' | $BB dd of="$2" bs=1 seek=44782871 conv=notrunc 2>/dev/null &&
-            printf '\123\334\320\077' | $BB dd of="$2" bs=1 seek=44782952 conv=notrunc 2>/dev/null || return 1
-            expected=26132857dfab871519d490fdc96216b2255756c93be7b929d290609eda192cd0
-            ;;
+    091bb1664c3057e0b60ae656a2160e74528f1443c1e288fa19b23cdbeba1e5d9)
+    expected=6fee4640e0721af72761b94d28bbd308d87e4143b5b644dcba382ffd38ef5d3a
+    [ "${3:-0}" = 1 ] && expected=-
+    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+b9be87 - 67e648c0
+b9beab - 0fdb7e94889fef1837bad73ef17b285c1882eea244b4c2d6
+1118a6f - 380b0a0055a05d05380003000e00130b180028040e0000000000
+1118b31 - 3d0204000e000000d80b0bff3d0b030028020e0016000f0071209be71000120228df0000000000000000000000000000000000000000000000000000000000000000
+1118d4b - 3903320052036a053313070059015f0559026a050e0059016a0513060a00160414007120ed1754007010012500000a0339031a00d80606ff3c06f3ff59015f0559026a050e00000000000000000000000000000000000000000000000000000000000000
+1118df7 - 7010fe24000000000000
+1118e3f - 7020fb2443007020f52443001a0098247110032500000000
+1119347 - 00000000000000000000
+2ab4674 - 67e648c0
+HUNKS
+        ;;
+    f025a06d1c99809129ea56643825e3a002d159e7cc149843563b03908ee594ae)
+    expected=26132857dfab871519d490fdc96216b2255756c93be7b929d290609eda192cd0
+    [ "${3:-0}" = 1 ] && expected=-
+    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+1156 - 9fd9fab1
+1195 - 5c2f078d3ebd27add8f305e31766934c98b576f25339752e
+aea9ad - 16048813712091475400000000006e1048e006000c031204723034e163040e00
+b9c03f - 53dcd03f
+b9c07d - 214de4c45233c6f5c4ee5ee6ed01113acf82b46af21e464e
+1118fbd - 0e000000
+1119109 - 380b21003d0204000e00000055a05a053900fcff1210330b07007020fd24ba00130b1a00d80b0bff360b030028ee16000f007120aee71000120228d2000000000000
+111933b - 7010ff24090000000000
+1119365 - 7020f72443001a009a247110042500007100002500000000
+111a251 - 0e0000000000000000000000000000000000000000000000000000000000
+111a3e7 - 1a01842471100f2501000c021a009a246e205de720000a00390029001602180000000000000000000000
+111a771 - 1a018924712012251000
+2ab5517 - 9fd9fab1
+2ab5568 - 53dcd03f
+HUNKS
+        ;;
         *) return 1 ;;
     esac
-    [ "${3:-0}" = 1 ] || [ "$($BB sha256sum "$2" | cut -d' ' -f1)" = "$expected" ]
 )
 coloros_services_freezer_patch() ( # <source services_patched.jar> <temporary JAR>
     case "$1" in
-        091bb1664c3057e0b60ae656a2160e74528f1443c1e288fa19b23cdbeba1e5d9)
-            printf '\333\120\117\310' | $BB dd of="$2" bs=1 seek=4406 conv=notrunc 2>/dev/null &&
-            printf '\103\232\170\275\075\104\127\077\215\041\135\327\037\031\331\125\243\333\127\350\150\061\072\334' | $BB dd of="$2" bs=1 seek=4441 conv=notrunc 2>/dev/null &&
-            printf '\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=9644227 conv=notrunc 2>/dev/null &&
-            printf '\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=9644451 conv=notrunc 2>/dev/null &&
-            printf '\333\120\117\310' | $BB dd of="$2" bs=1 seek=44779067 conv=notrunc 2>/dev/null || return 1
-            ;;
-        f025a06d1c99809129ea56643825e3a002d159e7cc149843563b03908ee594ae)
-            printf '\204\270\100\314' | $BB dd of="$2" bs=1 seek=4438 conv=notrunc 2>/dev/null &&
-            printf '\337\042\020\023\047\315\105\154\330\247\011\053\357\274\274\217\265\327\340\327\231\303\167\121' | $BB dd of="$2" bs=1 seek=4501 conv=notrunc 2>/dev/null &&
-            printf '\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=9644443 conv=notrunc 2>/dev/null &&
-            printf '\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=9644667 conv=notrunc 2>/dev/null &&
-            printf '\026\004\210\023\161\040\221\107\124\000\000\000\000\000\156\020\110\340\006\000\014\003\022\004\162\060\064\341\143\004\016\000' | $BB dd of="$2" bs=1 seek=11446701 conv=notrunc 2>/dev/null &&
-            printf '\204\270\100\314' | $BB dd of="$2" bs=1 seek=44782871 conv=notrunc 2>/dev/null || return 1
-            ;;
+    091bb1664c3057e0b60ae656a2160e74528f1443c1e288fa19b23cdbeba1e5d9)
+    bin_patch_file "$2" - <<'HUNKS'
+1136 - db504fc8
+1159 - 439a78bd3d44573f8d215dd71f19d955a3db57e868313adc
+9328c3 - 0000000000000000000000000000000000000000000000000000
+9329a3 - 0000000000000000000000000000000000000000000000000000
+2ab463b - db504fc8
+HUNKS
+        ;;
+    f025a06d1c99809129ea56643825e3a002d159e7cc149843563b03908ee594ae)
+    bin_patch_file "$2" - <<'HUNKS'
+1156 - 84b840cc
+1195 - df22101327cd456cd8a7092befbcbc8fb5d7e0d799c37751
+93299b - 0000000000000000000000000000000000000000000000000000
+932a7b - 0000000000000000000000000000000000000000000000000000
+aea9ad - 16048813712091475400000000006e1048e006000c031204723034e163040e00
+2ab5517 - 84b840cc
+HUNKS
+        ;;
         *) return 1 ;;
     esac
 )
@@ -3224,41 +3303,44 @@ coloros_face_enroll_expected() {
 }
 coloros_face_enroll_patch() ( # <source services jar> <temporary JAR>
     case "$($BB sha256sum "$1" | cut -d' ' -f1)" in
-        f025a06d1c99809129ea56643825e3a002d159e7cc149843563b03908ee594ae)
-            { [ "$1" = "$2" ] || cp "$1" "$2"; } &&
-            printf '\150\274\276\115' | $BB dd of="$2" bs=1 seek=4438 conv=notrunc 2>/dev/null &&
-            printf '\243\043\071\016\254\124\170\226\102\064\051\367\101\171\156\211\076\246\057\151\115\315\274\153' | $BB dd of="$2" bs=1 seek=4501 conv=notrunc 2>/dev/null &&
-            printf '\071\004\020\000\161\000\146\365\000\000\012\004\070\004\036\000\023\004\026\000\063\102\032\000\023\004\350\003\064\103\026\000\016\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=11420037 conv=notrunc 2>/dev/null &&
-            printf '\150\274\276\115' | $BB dd of="$2" bs=1 seek=44782871 conv=notrunc 2>/dev/null || return 1
-            expected=cac7331e6933fce7335d85fad156987739623ce197c1a69102718bf461572722
-            ;;
-        26132857dfab871519d490fdc96216b2255756c93be7b929d290609eda192cd0)
-            { [ "$1" = "$2" ] || cp "$1" "$2"; } &&
-            printf '\215\224\030\205' | $BB dd of="$2" bs=1 seek=4438 conv=notrunc 2>/dev/null &&
-            printf '\364\044\357\310\220\373\115\067\062\346\370\042\351\214\252\373\011\156\327\102\175\340\004\307' | $BB dd of="$2" bs=1 seek=4501 conv=notrunc 2>/dev/null &&
-            printf '\071\004\020\000\161\000\146\365\000\000\012\004\070\004\036\000\023\004\026\000\063\102\032\000\023\004\350\003\064\103\026\000\016\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=11420037 conv=notrunc 2>/dev/null &&
-            printf '\215\224\030\205' | $BB dd of="$2" bs=1 seek=44782871 conv=notrunc 2>/dev/null || return 1
-            expected=14c71e9afffa33c7bcfc05078fe21fff049769951921592fed129ad0e5bd88cb
-            ;;
-        9a9773d50dff21135d1654b8045ef0d27d29e18e2740a2568e8e37353db52305)
-            { [ "$1" = "$2" ] || cp "$1" "$2"; } &&
-            printf '\102\033\237\216' | $BB dd of="$2" bs=1 seek=4438 conv=notrunc 2>/dev/null &&
-            printf '\026\025\274\321\076\320\375\217\200\241\265\107\064\355\010\316\131\265\261\010\156\167\045\046' | $BB dd of="$2" bs=1 seek=4501 conv=notrunc 2>/dev/null &&
-            printf '\071\004\020\000\161\000\146\365\000\000\012\004\070\004\036\000\023\004\026\000\063\102\032\000\023\004\350\003\064\103\026\000\016\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=11420037 conv=notrunc 2>/dev/null &&
-            printf '\102\033\237\216' | $BB dd of="$2" bs=1 seek=44782871 conv=notrunc 2>/dev/null || return 1
-            expected=5f36fb7d1beb512b5e5c1e63b68be059f5c26cc7e6e3cf228f110df61374003d
-            ;;
-        edd8ec3ecfcebafd586fb8a622c4367207f2f54535e7ce7176df958ab18b1005)
-            { [ "$1" = "$2" ] || cp "$1" "$2"; } &&
-            printf '\102\033\237\216' | $BB dd of="$2" bs=1 seek=4438 conv=notrunc 2>/dev/null &&
-            printf '\026\025\274\321\076\320\375\217\200\241\265\107\064\355\010\316\131\265\261\010\156\167\045\046' | $BB dd of="$2" bs=1 seek=4501 conv=notrunc 2>/dev/null &&
-            printf '\071\004\020\000\161\000\146\365\000\000\012\004\070\004\036\000\023\004\026\000\063\102\032\000\023\004\350\003\064\103\026\000\016\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=11420037 conv=notrunc 2>/dev/null &&
-            printf '\102\033\237\216' | $BB dd of="$2" bs=1 seek=44782871 conv=notrunc 2>/dev/null || return 1
-            expected=3902c9e97ac8fa1ede2821095a44b9f3d7774d75aec741952b5d2f362d395f87
-            ;;
+    f025a06d1c99809129ea56643825e3a002d159e7cc149843563b03908ee594ae)
+    expected=cac7331e6933fce7335d85fad156987739623ce197c1a69102718bf461572722
+    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+1156 - 68bcbe4d
+1195 - a323390eac547896423429f741796e893ea62f694dcdbc6b
+ae4185 - 39041000710066f500000a0438041e001304160033421a001304e803344316000e000000000000000000000000000000000000000000000000000000000000000000000000000000
+2ab5517 - 68bcbe4d
+HUNKS
+        ;;
+    26132857dfab871519d490fdc96216b2255756c93be7b929d290609eda192cd0)
+    expected=14c71e9afffa33c7bcfc05078fe21fff049769951921592fed129ad0e5bd88cb
+    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+1156 - 8d941885
+1195 - f424efc890fb4d3732e6f822e98caafb096ed7427de004c7
+ae4185 - 39041000710066f500000a0438041e001304160033421a001304e803344316000e000000000000000000000000000000000000000000000000000000000000000000000000000000
+2ab5517 - 8d941885
+HUNKS
+        ;;
+    9a9773d50dff21135d1654b8045ef0d27d29e18e2740a2568e8e37353db52305)
+    expected=5f36fb7d1beb512b5e5c1e63b68be059f5c26cc7e6e3cf228f110df61374003d
+    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+1156 - 421b9f8e
+1195 - 1615bcd13ed0fd8f80a1b54734ed08ce59b5b1086e772526
+ae4185 - 39041000710066f500000a0438041e001304160033421a001304e803344316000e000000000000000000000000000000000000000000000000000000000000000000000000000000
+2ab5517 - 421b9f8e
+HUNKS
+        ;;
+    edd8ec3ecfcebafd586fb8a622c4367207f2f54535e7ce7176df958ab18b1005)
+    expected=3902c9e97ac8fa1ede2821095a44b9f3d7774d75aec741952b5d2f362d395f87
+    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+1156 - 421b9f8e
+1195 - 1615bcd13ed0fd8f80a1b54734ed08ce59b5b1086e772526
+ae4185 - 39041000710066f500000a0438041e001304160033421a001304e803344316000e000000000000000000000000000000000000000000000000000000000000000000000000000000
+2ab5517 - 421b9f8e
+HUNKS
+        ;;
         *) return 1 ;;
     esac
-    [ "$($BB sha256sum "$2" | cut -d' ' -f1)" = "$expected" ]
 )
 SRV_DO_FOD=0
 [ "${ONEOS_GUEST_FOD_WAKE:-1}" = 1 ] && [ -f /sys/class/lcd/panel/local_hbm ] && SRV_DO_FOD=1
@@ -4785,18 +4867,18 @@ coloros_oplus_telephony_5g_expected() (
 )
 coloros_oplus_telephony_5g_patch() ( # <pinned jar> <temporary JAR>
     case "$($BB sha256sum "$1" | cut -d' ' -f1)" in
-        1b70a352bbcf2c014c43267be0ec251f7ea9fa64d6c37f25b76939bc8b0af976)
-            { [ "$1" = "$2" ] || cp "$1" "$2"; } &&
-            printf '\241\132\017\067' | $BB dd of="$2" bs=1 seek=14 conv=notrunc 2>/dev/null &&
-            printf '\313\226\204\320\015\346\143\130\243\332\340\163\326\224\335\314\106\114\236\253\233\112\034\261' | $BB dd of="$2" bs=1 seek=77 conv=notrunc 2>/dev/null &&
-            printf '\022\020\017\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=2474343 conv=notrunc 2>/dev/null &&
-            printf '\022\000\017\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=2479001 conv=notrunc 2>/dev/null &&
-            printf '\241\132\017\067' | $BB dd of="$2" bs=1 seek=3004608 conv=notrunc 2>/dev/null || return 1
-            expected=039341fa1299f6defeb586d0d255a7530a85c2c2ea7874eedeb50868a02776fb
-            ;;
+    1b70a352bbcf2c014c43267be0ec251f7ea9fa64d6c37f25b76939bc8b0af976)
+    expected=039341fa1299f6defeb586d0d255a7530a85c2c2ea7874eedeb50868a02776fb
+    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+e - a15a0f37
+4d - cb9684d00de66358a3dae073d694ddcc464c9eab9b4a1cb1
+25c167 - 12100f00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+25d399 - 12000f00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+2dd8c0 - a15a0f37
+HUNKS
+        ;;
         *) return 1 ;;
     esac
-    [ "$($BB sha256sum "$2" | cut -d' ' -f1)" = "$expected" ]
 )
 # 5G NR capability & carrier gate on 5G Samsung hosts (scripts/coloros-telephony-nr-patch.py):
 # Samsung Exynos rild omits NR from GET_RADIO_CAPABILITY even when ril.5g_rf=1;
@@ -5076,92 +5158,94 @@ if [ -f "$FEAT" ]; then
                 }
                 coloros_systemui_fod_move_patch() ( # <pinned ColorPanoramicSystemUI.apk> <temporary APK>
                     case "$($BB sha256sum "$1" | cut -d' ' -f1)" in
-                        1e687ff8046235ab08fed2d74c26827c42e5ea43386c506c42dd9a363da785f6)
-                            cp "$1" "$2" &&
-                            printf '\256\176\314\215' | $BB dd of="$2" bs=1 seek=2417352 conv=notrunc 2>/dev/null &&
-                            printf '\170\270\170\242\115\201\315\055\136\053\221\200\174\230\020\162\055\110\323\367\052\236\264\315' | $BB dd of="$2" bs=1 seek=2417388 conv=notrunc 2>/dev/null &&
-                            printf '\025\000\370\075\157\040\227\012\002\000\022\063' | $BB dd of="$2" bs=1 seek=9350308 conv=notrunc 2>/dev/null &&
-                            printf '\121\125\273\224' | $BB dd of="$2" bs=1 seek=10317426 conv=notrunc 2>/dev/null &&
-                            printf '\156\052\357\153\061\306\115\077\040\313\335\270\223\225\032\370\110\174\053\374\341\010\032\355' | $BB dd of="$2" bs=1 seek=10317468 conv=notrunc 2>/dev/null &&
-                            printf '\000\000\000\000' | $BB dd of="$2" bs=1 seek=14590516 conv=notrunc 2>/dev/null &&
-                            printf '\000\000\000\000' | $BB dd of="$2" bs=1 seek=14590940 conv=notrunc 2>/dev/null &&
-                            printf '\140\333\050\077' | $BB dd of="$2" bs=1 seek=18528974 conv=notrunc 2>/dev/null &&
-                            printf '\000\173\126\161\226\041\063\335\254\355\304\112\325\205\310\274\051\262\306\114\360\357\251\236' | $BB dd of="$2" bs=1 seek=18529012 conv=notrunc 2>/dev/null &&
-                            printf '\124\210\061\145\134\205\113\145\022\040\156\040\220\306\010\000\156\020\227\306\010\000\016\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=26891512 conv=notrunc 2>/dev/null &&
-                            printf '\156\020\227\306\004\000\124\100\124\145\024\001\066\000\001\000\022\022\156\060\065\005\020\002\014\000\050\067\000\000' | $BB dd of="$2" bs=1 seek=26892316 conv=notrunc 2>/dev/null &&
-                            printf '\023\004\026\000\017\004\070\000\375\377\017\001\000\000\000\000' | $BB dd of="$2" bs=1 seek=26892446 conv=notrunc 2>/dev/null &&
-                            printf '\050\072\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=26894242 conv=notrunc 2>/dev/null &&
-                            printf '\050\026\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=26895254 conv=notrunc 2>/dev/null &&
-                            printf '\000\000\000\000' | $BB dd of="$2" bs=1 seek=27035980 conv=notrunc 2>/dev/null &&
-                            printf '\001\044' | $BB dd of="$2" bs=1 seek=27063148 conv=notrunc 2>/dev/null &&
-                            printf '\145\025\367\204' | $BB dd of="$2" bs=1 seek=48350978 conv=notrunc 2>/dev/null &&
-                            printf '\207\230\067\322\106\135\066\045\264\272\012\337\270\030\170\372\243\341\343\115\145\112\062\130' | $BB dd of="$2" bs=1 seek=48351020 conv=notrunc 2>/dev/null &&
-                            printf '\022\360\017\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=50465316 conv=notrunc 2>/dev/null &&
-                            printf '\256\176\314\215' | $BB dd of="$2" bs=1 seek=116204852 conv=notrunc 2>/dev/null &&
-                            printf '\121\125\273\224' | $BB dd of="$2" bs=1 seek=116204909 conv=notrunc 2>/dev/null &&
-                            printf '\140\333\050\077' | $BB dd of="$2" bs=1 seek=116204973 conv=notrunc 2>/dev/null &&
-                            printf '\145\025\367\204' | $BB dd of="$2" bs=1 seek=116205217 conv=notrunc 2>/dev/null || return 1
-                            expected=3815c3c03467499d1aeca909f4769c6c1728c29e362864459e83f2e6a0c6f91c
-                            ;;
-                        1ac8d5cbce34666ca67fc5ec669fe4fdfe527718c4a25ac8345cab52f4082e8d)
-                            cp "$1" "$2" &&
-                            printf '\314\147\375\335' | $BB dd of="$2" bs=1 seek=2417352 conv=notrunc 2>/dev/null &&
-                            printf '\173\217\006\177\314\306\057\377\217\261\257\026\114\130\275\212\154\055\332\241\164\114\102\037' | $BB dd of="$2" bs=1 seek=2417388 conv=notrunc 2>/dev/null &&
-                            printf '\025\000\370\075\157\040\227\012\002\000\022\063' | $BB dd of="$2" bs=1 seek=9350324 conv=notrunc 2>/dev/null &&
-                            printf '\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=9350336 conv=notrunc 2>/dev/null &&
-                            printf '\121\125\273\224' | $BB dd of="$2" bs=1 seek=10317466 conv=notrunc 2>/dev/null &&
-                            printf '\156\052\357\153\061\306\115\077\040\313\335\270\223\225\032\370\110\174\053\374\341\010\032\355' | $BB dd of="$2" bs=1 seek=10317508 conv=notrunc 2>/dev/null &&
-                            printf '\000\000\000\000' | $BB dd of="$2" bs=1 seek=14590556 conv=notrunc 2>/dev/null &&
-                            printf '\000\000\000\000' | $BB dd of="$2" bs=1 seek=14590980 conv=notrunc 2>/dev/null &&
-                            printf '\170\315\063\157' | $BB dd of="$2" bs=1 seek=18529014 conv=notrunc 2>/dev/null &&
-                            printf '\103\141\330\176\352\357\163\341\012\206\061\276\304\223\123\200\141\327\250\331\236\353\024\111' | $BB dd of="$2" bs=1 seek=18529052 conv=notrunc 2>/dev/null &&
-                            printf '\124\210\061\145\134\205\113\145\022\040\156\040\220\306\010\000\156\020\227\306\010\000\016\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=26891552 conv=notrunc 2>/dev/null &&
-                            printf '\156\020\227\306\004\000\124\100\124\145\024\001\066\000\001\000\022\022\156\060\065\005\020\002\014\000\050\067\000\000' | $BB dd of="$2" bs=1 seek=26892356 conv=notrunc 2>/dev/null &&
-                            printf '\023\004\026\000\017\004\070\000\375\377\017\001\000\000\000\000' | $BB dd of="$2" bs=1 seek=26892486 conv=notrunc 2>/dev/null &&
-                            printf '\050\072\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=26894282 conv=notrunc 2>/dev/null &&
-                            printf '\050\026\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=26895294 conv=notrunc 2>/dev/null &&
-                            printf '\000\000\000\000' | $BB dd of="$2" bs=1 seek=27036032 conv=notrunc 2>/dev/null &&
-                            printf '\001\044' | $BB dd of="$2" bs=1 seek=27063200 conv=notrunc 2>/dev/null &&
-                            printf '\145\025\367\204' | $BB dd of="$2" bs=1 seek=48351030 conv=notrunc 2>/dev/null &&
-                            printf '\207\230\067\322\106\135\066\045\264\272\012\337\270\030\170\372\243\341\343\115\145\112\062\130' | $BB dd of="$2" bs=1 seek=48351072 conv=notrunc 2>/dev/null &&
-                            printf '\022\360\017\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=50465368 conv=notrunc 2>/dev/null &&
-                            printf '\314\147\375\335' | $BB dd of="$2" bs=1 seek=116155700 conv=notrunc 2>/dev/null &&
-                            printf '\121\125\273\224' | $BB dd of="$2" bs=1 seek=116155757 conv=notrunc 2>/dev/null &&
-                            printf '\170\315\063\157' | $BB dd of="$2" bs=1 seek=116155821 conv=notrunc 2>/dev/null &&
-                            printf '\145\025\367\204' | $BB dd of="$2" bs=1 seek=116156065 conv=notrunc 2>/dev/null || return 1
-                            expected=063d53b8c71fbb155478f97d437449d9ea9a1026fa784e94a0bed7d0054c9b33
-                            ;;
-                        b710adc4ac16c285ef9b36ffc5ee9e36ad8e8a19c2f8de8e827dada02af53db0)
-                            cp "$1" "$2" &&
-                            printf '\314\147\375\335' | $BB dd of="$2" bs=1 seek=2417352 conv=notrunc 2>/dev/null &&
-                            printf '\173\217\006\177\314\306\057\377\217\261\257\026\114\130\275\212\154\055\332\241\164\114\102\037' | $BB dd of="$2" bs=1 seek=2417388 conv=notrunc 2>/dev/null &&
-                            printf '\025\000\370\075\157\040\227\012\002\000\022\063' | $BB dd of="$2" bs=1 seek=9350324 conv=notrunc 2>/dev/null &&
-                            printf '\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=9350336 conv=notrunc 2>/dev/null &&
-                            printf '\121\125\273\224' | $BB dd of="$2" bs=1 seek=10317466 conv=notrunc 2>/dev/null &&
-                            printf '\156\052\357\153\061\306\115\077\040\313\335\270\223\225\032\370\110\174\053\374\341\010\032\355' | $BB dd of="$2" bs=1 seek=10317508 conv=notrunc 2>/dev/null &&
-                            printf '\000\000\000\000' | $BB dd of="$2" bs=1 seek=14590556 conv=notrunc 2>/dev/null &&
-                            printf '\000\000\000\000' | $BB dd of="$2" bs=1 seek=14590980 conv=notrunc 2>/dev/null &&
-                            printf '\002\316\241\216' | $BB dd of="$2" bs=1 seek=18529014 conv=notrunc 2>/dev/null &&
-                            printf '\353\044\325\201\360\152\225\337\027\044\123\302\207\247\174\277\077\337\056\110\024\142\002\377' | $BB dd of="$2" bs=1 seek=18529052 conv=notrunc 2>/dev/null &&
-                            printf '\124\210\061\145\134\205\113\145\022\040\156\040\220\306\010\000\156\020\227\306\010\000\016\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=26891596 conv=notrunc 2>/dev/null &&
-                            printf '\156\020\227\306\004\000\124\100\124\145\024\001\066\000\001\000\022\022\156\060\065\005\020\002\014\000\050\067\000\000' | $BB dd of="$2" bs=1 seek=26892400 conv=notrunc 2>/dev/null &&
-                            printf '\023\004\026\000\017\004\070\000\375\377\017\001\000\000\000\000' | $BB dd of="$2" bs=1 seek=26892530 conv=notrunc 2>/dev/null &&
-                            printf '\050\072\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=26894326 conv=notrunc 2>/dev/null &&
-                            printf '\050\026\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=26895338 conv=notrunc 2>/dev/null &&
-                            printf '\000\000\000\000' | $BB dd of="$2" bs=1 seek=27036076 conv=notrunc 2>/dev/null &&
-                            printf '\001\044' | $BB dd of="$2" bs=1 seek=27063296 conv=notrunc 2>/dev/null &&
-                            printf '\145\025\367\204' | $BB dd of="$2" bs=1 seek=48351150 conv=notrunc 2>/dev/null &&
-                            printf '\207\230\067\322\106\135\066\045\264\272\012\337\270\030\170\372\243\341\343\115\145\112\062\130' | $BB dd of="$2" bs=1 seek=48351192 conv=notrunc 2>/dev/null &&
-                            printf '\022\360\017\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=50465488 conv=notrunc 2>/dev/null &&
-                            printf '\314\147\375\335' | $BB dd of="$2" bs=1 seek=116155700 conv=notrunc 2>/dev/null &&
-                            printf '\121\125\273\224' | $BB dd of="$2" bs=1 seek=116155757 conv=notrunc 2>/dev/null &&
-                            printf '\002\316\241\216' | $BB dd of="$2" bs=1 seek=116155821 conv=notrunc 2>/dev/null &&
-                            printf '\145\025\367\204' | $BB dd of="$2" bs=1 seek=116156065 conv=notrunc 2>/dev/null || return 1
-                            expected=e40db8e7b5deeb78ccd85837054455cfdb629dcc3df5863186ad0c321b43c8b7
-                            ;;
+                    1e687ff8046235ab08fed2d74c26827c42e5ea43386c506c42dd9a363da785f6)
+                    expected=3815c3c03467499d1aeca909f4769c6c1728c29e362864459e83f2e6a0c6f91c
+                    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+24e2c8 - ae7ecc8d
+24e2ec - 78b878a24d81cd2d5e2b91807c9810722d48d3f72a9eb4cd
+8eaca4 - 1500f83d6f20970a02001233
+9d6e72 - 5155bb94
+9d6e9c - 6e2aef6b31c64d3f20cbddb893951af8487c2bfce1081aed
+dea234 - 00000000
+dea3dc - 00000000
+11abace - 60db283f
+11abaf4 - 007b5671962133ddacedc44ad585c8bc29b2c64cf0efa99e
+19a54f8 - 548831655c854b6512206e2090c608006e1097c608000e0000000000000000000000000000000000000000000000000000000000000000000000
+19a581c - 6e1097c604005440546514013600010012126e30350510020c0028370000
+19a589e - 130416000f043800fdff0f0100000000
+19a5fa2 - 283a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+19a6396 - 2816000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+19c894c - 00000000
+19cf36c - 0124
+2e1c702 - 6515f784
+2e1c72c - 879837d2465d3625b4ba0adfb81878faa3e1e34d654a3258
+3020a24 - 12f00f00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+6ed2534 - ae7ecc8d
+6ed256d - 5155bb94
+6ed25ad - 60db283f
+6ed26a1 - 6515f784
+HUNKS
+                        ;;
+                    1ac8d5cbce34666ca67fc5ec669fe4fdfe527718c4a25ac8345cab52f4082e8d)
+                    expected=063d53b8c71fbb155478f97d437449d9ea9a1026fa784e94a0bed7d0054c9b33
+                    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+24e2c8 - cc67fddd
+24e2ec - 7b8f067fccc62fff8fb1af164c58bd8a6c2ddaa1744c421f
+8eacb4 - 1500f83d6f20970a02001233
+8eacc0 - 000000000000000000000000000000000000000000000000
+9d6e9a - 5155bb94
+9d6ec4 - 6e2aef6b31c64d3f20cbddb893951af8487c2bfce1081aed
+dea25c - 00000000
+dea404 - 00000000
+11abaf6 - 78cd336f
+11abb1c - 4361d87eeaef73e10a8631bec493538061d7a8d99eeb1449
+19a5520 - 548831655c854b6512206e2090c608006e1097c608000e0000000000000000000000000000000000000000000000000000000000000000000000
+19a5844 - 6e1097c604005440546514013600010012126e30350510020c0028370000
+19a58c6 - 130416000f043800fdff0f0100000000
+19a5fca - 283a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+19a63be - 2816000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+19c8980 - 00000000
+19cf3a0 - 0124
+2e1c736 - 6515f784
+2e1c760 - 879837d2465d3625b4ba0adfb81878faa3e1e34d654a3258
+3020a58 - 12f00f00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+6ec6534 - cc67fddd
+6ec656d - 5155bb94
+6ec65ad - 78cd336f
+6ec66a1 - 6515f784
+HUNKS
+                        ;;
+                    b710adc4ac16c285ef9b36ffc5ee9e36ad8e8a19c2f8de8e827dada02af53db0)
+                    expected=e40db8e7b5deeb78ccd85837054455cfdb629dcc3df5863186ad0c321b43c8b7
+                    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+24e2c8 - cc67fddd
+24e2ec - 7b8f067fccc62fff8fb1af164c58bd8a6c2ddaa1744c421f
+8eacb4 - 1500f83d6f20970a02001233
+8eacc0 - 000000000000000000000000000000000000000000000000
+9d6e9a - 5155bb94
+9d6ec4 - 6e2aef6b31c64d3f20cbddb893951af8487c2bfce1081aed
+dea25c - 00000000
+dea404 - 00000000
+11abaf6 - 02cea18e
+11abb1c - eb24d581f06a95df172453c287a77cbf3fdf2e48146202ff
+19a554c - 548831655c854b6512206e2090c608006e1097c608000e0000000000000000000000000000000000000000000000000000000000000000000000
+19a5870 - 6e1097c604005440546514013600010012126e30350510020c0028370000
+19a58f2 - 130416000f043800fdff0f0100000000
+19a5ff6 - 283a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+19a63ea - 2816000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+19c89ac - 00000000
+19cf400 - 0124
+2e1c7ae - 6515f784
+2e1c7d8 - 879837d2465d3625b4ba0adfb81878faa3e1e34d654a3258
+3020ad0 - 12f00f00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+6ec6534 - cc67fddd
+6ec656d - 5155bb94
+6ec65ad - 02cea18e
+6ec66a1 - 6515f784
+HUNKS
+                        ;;
                         *) return 1 ;;
                     esac
-                    [ "$($BB sha256sum "$2" | cut -d' ' -f1)" = "$expected" ]
                 )
                 if [ "${ONEOS_GUEST_PANORAMIC_AOD:-1}" != 1 ]; then
                     echo "ColorOS wallpaper AOD: left out (ONEOS_GUEST_PANORAMIC_AOD=${ONEOS_GUEST_PANORAMIC_AOD:-})"
@@ -5534,19 +5618,19 @@ EXCPU
     # scripts/coloros-screenrecorder-gl-patch.py. ONEOS_GUEST_SR_GL=0 leaves the APK untouched.
     coloros_screenrecorder_gl_patch() ( # <pinned OplusScreenRecorder.apk> <temporary APK>
         case "$($BB sha256sum "$1" | cut -d' ' -f1)" in
-            051c3fa2604939f708c33a25330e655dd3f87cdba094c4b7e216c53d5050f6b2)
-                cp "$1" "$2" &&
-                printf '\345\163\127\035' | $BB dd of="$2" bs=1 seek=6939218 conv=notrunc 2>/dev/null &&
-                printf '\031\212\353\230\373\126\155\246\117\154\103\167\002\227\123\326\023\200\325\123\254\274\161\102' | $BB dd of="$2" bs=1 seek=6939260 conv=notrunc 2>/dev/null &&
-                printf '\022\020\017\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=7619528 conv=notrunc 2>/dev/null &&
-                printf '\024\005\145\215\000\000\161\040\174\001\105\000\022\124\022\106\161\060\203\001\044\006\000\000\000\000' | $BB dd of="$2" bs=1 seek=7735310 conv=notrunc 2>/dev/null &&
-                printf '\022\020\043\001\311\003\161\020\172\001\003\000\022\003\161\060\206\001\020\003\104\000\001\003\022\023\024\002\145\215\000\000\161\040\174\001\002\000\023\001\000\050\161\060\220\001\022\005\260\061\161\060\220\001\022\004\260\061\161\060\220\001\022\006\260\061\161\060\220\001\022\006\000\000\017\000' | $BB dd of="$2" bs=1 seek=7735980 conv=notrunc 2>/dev/null &&
-                printf '\345\163\127\035' | $BB dd of="$2" bs=1 seek=17322230 conv=notrunc 2>/dev/null || return 1
-                expected=862815ea7d735e8d339e0fbe9a2170e80164a0e07714bbfd58a61071b1ad61e8
-                ;;
+        051c3fa2604939f708c33a25330e655dd3f87cdba094c4b7e216c53d5050f6b2)
+        expected=862815ea7d735e8d339e0fbe9a2170e80164a0e07714bbfd58a61071b1ad61e8
+        bin_patch "$1" "$2" "$expected" <<'HUNKS'
+69e252 - e573571d
+69e27c - 198aeb98fb566da64f6c4377029753d61380d553acbc7142
+7443c8 - 12100f000000000000000000000000000000
+76080e - 1405658d000071207c0145001254124671308301240600000000
+760aac - 12102301c90371107a01030012037130860110034400010312131402658d000071207c01020013010028713090011205b031713090011204b031713090011206b03171309001120600000f00
+10850f6 - e573571d
+HUNKS
+            ;;
             *) return 1 ;;
         esac
-        [ "$($BB sha256sum "$2" | cut -d' ' -f1)" = "$expected" ]
     )
     for SR_APK in "$ROOTFS/my_stock/priv-app/OplusScreenRecorder/OplusScreenRecorder.apk" \
                   "$ROOTFS/my_stock/app/OplusScreenRecorder/OplusScreenRecorder.apk" \
@@ -5604,28 +5688,28 @@ EXCPU
     coloros_wallpapers_flux_patch() ( # <pinned Wallpapers.apk> <temporary APK>
         src_sha=$($BB sha256sum "$1" | cut -d' ' -f1)
         case "$src_sha" in
-            be2c955007dea75d31db5ecac94e6b4d9895b172240b2aa3ff329a6f9aa534d9)
-                cp "$1" "$2" &&
-                printf '\364\372\063\163' | $BB dd of="$2" bs=1 seek=25381858 conv=notrunc 2>/dev/null &&
-                printf '\134\126\107\163\317\112\005\242\156\341\062\056\233\306\136\263\054\144\175\155\162\301\310\063' | $BB dd of="$2" bs=1 seek=25381900 conv=notrunc 2>/dev/null &&
-                printf '\000\000\000\000' | $BB dd of="$2" bs=1 seek=29455890 conv=notrunc 2>/dev/null &&
-                printf '\000\026\313\346' | $BB dd of="$2" bs=1 seek=31985446 conv=notrunc 2>/dev/null &&
-                printf '\231\034\017\257\257\220\067\253\351\224\340\150\344\255\172\073\222\260\206\054\046\024\122\333' | $BB dd of="$2" bs=1 seek=31985488 conv=notrunc 2>/dev/null &&
-                printf '\000\000\000\000' | $BB dd of="$2" bs=1 seek=33505254 conv=notrunc 2>/dev/null &&
-                printf '\050\020\000\000' | $BB dd of="$2" bs=1 seek=33697208 conv=notrunc 2>/dev/null &&
-                printf '\260\061\336\017' | $BB dd of="$2" bs=1 seek=38891658 conv=notrunc 2>/dev/null &&
-                printf '\214\115\136\246\121\175\152\106\365\005\222\345\063\160\131\063\013\275\263\021\122\043\226\336' | $BB dd of="$2" bs=1 seek=38891700 conv=notrunc 2>/dev/null &&
-                printf '\032\001\024\366\140\000\161\000\001\001\000\000\000\000\000\000\161\020\033\216\001\000\014\001\021\001' | $BB dd of="$2" bs=1 seek=42554076 conv=notrunc 2>/dev/null &&
-                printf '\161\000\303\145\000\000\014\000\070\000\010\000\161\020\073\351\000\000\012\001\070\001\007\000\007\060\071\000\004\000\032\000\132\351\142\001\100\305\156\040\313\216\020\000\014\000\000\000\000\000\021\000' | $BB dd of="$2" bs=1 seek=42556964 conv=notrunc 2>/dev/null &&
-                printf '\142\000\243\175\071\000\020\000\032\000\024\366\140\001\161\000\001\020\000\000\000\000\000\000\161\020\033\216\000\000\014\000\151\000\243\175\142\000\243\175\156\020\015\216\000\000\012\000\017\000' | $BB dd of="$2" bs=1 seek=42578692 conv=notrunc 2>/dev/null &&
-                printf '\364\372\063\163' | $BB dd of="$2" bs=1 seek=102334134 conv=notrunc 2>/dev/null &&
-                printf '\000\026\313\346' | $BB dd of="$2" bs=1 seek=102334198 conv=notrunc 2>/dev/null &&
-                printf '\260\061\336\017' | $BB dd of="$2" bs=1 seek=102334262 conv=notrunc 2>/dev/null || return 1
-                expected=6a9203d909b94581e762a335fb2f507a46714fcee6c8ff8858d09730c12f5ee5
-                ;;
+        be2c955007dea75d31db5ecac94e6b4d9895b172240b2aa3ff329a6f9aa534d9)
+        expected=6a9203d909b94581e762a335fb2f507a46714fcee6c8ff8858d09730c12f5ee5
+        bin_patch "$1" "$2" "$expected" <<'HUNKS'
+1834be2 - f4fa3373
+1834c0c - 5c564773cf4a05a26ee1322e9bc65eb32c647d6d72c1c833
+1c17612 - 00000000
+1e80f26 - 0016cbe6
+1e80f50 - 991c0fafaf9037abe994e068e4ad7a3b92b0862c261452db
+1ff3fe6 - 00000000
+2022db8 - 28100000
+251708a - b031de0f
+25170b4 - 8c4d5ea6517d6a46f50592e5337059330bbdb311522396de
+28952dc - 1a0114f660007100010100000000000071101b8e01000c011101
+2895e24 - 7100c36500000c003800080071103be900000a01380107000730390004001a005ae9620140c56e20cb8e10000c00000000001100
+289b304 - 6200a37d390010001a0014f660017100011000000000000071101b8e00000c006900a37d6200a37d6e100d8e00000a000f00
+6197eb6 - f4fa3373
+6197ef6 - 0016cbe6
+6197f36 - b031de0f
+HUNKS
+            ;;
             *) return 1 ;;
         esac
-        [ "$($BB sha256sum "$2" | cut -d' ' -f1)" = "$expected" ]
     )
     for WP_APK in "$ROOTFS/my_stock/priv-app/Wallpapers/Wallpapers.apk" \
                   "$ROOTFS/my_product/priv-app/Wallpapers/Wallpapers.apk" \
@@ -5687,23 +5771,23 @@ EXCPU
     coloros_keyguard_redone_patch() ( # <pinned KeyguardPersonalityClocks.apk> <temporary APK>
         src_sha=$($BB sha256sum "$1" | cut -d' ' -f1)
         case "$src_sha" in
-            6c2866c3c665ebc227ce6a58fc2dc0ffbe5e5bb6b7b99a3bed3467d61f7804ed)
-                cp "$1" "$2" &&
-                printf '\017\362\364\266' | $BB dd of="$2" bs=1 seek=2317 conv=notrunc 2>/dev/null &&
-                printf '\246\135\024\177\144\107\315\270\120\222\054\371\036\202\017\227\212\076\275\356\245\041\003\325' | $BB dd of="$2" bs=1 seek=2360 conv=notrunc 2>/dev/null &&
-                printf '\000\000\000\000' | $BB dd of="$2" bs=1 seek=339882 conv=notrunc 2>/dev/null &&
-                printf '\003\176\065\340' | $BB dd of="$2" bs=1 seek=1062750 conv=notrunc 2>/dev/null &&
-                printf '\250\112\167\130\341\003\202\116\027\170\175\374\213\162\201\242\315\364\305\114\307\125\114\164' | $BB dd of="$2" bs=1 seek=1062792 conv=notrunc 2>/dev/null &&
-                printf '\000\000\000\000' | $BB dd of="$2" bs=1 seek=5327852 conv=notrunc 2>/dev/null &&
-                printf '\000\000\000\000' | $BB dd of="$2" bs=1 seek=5476850 conv=notrunc 2>/dev/null &&
-                printf '\000\000\000\000' | $BB dd of="$2" bs=1 seek=5477256 conv=notrunc 2>/dev/null &&
-                printf '\017\362\364\266' | $BB dd of="$2" bs=1 seek=16875701 conv=notrunc 2>/dev/null &&
-                printf '\003\176\065\340' | $BB dd of="$2" bs=1 seek=16875766 conv=notrunc 2>/dev/null || return 1
-                expected=f1c6f39e446889f611090afc86a95a05316c72efef88604313c15fd1d8fa1a69
-                ;;
+        6c2866c3c665ebc227ce6a58fc2dc0ffbe5e5bb6b7b99a3bed3467d61f7804ed)
+        expected=f1c6f39e446889f611090afc86a95a05316c72efef88604313c15fd1d8fa1a69
+        bin_patch "$1" "$2" "$expected" <<'HUNKS'
+90d - 0ff2f4b6
+938 - a65d147f6447cdb850922cf91e820f978a3ebdeea52103d5
+52faa - 00000000
+10375e - 037e35e0
+103788 - a84a7758e103824e17787dfc8b7281a2cdf4c54cc7554c74
+514bec - 00000000
+5391f2 - 00000000
+539388 - 00000000
+10180b5 - 0ff2f4b6
+10180f6 - 037e35e0
+HUNKS
+            ;;
             *) return 1 ;;
         esac
-        [ "$($BB sha256sum "$2" | cut -d' ' -f1)" = "$expected" ]
     )
     for KPC_APK in "$GUEST_SYSTEM_EXT/app/KeyguardPersonalityClocks/KeyguardPersonalityClocks.apk" \
                    "$ROOTFS/my_stock/app/KeyguardPersonalityClocks/KeyguardPersonalityClocks.apk"; do
@@ -5756,18 +5840,18 @@ EXCPU
     }
     coloros_settings_face_patch() ( # <pinned Settings.apk> <temporary APK>
         case "$($BB sha256sum "$1" | cut -d' ' -f1)" in
-            ff9baef85faf02702e59685ebf91c106362b553a84c12f6522c8701c8fd42fb8)
-                cp "$1" "$2" &&
-                printf '\113\310\072\376' | $BB dd of="$2" bs=1 seek=18471786 conv=notrunc 2>/dev/null &&
-                printf '\247\260\356\112\100\333\174\327\170\204\146\223\173\137\305\014\321\060\260\373\106\253\020\375' | $BB dd of="$2" bs=1 seek=18471832 conv=notrunc 2>/dev/null &&
-                printf '\023\001\200\002\023\002\340\001\162\060\277\010\020\002' | $BB dd of="$2" bs=1 seek=21510264 conv=notrunc 2>/dev/null &&
-                printf '\124\141\346\060\070\001\035\000\024\002\253\252\252\077\156\040\230\011\041\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=21519900 conv=notrunc 2>/dev/null &&
-                printf '\113\310\072\376' | $BB dd of="$2" bs=1 seek=280193429 conv=notrunc 2>/dev/null || return 1
-                expected=0a6c0344617b2445cd98e75ac3045ca3d906147f46b04ac0d1bc4385e43abd00
-                ;;
+        ff9baef85faf02702e59685ebf91c106362b553a84c12f6522c8701c8fd42fb8)
+        expected=0a6c0344617b2445cd98e75ac3045ca3d906147f46b04ac0d1bc4385e43abd00
+        bin_patch "$1" "$2" "$expected" <<'HUNKS'
+119db6a - 4bc83afe
+119db98 - a7b0ee4a40db7cd7788466937b5fc50cd130b0fb46ab10fd
+1483878 - 130180021302e0017230bf081002
+1485e1c - 5461e63038011d001402abaaaa3f6e2098092100000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+10b36995 - 4bc83afe
+HUNKS
+            ;;
             *) return 1 ;;
         esac
-        [ "$($BB sha256sum "$2" | cut -d' ' -f1)" = "$expected" ]
     )
     ST_APK="$GUEST_SYSTEM_EXT/priv-app/Settings/Settings.apk"
     if [ -f "$ST_APK" ] && [ ! -L "$ST_APK" ]; then
@@ -6332,18 +6416,18 @@ coloros_telephony_nr_expected() (
 )
 coloros_telephony_nr_patch() ( # <pinned jar> <temporary JAR>
     case "$($BB sha256sum "$1" | cut -d' ' -f1)" in
-        48f1c98d6bdd26249419047cc58aaa6683d270c65c30de83dd4e01dbbeed5bd1)
-            { [ "$1" = "$2" ] || cp "$1" "$2"; } &&
-            printf '\341\051\000\173' | $BB dd of="$2" bs=1 seek=111 conv=notrunc 2>/dev/null &&
-            printf '\325\376\101\352\357\214\156\201\074\260\245\325\240\177\007\221\170\223\351\205\147\314\056\102' | $BB dd of="$2" bs=1 seek=174 conv=notrunc 2>/dev/null &&
-            printf '\070\004\005\000\025\000\010\000\266\004\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=3360214 conv=notrunc 2>/dev/null &&
-            printf '\070\004\005\000\025\000\010\000\266\004\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | $BB dd of="$2" bs=1 seek=3360402 conv=notrunc 2>/dev/null &&
-            printf '\341\051\000\173' | $BB dd of="$2" bs=1 seek=5973814 conv=notrunc 2>/dev/null || return 1
-            expected=4bae1b1adab4f748b3efbd6cf8ccdad44a0c17886d871b2ba2d5a8525cd4fe5b
-            ;;
+    48f1c98d6bdd26249419047cc58aaa6683d270c65c30de83dd4e01dbbeed5bd1)
+    expected=4bae1b1adab4f748b3efbd6cf8ccdad44a0c17886d871b2ba2d5a8525cd4fe5b
+    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+6f - e129007b
+ae - d5fe41eaef8c6e813cb0a5d5a07f07917893e98567cc2e42
+3345d6 - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+334692 - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+5b2736 - e129007b
+HUNKS
+        ;;
         *) return 1 ;;
     esac
-    [ "$($BB sha256sum "$2" | cut -d' ' -f1)" = "$expected" ]
 )
 [ -n "${HOST_5G:-}" ] || {
     HOST_5G=0

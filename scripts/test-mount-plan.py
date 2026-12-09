@@ -150,6 +150,52 @@ class MountPlanTest(unittest.TestCase):
         self.assertEqual(mounts[2].split("\t")[2:], ["--rbind", "/src/c", "/dst/c"])
         self.assertEqual(list(self.stage.iterdir()), [])
 
+    def test_native_executor_path_when_guest_root_supports_plan(self) -> None:
+        # A fake guest_root --plan: probes exit 0 on /dev/null, records each
+        # mount line to MLOG, FAILs (stderr, exit 1 at the end) any dst
+        # containing "fail". mplan_run must translate, collect every failed
+        # target (bind-q too), relay only non-quiet FAIL text, and clean up.
+        fake = self.stage / "guest_root"
+        fake.write_text(
+            "#!/bin/sh\n"
+            '[ "$1" = "--plan" ] || exit 2\n'
+            "tab=$(printf '\\t')\n"
+            "ln=0; bad=0\n"
+            "while IFS=$tab read -r op fst src dst flags data; do\n"
+            "    ln=$((ln + 1))\n"
+            '    [ "$op" = "mount" ] || continue\n'
+            "    printf 'N\\t%s\\t%s\\t%s\\n' \"$flags\" \"$src\" \"$dst\" >> \"$MLOG\"\n"
+            "    case \"$dst\" in *fail*) echo \"FAIL $ln mount $dst Device or resource busy\" >&2; bad=1 ;; esac\n"
+            "done < \"$2\"\n"
+            "exit $bad\n",
+            encoding="utf-8",
+        )
+        fake.chmod(0o755)
+        result = self.run_plan(
+            "mplan_bind /src/ok1 /dst/ok1\n"
+            "mplan_bind_q /src/fq /dst/failq\n"
+            "mplan_bind /src/fb /dst/failb\n"
+            "mplan_rbind /src/ok2 /dst/ok2\n"
+            "mplan_run 8\n"
+            "echo rc=$?\n"
+            "printf 'FAILED:%s\\n' \"$MPLAN_FAILED\"\n"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("rc=1", result.stdout)
+        failed_line = next(l for l in result.stdout.splitlines() if l.startswith("FAILED:"))
+        self.assertIn("/dst/failq", failed_line)
+        self.assertIn("/dst/failb", failed_line)
+        self.assertNotIn("/dst/ok1", failed_line)
+        # Non-quiet failure text relayed to stderr; the bind-q one dropped.
+        self.assertIn("FAIL 3 mount /dst/failb", result.stderr)
+        self.assertNotIn("/dst/failq", result.stderr)
+        mounts = self.lines()
+        self.assertEqual(len(mounts), 4)
+        by_dst = {l.split("\t")[3]: l.split("\t")[1] for l in mounts}
+        self.assertEqual(by_dst, {"/dst/ok1": "bind", "/dst/failq": "bind",
+                                  "/dst/failb": "bind", "/dst/ok2": "rbind"})
+        self.assertEqual(list(self.stage.iterdir()), [fake])
+
     def test_empty_plan_is_a_no_op_and_resets_failures(self) -> None:
         result = self.run_plan(
             "mplan_reset\n"
