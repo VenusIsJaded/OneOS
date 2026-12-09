@@ -2615,12 +2615,24 @@ if [ "${ONEOS_GUEST_AUDIO:-1}" = "1" ]; then
             else
                 grep -qxF "$AVX" "$STAGE/guest_props.added" 2>/dev/null || echo "$AVX" >> "$STAGE/guest_props.added"
             fi
-            "$RP" -n "$AVX" true 2>/dev/null &&
-                echo "Audio: $AVX=true for the session (IHalAdapterVendorExtension/default found after HAL restart; host had '${avx_cur:-unset}', declared=$avx_decl)"
+            if [ -f "$STAGE/prop_domain.active" ]; then
+                echo "Audio: IHalAdapterVendorExtension/default found; guest value aligned in guest_start (domain mode, host prop untouched)"
+            else
+                "$RP" -n "$AVX" true 2>/dev/null &&
+                    echo "Audio: $AVX=true for the session (IHalAdapterVendorExtension/default found after HAL restart; host had '${avx_cur:-unset}', declared=$avx_decl)"
+            fi
         elif [ "$avx_found" = 0 ] && [ "$avx_cur" = true ]; then
             grep -q "^$AVX=" "$STAGE/guest_props.overridden" 2>/dev/null || echo "$AVX=true" >> "$STAGE/guest_props.overridden"
-            "$RP" -n "$AVX" false 2>/dev/null &&
-                echo "Audio: $AVX=false for the session (no IHalAdapterVendorExtension with One UI's audioserver stopped; declared=$avx_decl)"
+            if [ -f "$STAGE/prop_domain.active" ]; then
+                # The guest reads its private areas, not this host value;
+                # guest_start aligns it at audioserver start. Setting the
+                # host prop here would only strand it false (the domain
+                # return restores nothing).
+                echo "Audio: no IHalAdapterVendorExtension/default after HAL restart; guest value aligned in guest_start (domain mode, host prop untouched); declared=$avx_decl"
+            else
+                "$RP" -n "$AVX" false 2>/dev/null &&
+                    echo "Audio: $AVX=false for the session (no IHalAdapterVendorExtension with One UI's audioserver stopped; declared=$avx_decl)"
+            fi
         else
             case "$AHAL" in *aidl*)
                 echo "Audio: $AVX kept at '${avx_cur:-unset}' (IHalAdapterVendorExtension found=$avx_found, declared=$avx_decl)" ;;

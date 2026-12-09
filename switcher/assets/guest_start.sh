@@ -1831,6 +1831,31 @@ if [ -f /data/guest_audio.flag ]; then
             done' oneos_a2dp_watch "$BB" "$_a2dp_sam" "$_a2dp_aidl" "$_a2dp_sw" >> /data/oneos_a2dp.log 2>&1 &
         echo "[Pivoted Root] A2DP: Bluetooth stream watch on (sam=$_a2dp_sam aidl=$_a2dp_aidl sw=$_a2dp_sw; /data/oneos_a2dp.log)"
     fi
+    # Vendor-extension property aligned with reality at the last moment:
+    # oneos_switch.sh's probe ran before the HAL restart settled and set
+    # the HOST prop, which never reaches the guest's seeded areas in
+    # domain mode; with the image's true seeded, the guest audioserver
+    # waited forever for IHalAdapterVendorExtension/default when the
+    # restarted HAL had not re-registered it, AudioService blocked in
+    # its constructor (setLowRamDevice) and the Watchdog killed
+    # system_server. Wake it like the switch probe does (a getService
+    # PING starts lazy services), give it a few seconds, then set the
+    # guest-visible value (the broker's areas, this namespace) to match
+    # what servicemanager actually has.
+    if service check android.media.audio.IHalAdapterVendorExtension/default 2>/dev/null | grep -q ": found"; then
+        setprop ro.audio.ihaladaptervendorextension_enabled true
+    else
+        timeout 2 service call android.media.audio.IHalAdapterVendorExtension/default 1598968902 >/dev/null 2>&1 || true
+        n=0
+        while [ $n -lt 20 ] && ! service check android.media.audio.IHalAdapterVendorExtension/default 2>/dev/null | grep -q ": found"; do n=$((n + 1)); sleep 0.2; done
+        if service check android.media.audio.IHalAdapterVendorExtension/default 2>/dev/null | grep -q ": found"; then
+            setprop ro.audio.ihaladaptervendorextension_enabled true
+            echo "[Pivoted Root] audio HAL extension found after wake (${n}00ms): vendor extension enabled for the guest"
+        else
+            setprop ro.audio.ihaladaptervendorextension_enabled false
+            echo "[Pivoted Root] no audio HAL vendor extension: ro.audio.ihaladaptervendorextension_enabled=false for the guest audioserver"
+        fi
+    fi
     ([ -f /data/oneos_audio_rt ] && ulimit -r 99 2>/dev/null; exec /system/bin/audioserver) > /dev/null 2>&1 &
     AS_PID=$!
     echo "[Pivoted Root] guest audioserver PID: $AS_PID (registers once the guest framework is up)"
