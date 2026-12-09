@@ -402,8 +402,9 @@ class DexSection:
             return sig
 
         # Instruction stream: decode widths, flag an orphan move-result
-        # (0x0A..0x0C) whose predecessor is not invoke-* (0x6E..0x78) or
-        # filled-new-array (0x24/0x25).
+        # (0x0A..0x0C) whose predecessor is not invoke-* (0x6E..0x78),
+        # invoke-polymorphic/custom (0xFA..0xFD), or filled-new-array
+        # (0x24/0x25).
         units = struct.unpack_from(f"<{insns_size}H", d, insns_off) if insns_size else ()
         pos = 0
         prev_op = None
@@ -418,7 +419,7 @@ class DexSection:
                 return
             op = units[pos] & 0xFF
             if op in (0x0A, 0x0B, 0x0C):
-                if prev_op is None or not (0x6E <= prev_op <= 0x78 or prev_op in (0x24, 0x25)):
+                if prev_op is None or not (0x6E <= prev_op <= 0x78 or 0xFA <= prev_op <= 0xFD or prev_op in (0x24, 0x25)):
                     prev_name = "nothing" if prev_op is None else f"opcode {prev_op:#x}"
                     self._fail(f"{method()} move-result at code unit {pos} after {prev_name}")
                     return

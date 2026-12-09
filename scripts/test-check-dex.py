@@ -146,6 +146,17 @@ class PureDexTest(unittest.TestCase):
         _, problems = check_dex.check_dex_bytes(build_dex(INVOKE + [0x000A, 0x000E]))
         self.assertEqual(problems, [])
 
+    def test_move_result_after_polymorphic_and_custom_invoke_passes(self):
+        # invoke-polymorphic (0xFA, width 4) and invoke-custom (0xFC, width 3)
+        # are legal move-result predecessors; real framework dexes use them
+        # (found by the on-device make-overlays run: 29 false orphans).
+        poly = [0x00FA, 0x0000, 0x0000, 0x0000, 0x000A, 0x000E]
+        _, problems = check_dex.check_dex_bytes(build_dex(poly))
+        self.assertEqual(problems, [])
+        custom = [0x00FC, 0x0000, 0x0000, 0x000C, 0x000E]
+        _, problems = check_dex.check_dex_bytes(build_dex(custom))
+        self.assertEqual(problems, [])
+
     def test_empty_try_range_rejected(self):
         _, problems = check_dex.check_dex_bytes(build_dex(TRY_EMPTY, tries=[(0, 0)]))
         self.assertTrue(any("empty try range" in p for p in problems), problems)
