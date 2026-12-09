@@ -184,8 +184,11 @@ if [ -e /dev/__properties__/.oneos_domain ] && [ -x /system/xbin/oneos_prop_brok
     # ECONNREFUSED, which silently dropped every ctl.* forward below:
     # host netd then never restarted, so the guest's ConnectivityService
     # died on the already-claimed dnsresolver). Best effort: without it
-    # the broker serves the areas only, as before.
-    : > /dev/socket/.oneos_host_property_service 2>/dev/null || true
+    # the broker serves the areas only, as before. Not `: >` for the
+    # placeholder: a redirection failure on the special builtin `:` exits
+    # mksh outright (guest_start died here once and zygote never launched);
+    # touch is external, and the placeholder normally already exists.
+    [ -e /dev/socket/.oneos_host_property_service ] || $BB touch /dev/socket/.oneos_host_property_service 2>/dev/null || true
     $BB mount --bind /dev/socket/property_service /dev/socket/.oneos_host_property_service 2>/dev/null || true
     rm -f /dev/socket/.oneos_prop_broker.sock
     # shellcheck disable=SC2086
