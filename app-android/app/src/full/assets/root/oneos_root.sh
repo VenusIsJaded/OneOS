@@ -1628,7 +1628,7 @@ do_begin() {
     fi
     # The last preparation's records: the new one writes its own, and a
     # half-prepared stage has none (the app and the scripts then refuse).
-    to_attic .oneos_stage files.sha256 system.raw.id session.env host_installd.table
+    to_attic .oneos_stage files.sha256 stage.identity system.raw.id session.env host_installd.table
     echo "$B_PROFILE $B_IMAGE $B_SET $B_CODE $E" > "$PLAN" && own "$PLAN" 0644 || die "could not write the plan"
     say "@@OK begin $mode"
 }
@@ -1852,7 +1852,7 @@ do_finish() {
         [ -e "$f" ] || [ -L "$f" ] || continue
         [ -d "$f" ] && [ ! -L "$f" ] && continue
         n=${f##*/}
-        in_list "$n" "$P_FILES system.raw system.raw.id files.sha256 session.env host_installd.table .oneos_update" && continue
+        in_list "$n" "$P_FILES system.raw system.raw.id files.sha256 stage.identity session.env host_installd.table .oneos_update" && continue
         case "$n" in
             *.log|persist_props.snapshot|persist_session.active|guest_locale|guest_props.added|guest_props.overridden|guest_props.boot|guest_props.blanked|guest_props.blanked.boot|\
             host_wifi_on|host_adb_on|host_mobile_data|host_supplicant_svc|host_apex.before|host_apex.after|guest_mntns|guest_rootdev) continue ;;
@@ -1860,6 +1860,17 @@ do_finish() {
         to_attic "$n"
     done
     check_files "$P_FILES" || refuse "staged file changed after it was received"
+    # Rewrite 3/10: record each prepared file's stat identity (and the root
+    # script's) now that check_files has verified every byte, so the app's
+    # stage check compares identities instead of re-hashing ~700 MB on every
+    # resume. Launch and finish keep the full SHA-256 check above.
+    rm -f "$STAGE/stage.identity.tmp" || die "could not write stage.identity"
+    for n in $P_FILES bin/oneos_root.sh; do
+        printf "%s %s\n" "$(stat -c '%d:%i:%s:%Y' "$STAGE/$n")" "$n" >> "$STAGE/stage.identity.tmp" ||
+            die "could not write stage.identity"
+    done
+    own "$STAGE/stage.identity.tmp" 0644 && mv -f "$STAGE/stage.identity.tmp" "$STAGE/stage.identity" ||
+        die "could not write stage.identity"
     marker_text "$P_CODE" "$P_PROFILE" "$P_IMAGE" "$P_SET" "$(date +%s)" > "$STAGE/.oneos_stage.tmp" && own "$STAGE/.oneos_stage.tmp" 0644 &&
         mv -f "$STAGE/.oneos_stage.tmp" "$STAGE/.oneos_stage" || die "could not write the marker"
     rm -f "$STAGE/.oneos_update" "$PLAN" "$RECEIVED"

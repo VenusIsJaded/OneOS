@@ -6,15 +6,11 @@ jvmToolchain = "21"
 oneui-design = "0.9.13+oneui8"
 oneui-icons = "1.1.0"
 junit = "4.13.2"
-# Read-only dex parsing for the installd table (DESIGN.md 6.4); Google Maven.
-smali-dexlib2 = "3.0.10"
-
 [libraries]
 androidx-dynamicanimation = { module = "androidx.dynamicanimation:dynamicanimation", version = "1.1.0" }
 oneui-design = { module = "io.github.tribalfs:oneui-design", version.ref = "oneui-design" }
 oneui-icons = { module = "io.github.oneuiproject:icons", version.ref = "oneui-icons" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
-smali-dexlib2 = { group = "com.android.tools.smali", name = "smali-dexlib2", version.ref = "smali-dexlib2" }
 
 sesl-appcompat = { module = "sesl.androidx.appcompat:appcompat", version = { strictly = "1.8.0+1.0.38-sesl9+rev0" } }
 sesl-coordinatorlayout = { module = "sesl.androidx.coordinatorlayout:coordinatorlayout", version = { strictly = "1.3.0+1.0.6-sesl9+rev0" } }

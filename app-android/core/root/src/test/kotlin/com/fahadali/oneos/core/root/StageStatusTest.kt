@@ -50,13 +50,17 @@ class StageStatusTest {
     private fun preparedFor(image: ImageRef, set: PackageSet, profile: PhoneProfile): Map<String, String> {
         val names = RootScript.SCRIPTS + set.names
         val shas = names.associateWith { Hashes.sha256(it) }
+        // Stat identities (stage.hashes now, stage.identity as finish recorded them).
+        val identities = names.mapIndexed { i, n -> n to "64773:${2000 + i}:10:1792000000" }
+        val rootIdentity = "64773:9999:30000:1792000000"
         return mapOf(
             "stage.dir" to "dir 0 0 755\n",
             "stage.list" to (names.map { "f 0 644 10 $it" } + listOf("f 0 644 ${image.rawBytes} system.raw", "d 0 755 4096 data", "d 0 755 4096 bin", "f 0 755 30000 bin/oneos_root.sh"))
                 .joinToString("\n", postfix = "\n"),
             "stage.marker" to StageMarker(4, profile.id, image.id, set.id, 1_792_000_000).toJson(),
             "stage.sums" to ShaList.render(shas),
-            "stage.hashes" to (shas.entries.joinToString("") { "${it.value}  $s/${it.key}\n" } + "${"c".repeat(64)}  $s/bin/oneos_root.sh\n"),
+            "stage.hashes" to (identities.joinToString("") { "${it.second} $s/${it.first}\n" } + "$rootIdentity $s/bin/oneos_root.sh\n"),
+            "stage.identity" to (identities.joinToString("") { "${it.second} ${it.first}\n" } + "$rootIdentity bin/oneos_root.sh\n"),
             "stage.raw" to "now ${image.rawBytes} 64773:1234:${image.rawBytes}:1792000000\nid ${image.rawBytes} ${image.rawSha256} 64773:1234:${image.rawBytes}:1792000000\n",
             "stage.env" to SessionEnv.generate(profile),
             "stage.table" to "${"d".repeat(64)}  $s/host_installd.table\n",
@@ -77,7 +81,7 @@ class StageStatusTest {
         assertTrue(st.complete)
         assertTrue(st.ours)
         assertEquals(GuestData.COLOROS, st.guest)
-        assertEquals("c".repeat(64), st.rootScriptSha)
+        assertEquals("64773:9999:30000:1792000000", st.rootScriptIdentity)
         assertEquals(emptyList<String>(), st.verify(profile, image, set))
         val gate = st.stageState(profile)!!
         assertTrue(gate.filesVerified)
@@ -92,18 +96,22 @@ class StageStatusTest {
         val old = prepared().mapValues { (k, v) -> if (k == "stage.hashes" || k == "stage.table") v.replace("$s/", "${RootScript.LEGACY_STAGE}/") else v }
         assertTrue(old.getValue("stage.hashes").contains("/data/local/tmp/lineage_stage/"))
         val st = status(old)
-        assertEquals("c".repeat(64), st.rootScriptSha)
+        assertEquals("64773:9999:30000:1792000000", st.rootScriptIdentity)
         assertEquals(emptyList<String>(), st.verify(profile, image, set))
-        // Another folder's hash lines are never taken for the stage's.
+        // Another folder's identity lines are never taken for the stage's.
         val other = status(prepared(mapOf("stage.hashes" to prepared().getValue("stage.hashes").replace("$s/", "/data/local/tmp/oneos_x/"))))
-        assertTrue(other.hashes.isEmpty())
+        assertTrue(other.identities.isEmpty())
     }
 
     @Test
     fun changesAreFound() {
         fun problems(extra: Map<String, String>) = status(prepared(extra)).verify(profile, image, set)
-        val changed = prepared()["stage.hashes"]!!.replaceFirst(shas.getValue("art_payload.img"), "e".repeat(64))
+        val changed = prepared().getValue("stage.hashes").lineSequence()
+            .joinToString("") { l -> if (l.endsWith("/art_payload.img")) "64773:1:10:1792000000 $s/art_payload.img\n" else if (l.isBlank()) "" else "$l\n" }
         assertTrue(problems(mapOf("stage.hashes" to changed)).contains("art_payload.img changed since it was prepared"))
+        // A stage prepared before stage.identity existed has no record to compare identities against.
+        assertTrue(status(prepared(), missing = setOf("stage.identity")).verify(profile, image, set)
+            .contains("stage.identity is missing (prepare again)"))
         // Another system's jar (the IN set has its own framework_patched.jar).
         val leftover = prepared()["stage.list"] + "f 0 644 10 oneos-telephony.jar\n"
         assertTrue(problems(mapOf("stage.list" to leftover)).any { it.startsWith("oneos-telephony.jar") })

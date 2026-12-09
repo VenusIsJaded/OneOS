@@ -60,20 +60,30 @@ f="$S/files.sha256"
 [ -f "$f" ] || exit 3
 cat "$f"'
 
-#: SHA-256 of every file at the top of the stage except the 10 GB image, and of the root script.
-run stage.hashes 120 stage/hashes.txt '
+#: Stat identity (<dev>:<ino>:<size>:<mtime> <path>) of every file at the top of
+#: the stage except the 10 GB image, and of the root script (rewrite 3/10: no
+#: ~700 MB re-hash on every resume; finish recorded these identities in
+#: stage.identity after its full SHA-256 check, and launch still hashes).
+run stage.hashes 10 stage/hashes.txt '
 S=/data/local/tmp/oneos
 [ -e "$S" ] || [ -L "$S" ] || [ ! -d /data/local/tmp/lineage_stage ] || [ -L /data/local/tmp/lineage_stage ] || S=/data/local/tmp/lineage_stage
 [ -d "$S" ] || exit 3
-set --
 for f in "$S"/* "$S"/bin/oneos_root.sh; do
   [ -f "$f" ] || continue
   [ -L "$f" ] && continue
   [ "$f" = "$S/system.raw" ] && continue
-  set -- "$@" "$f"
+  stat -c "%d:%i:%s:%Y %n" "$f"
 done
-[ "$#" = 0 ] || sha256sum "$@"
 true'
+
+#: The identities finish recorded for the prepared files and the root script
+#: (<dev>:<ino>:<size>:<mtime> <name>): what stage.hashes is compared against.
+run stage.identity 10 stage/identity.txt '
+S=/data/local/tmp/oneos
+[ -e "$S" ] || [ -L "$S" ] || [ ! -d /data/local/tmp/lineage_stage ] || [ -L /data/local/tmp/lineage_stage ] || S=/data/local/tmp/lineage_stage
+f="$S/stage.identity"
+[ -f "$f" ] || exit 3
+cat "$f"'
 
 #: The image: what was verified when it was staged (system.raw.id) and its size and identity now.
 run stage.raw 10 stage/raw.txt '

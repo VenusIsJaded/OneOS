@@ -1,0 +1,63 @@
+# Baseline profile (rewrite 10): the real cold-start path only — application
+# init, the launcher/MainActivity redirect into ToolbarActivity, and the
+# home/carousel screens first drawn. Class rules plus the startup methods
+# whose signatures are the Android lifecycle's own; deliberately short
+# (generating one from a device run may replace this later). AGP compiles
+# this file (src/main/baseline-prof.txt) to assets/dexopt/baseline.prof.
+#
+# Application init: OneOsApplication's constructor reads the BuildConfig
+# experiment flags, onCreate initialises AppText (every string lookup).
+Lcom/fahadali/oneos/ui/OneOsApplication;
+Lcom/fahadali/oneos/ui/OneOsApplication;-><init>()V
+Lcom/fahadali/oneos/ui/OneOsApplication;->onCreate()V
+Lcom/fahadali/oneos/AppText;
+Lcom/fahadali/oneos/AppText;-><init>()V
+Lcom/fahadali/oneos/AppText;->init(Landroid/content/Context;)V
+Lcom/fahadali/oneos/AppText;->get(I[Ljava/lang/Object;)Ljava/lang/String;
+#
+# Launcher entry (MainActivity): the redirect check runs before any drawing,
+# then ToolbarActivity inflates the toolbar shell and adds the edition's
+# home fragment.
+Lcom/fahadali/oneos/ui/MainActivity;
+Lcom/fahadali/oneos/ui/MainActivity;-><init>()V
+Lcom/fahadali/oneos/ui/MainActivity;->onCreate(Landroid/os/Bundle;)V
+Lcom/fahadali/oneos/ui/MainActivity;->redirect()Landroid/content/Intent;
+Lcom/fahadali/oneos/ui/ToolbarActivity;
+Lcom/fahadali/oneos/ui/ToolbarActivity;->onCreate(Landroid/os/Bundle;)V
+Lcom/fahadali/oneos/ui/EdgeToEdgeActivity;
+Lcom/fahadali/oneos/ui/EdgeToEdgeActivity;-><init>()V
+Lcom/fahadali/oneos/ui/BeforeYouStartActivity;
+Lcom/fahadali/oneos/ui/BeforeYouStartActivity;-><init>()V
+#
+# Home (full edition's status home; the probe edition draws its own rows
+# from the same EditionHome entry points).
+Lcom/fahadali/oneos/ui/EditionHome;
+Lcom/fahadali/oneos/ui/EditionHome;-><init>()V
+Lcom/fahadali/oneos/ui/EditionHome;->started(Lcom/fahadali/oneos/ui/MainActivity;)V
+Lcom/fahadali/oneos/ui/EditionHome;->created(Lcom/fahadali/oneos/ui/MainActivity;)V
+Lcom/fahadali/oneos/ui/StatusHomeFragment;
+Lcom/fahadali/oneos/ui/StatusHomeFragment;-><init>()V
+Lcom/fahadali/oneos/ui/StatusHomeFragment;->onViewCreated(Landroid/view/View;Landroid/os/Bundle;)V
+Lcom/fahadali/oneos/ui/StatusHomeFragment;->onStart()V
+Lcom/fahadali/oneos/ui/StatusHomeFragment;->onResume()V
+#
+# Choose a system (the full edition's landing screen): LauncherActivity is
+# SystemsActivity, whose fragment builds the cylinder carousel.
+Lcom/fahadali/oneos/ui/LauncherActivity;
+Lcom/fahadali/oneos/ui/LauncherActivity;-><init>()V
+Lcom/fahadali/oneos/ui/LauncherActivity;->onCreate(Landroid/os/Bundle;)V
+Lcom/fahadali/oneos/ui/SystemsActivity;
+Lcom/fahadali/oneos/ui/SystemsActivity;-><init>()V
+Lcom/fahadali/oneos/ui/SystemsActivity;->onCreate(Landroid/os/Bundle;)V
+Lcom/fahadali/oneos/ui/SystemsFragment;
+Lcom/fahadali/oneos/ui/SystemsFragment;-><init>()V
+Lcom/fahadali/oneos/ui/SystemsFragment;->onCreateView(Landroid/view/LayoutInflater;Landroid/view/ViewGroup;Landroid/os/Bundle;)Landroid/view/View;
+Lcom/fahadali/oneos/ui/SystemsFragment;->onViewCreated(Landroid/view/View;Landroid/os/Bundle;)V
+Lcom/fahadali/oneos/ui/SystemsFragment;->onResume()V
+Lcom/fahadali/oneos/ui/CylinderCarousel;
+Lcom/fahadali/oneos/ui/CylinderCarousel;-><init>()V
+Lcom/fahadali/oneos/ui/CylinderCarousel$Ring;
+Lcom/fahadali/oneos/ui/CylinderCarousel$Ring;-><init>()V
+Lcom/fahadali/oneos/ui/CylinderCarousel$LayoutManager;
+Lcom/fahadali/oneos/ui/CylinderCarousel$Chooser;
+Lcom/fahadali/oneos/ui/CylinderCarousel$AutoSpin;

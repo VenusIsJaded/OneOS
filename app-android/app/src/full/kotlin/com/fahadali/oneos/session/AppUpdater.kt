@@ -117,11 +117,12 @@ object AppUpdater : BackgroundJob<AppUpdater.State>(State(), "oneos-update") {
                 if (!have) {
                     dir(app).listFiles()?.filter { it != part }?.forEach { it.delete() }
                     if (part.length() > u.bytes) part.delete()
-                    SetDownloader.download(part, u.apk, u.bytes, "OneOS ${u.versionName}", { cancelled }) { done ->
+                    val digest = SetDownloader.download(part, u.apk, u.bytes, "OneOS ${u.versionName}", { cancelled }) { done ->
                         val pct = (done * 100 / u.bytes).toInt()
                         if (pct != state.percent) update(State(Phase.DOWNLOADING, u, pct))
                     }
-                    SetDownloader.verify(part, u.bytes, u.sha256, "OneOS ${u.versionName}")
+                    // Hashed in the write loop (rewrite 3); verify() re-reads only as fallback.
+                    if (digest != u.sha256) SetDownloader.verify(part, u.bytes, u.sha256, "OneOS ${u.versionName}")
                     if (!part.renameTo(apk)) throw IOException(AppText.get(R.string.job_update_keep_failed))
                 }
                 apk.setReadable(true, false)

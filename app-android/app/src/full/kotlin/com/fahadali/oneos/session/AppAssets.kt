@@ -47,23 +47,26 @@ object AppAssets {
     }
 
     /**
-     * The pin app/build.gradle.kts writes for every packed set, as
-     * BuildConfig.SET_<ID>_SHA256 (0.4.12: looked up by name; the hand-written
-     * list missed pixel-sultra and x9u-in-sultra, and their setups stopped at
-     * "no pin for <set>").
+     * The pin app/build.gradle.kts writes for every set and the scripts list:
+     * the generated [SetPins] map (rewrite 10). It used to look the
+     * BuildConfig.SET_<ID>_SHA256 field up reflectively (0.4.12: looked up by
+     * name; the hand-written list missed pixel-sultra and x9u-in-sultra, and
+     * their setups stopped at "no pin for <set>") — reflection is exactly
+     * what R8 minification breaks, so the same data ships as a plain map.
+     * The BuildConfig fields are still generated for the tests and any
+     * other reader.
      */
     private fun pinned(set: String): String {
-        if (set == "scripts") return BuildConfig.SCRIPTS_SHA256
-        if (PackageSets.byId(set) == null) throw Broken("no pin for $set")
-        val field = "SET_${set.uppercase(java.util.Locale.ROOT).replace('-', '_')}_SHA256"
-        return runCatching { BuildConfig::class.java.getField(field).get(null) as String }.getOrNull()
-            ?: throw Broken("no pin for $set")
+        if (set != "scripts" && PackageSets.byId(set) == null) throw Broken("no pin for $set")
+        return SetPins.bySet[set] ?: throw Broken("no pin for $set")
     }
 
     internal fun list(ctx: Context, id: String): Map<String, String> {
         cachedLists[id]?.let { return it }
         val text = runCatching { read(ctx, "oneos/sets/$id.sha256") }
-            .getOrElse { throw Broken("this OneOS download does not carry the $id set (another series' download has it)") }
+            // Every set's list ships in every APK (rewrite 11), so a missing
+            // list is a broken download, never another series' set.
+            .getOrElse { throw Broken("this OneOS download does not carry the $id set") }
         if (Hashes.sha256(text) != pinned(id)) throw Broken("the app's $id list is not the pinned one")
         val parsed = ShaList.parse(text.toString(Charsets.UTF_8))
         if (parsed.problems.isNotEmpty()) throw Broken("$id: ${parsed.problems.first()}")

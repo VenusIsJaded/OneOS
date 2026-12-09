@@ -552,6 +552,10 @@ object PrepareJob : BackgroundJob<PrepareJob.State>(State(), "oneos-prepare") {
             // "File 3 of 9 · 120 MB of 600 MB": files sent of those that changed, bytes of the whole set.
             fun line(n: Long) = AppText.get(R.string.job_prepare_file_progress, i + 1, toSend.size, Units.bytes(stepBase + n), Units.bytes(filesBytes))
             bytes(fileBase, 0, stepDone = stepBase, force = true) { line(0) }
+            // The bytes must be read to be sent, so this hash is fused with that single
+            // read (rewrite 3): a downloaded file was already verified by the digest
+            // SetDownloader computed in its write loop, and no separate verify pass
+            // re-opens the asset or the downloaded copy here.
             val md = MessageDigest.getInstance("SHA-256")
             var sent = 0L
             verb(app, Step.FILES, RootScript.Verb.RECEIVE, listOf(f.name, f.bytes.toString(), f.sha256), RootShell.Feed { out ->

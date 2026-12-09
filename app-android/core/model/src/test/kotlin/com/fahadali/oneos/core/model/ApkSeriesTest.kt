@@ -22,7 +22,11 @@ class ApkSeriesTest {
         assertEquals(PackageSets.ALL.map { it.id }.toSet() - PackageSets.TESTER_ONLY, ApkSeries.entries.flatMap { it.setIds() }.toSet())
     }
 
-    /** app-android/packages/series.txt (what app/build.gradle.kts packs) lists exactly [ApkSeries.setIds]. */
+    /**
+     * app-android/packages/series.txt (what app/build.gradle.kts packs set
+     * files for with -Poneos.series; every set's list ships in every APK
+     * regardless, rewrite 11) lists exactly [ApkSeries.setIds].
+     */
     @Test
     fun theListBuildsUseIsTheModels() {
         val dir = File(System.getProperty("oneos.packagesDir") ?: error("oneos.packagesDir not set"))
@@ -33,7 +37,7 @@ class ApkSeriesTest {
     }
 
     @Test
-    fun aSeriesDownloadIsMuchSmallerThanTheAllInOne() {
+    fun aSeriesFilePackingIsMuchSmallerThanTheAllInOne() {
         // The Fold's sets are not an S phone's but Infinity-X's and HyperOS's (0.4.27, 0.4.31: one set each on
         // every phone; 0.4.36 Nothing OS's on all three), and the two S series share the ColorOS ones too.
         assertEquals(

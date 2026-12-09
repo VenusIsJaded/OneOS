@@ -105,9 +105,11 @@ object ImageFetcher {
         if (part.length() > image.gzBytes) part.delete()
         progress(Progress(Phase.PICKING, part.length(), image.gzBytes))
         val order = pickSources(app, image, cancelled)
-        downloadFrom(app, image, part, order, cancelled, connections, progress)
+        val digest = downloadFrom(app, image, part, order, cancelled, connections, progress)
         if (cancelled()) throw Failed("stopped")
-        verify(image, part, cancelled, progress)
+        // Single pass (rewrite 3): the download hashed while writing; the
+        // VERIFYING re-read runs only when no matching digest was recorded.
+        if (digest != image.gzSha256) verify(image, part, cancelled, progress)
         if (!part.renameTo(file)) throw Failed(AppText.get(R.string.job_fetch_keep_failed, image.gzName))
     }
 
@@ -129,10 +131,11 @@ object ImageFetcher {
         return cm.activeNetwork != null
     }
 
+    /** Downloads from the first source that hands the file out; returns its SHA-256 (hashed in the write loop). */
     private fun downloadFrom(
         app: Context, image: ImageRef, part: File, order: List<String>,
         cancelled: () -> Boolean, connections: MutableSet<HttpURLConnection>, progress: (Progress) -> Unit,
-    ) {
+    ): String {
         val meter = ByteMeter()
         var lastPush = 0L
         var last: Exception? = null
@@ -144,7 +147,7 @@ object ImageFetcher {
                 progress(Progress(Phase.DOWNLOADING, part.length(), image.gzBytes, source = source, fellBack = fellBack))
                 try {
                     // 30 s without a byte is a stall (the read times out): the next try or source resumes the .part.
-                    SetDownloader.download(part, DownloadSources.imageUrl(source, image.gzName), image.gzBytes, image.gzName, cancelled, connections, 30_000) { done ->
+                    return SetDownloader.download(part, DownloadSources.imageUrl(source, image.gzName), image.gzBytes, image.gzName, cancelled, connections, 30_000) { done ->
                         val now = SystemClock.elapsedRealtime()
                         meter.add(now, done)
                         if (now - lastPush >= 250 || done == image.gzBytes) {
@@ -152,7 +155,6 @@ object ImageFetcher {
                             progress(Progress(Phase.DOWNLOADING, done, image.gzBytes, meter.speed(), meter.etaSeconds(image.gzBytes, done), source, fellBack))
                         }
                     }
-                    return
                 } catch (e: SetDownloader.Refused) {
                     // A page or a missing file: this source will not hand it out, the next one may.
                     last = e
@@ -176,7 +178,7 @@ object ImageFetcher {
     private fun diskFull(app: Context, e: IOException): Boolean =
         e.message.orEmpty().let { it.contains("ENOSPC") || it.contains("No space left") } || free(app) < 1L shl 20
 
-    /** SHA-256 of [part] against the catalogue's; a wrong file is deleted so the next try starts clean. */
+    /** SHA-256 of [part] against the catalogue's; a wrong file is deleted so the next try starts clean. Fallback re-read (rewrite 3) for when the download recorded no digest. */
     private fun verify(image: ImageRef, part: File, cancelled: () -> Boolean, progress: (Progress) -> Unit) {
         if (part.length() != image.gzBytes) {
             part.delete()

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- shrinkResources keeps (rewrite 10): ModelText looks these strings_model
+     entries up by name at run time (getIdentifier), so the shrinker cannot
+     see the references; without tools:keep it would strip the translations
+     (the English fallback in ModelText would still work). Keep the list in
+     step with strings_model.xml. -->
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@string/image_desc_coloros17_findn6,@string/image_desc_coloros17_findx9u_in_1105,@string/image_desc_pixel11fold_yogi,@string/image_desc_pixel11pro_kodiak,@string/image_desc_pixel9proxl_komodo,@string/image_desc_infinityx41_findx9u,@string/image_desc_hyperos_lhasa,@string/image_desc_hyperos_hongkong,@string/image_desc_nothingos5_metroid,@string/image_desc_nothingos5_asteroids,@string/image_desc_oxygenos16_cph2745,@string/image_desc_oxygenos17_opd2514,@string/image_desc_originos7_pd2609ma,@string/image_desc_lineage24_infiniti,@string/image_desc_oneui95_s948b,@string/image_desc_pixelos17_onyx,@string/image_desc_evox17_garnet,@string/image_desc_android18_gsi,@string/image_desc_pixel18_panther,@string/profile_note_profile_vendor_older_title,@string/profile_note_profile_vendor_older_detail,@string/profile_note_profile_expect_no_start_title,@string/profile_note_profile_expect_no_start_detail,@string/profile_note_profile_exynos_title,@string/profile_note_profile_exynos_detail,@string/profile_note_profile_mediatek_title,@string/profile_note_profile_mediatek_detail,@string/profile_note_profile_fold4_issues_title,@string/profile_note_profile_fold4_issues_detail,@string/profile_note_profile_tablet_title,@string/profile_note_profile_tablet_detail,@string/profile_note_expect_no_start_ack" />

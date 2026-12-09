@@ -91,8 +91,14 @@ data class StageStatus(
     val markerText: String?,
     val marker: StageMarker?,
     val sumsText: String?,
-    /** SHA-256 by name relative to the stage (flat files and `bin/oneos_root.sh`). */
-    val hashes: Map<String, String>,
+    /**
+     * Stat identity by name relative to the stage (`<dev>:<ino>:<size>:<mtime>`,
+     * flat files and `bin/oneos_root.sh`; status.list's `stage.hashes` since
+     * rewrite 3/10 — no per-resume re-hash of ~700 MB).
+     */
+    val identities: Map<String, String> = emptyMap(),
+    /** The identities finish recorded (`stage.identity`): what [identities] is compared against. Empty when the file is missing. */
+    val recordedIdentities: Map<String, String> = emptyMap(),
     /** `system.raw` now: size and `dev:inode:size:mtime`. */
     val rawSize: Long?,
     val rawIdentity: String?,
@@ -137,7 +143,8 @@ data class StageStatus(
     /** Only what a stage needs to start with: nothing, or the launcher's `bin` and OneOS's own temp folders. */
     val empty: Boolean get() = !exists || entries.all { it.name == "bin" || it.name.startsWith("bin/") || it.name == "incoming" || it.name == "attic" }
 
-    val rootScriptSha: String? get() = hashes["bin/oneos_root.sh"]
+    /** The root script's stat identity now (its SHA-256 is pinned in the app and checked by the launcher, not re-read here). */
+    val rootScriptIdentity: String? get() = identities["bin/oneos_root.sh"]
 
     /**
      * What `begin` may do with this stage to prepare [imageId] (null: not
@@ -234,17 +241,27 @@ data class StageStatus(
      * The stage as the gates see it ([StageState]); null when the check did
      * not complete or could not read the mount table (fail closed). The files
      * count as verified only for the image and set the marker names ([staged]).
+     *
+     * [expectedHashes] is the app's pinned SHA-256 list (the set's files plus
+     * `bin/oneos_root.sh`): compared against the stage's recorded
+     * `files.sha256` — written by finish after its full hash check — and,
+     * through [verify]'s identity comparison, against the files now. The
+     * status check itself no longer re-hashes the stage (rewrite 3/10);
+     * launch still verifies every SHA-256 in root.
      */
     fun stageState(profile: PhoneProfile?, expectedHashes: Map<String, String>? = null): StageState? {
         if (!complete || !mountinfoRead) return null
         val staged = staged(profile)
+        val sums = sumsText?.let(ShaList::parse)?.entries ?: emptyMap()
         return StageState(
             mounts = mounts,
             activeBridges = bridges,
             sessionActive = sessionActive,
             marker = if (ours) marker else pendingUpdate?.takeIf { partial },
             filesVerified = profile != null && staged != null && verify(profile, staged.first, staged.second).isEmpty() &&
-                (expectedHashes == null || (expectedHashes.isNotEmpty() && expectedHashes.all { (name, sha) -> hashes[name] == sha })),
+                (expectedHashes == null || (expectedHashes.isNotEmpty() && expectedHashes.all { (name, sha) ->
+                    if (name == "bin/oneos_root.sh") recordedIdentities[name] != null else sums[name] == sha
+                })),
             unfinishedSession = unfinishedSession,
             dataStaged = ours && guest != GuestData.NONE && guest != GuestData.EMPTY,
         )
@@ -253,10 +270,12 @@ data class StageStatus(
     /**
      * What differs from a prepared stage for [profile] with [image] and [set]:
      * the marker names exactly those, the files of files.sha256 (exactly the
-     * scripts and the set) and their hashes now, no leftover file the scripts
-     * would bind, system.raw.id against the image and the file's identity now,
-     * session.env, the installd table. Root checks all of it again at launch;
-     * this is what the Switch screen shows.
+     * scripts and the set) and their stat identities now against the record
+     * finish wrote (`stage.identity`, after its full SHA-256 check), no
+     * leftover file the scripts would bind, system.raw.id against the image
+     * and the file's identity now, session.env, the installd table. Root
+     * checks all of it again (hashes included) at launch; this is what the
+     * Switch screen shows.
      */
     fun verify(profile: PhoneProfile, image: ImageRef, set: PackageSet): List<String> {
         val p = mutableListOf<String>()
@@ -268,12 +287,21 @@ data class StageStatus(
         val sums = sumsText?.let(ShaList::parse) ?: return listOf("files.sha256 is missing")
         p += sums.problems.map { "files.sha256: $it" }
         val want = RootScript.SCRIPTS + set.names
+        if (recordedIdentities.isEmpty()) p += "stage.identity is missing (prepare again)"
         for (n in want) {
             val s = sums.entries[n]
             when {
                 s == null -> p += "files.sha256 does not list $n"
-                hashes[n] == null -> p += "$n is missing"
-                hashes[n] != s -> p += "$n changed since it was prepared"
+                identities[n] == null -> p += "$n is missing"
+                recordedIdentities.isNotEmpty() && recordedIdentities[n] == null -> p += "stage.identity does not list $n"
+                recordedIdentities[n] != null && identities[n] != recordedIdentities[n] -> p += "$n changed since it was prepared"
+            }
+        }
+        if (recordedIdentities.isNotEmpty() && identities["bin/oneos_root.sh"] != null) {
+            when {
+                recordedIdentities["bin/oneos_root.sh"] == null -> p += "stage.identity does not list bin/oneos_root.sh"
+                identities["bin/oneos_root.sh"] != recordedIdentities["bin/oneos_root.sh"] ->
+                    p += "bin/oneos_root.sh changed since it was prepared"
             }
         }
         (sums.entries.keys - want.toSet()).forEach { p += "files.sha256 lists $it" }
@@ -321,6 +349,7 @@ data class StageStatus(
             "stage.marker" to "stage/marker.txt",
             "stage.sums" to "stage/files.sha256",
             "stage.hashes" to "stage/hashes.txt",
+            "stage.identity" to "stage/identity.txt",
             "stage.raw" to "stage/raw.txt",
             "stage.env" to "stage/session.env",
             "stage.table" to "stage/table.txt",
@@ -372,10 +401,15 @@ data class StageStatus(
                 StageEntry(p[0][0], uid, p[2], p[3].toLongOrNull() ?: -1, p[4])
             }
             val markerText = out("stage.marker")
-            val hashes = linkedMapOf<String, String>()
+            val identities = linkedMapOf<String, String>()
             for (l in lines("stage.hashes")) {
-                val m = HASH_LINE.matchEntire(l) ?: continue
-                hashes[m.groupValues[2]] = m.groupValues[1]
+                val m = IDENTITY_LINE.matchEntire(l) ?: continue
+                identities[m.groupValues[2]] = m.groupValues[1]
+            }
+            val recordedIdentities = linkedMapOf<String, String>()
+            for (l in lines("stage.identity")) {
+                val m = RECORDED_IDENTITY_LINE.matchEntire(l) ?: continue
+                recordedIdentities[m.groupValues[2]] = m.groupValues[1]
             }
             var rawSize: Long? = null
             var rawIdentity: String? = null
@@ -422,7 +456,8 @@ data class StageStatus(
                 marker = markerText?.takeUnless { it.startsWith("updating\n") }?.let(StageMarker::parse),
                 pendingUpdate = markerText?.takeIf { it.startsWith("updating\n") }?.removePrefix("updating\n")?.let(StageMarker::parse),
                 sumsText = out("stage.sums"),
-                hashes = hashes,
+                identities = identities,
+                recordedIdentities = recordedIdentities,
                 rawSize = rawSize,
                 rawIdentity = rawIdentity,
                 rawId = rawId,
@@ -468,7 +503,10 @@ data class StageStatus(
         /** vivo's launcher (OriginOS 7's system/app/BBKLauncher2). */
         const val ORIGINOS_WORD = "com.bbk.launcher2"
 
-        /** `sha256sum` lines of the stage (status.list reads the old path while the stage is still there). */
-        private val HASH_LINE = Regex("""^([0-9a-f]{64}) [ *](?:${Regex.escape(RootScript.STAGE)}|${Regex.escape(RootScript.LEGACY_STAGE)})/(\S+)$""")
+        /** Stat-identity lines of the stage (`<dev>:<ino>:<size>:<mtime> <path>`; status.list reads the old path while the stage is still there). */
+        private val IDENTITY_LINE = Regex("""^([0-9]+:[0-9]+:[0-9]+:[0-9]+) (?:${Regex.escape(RootScript.STAGE)}|${Regex.escape(RootScript.LEGACY_STAGE)})/(\S+)$""")
+
+        /** `stage.identity` lines as finish wrote them (`<dev>:<ino>:<size>:<mtime> <name>`). */
+        private val RECORDED_IDENTITY_LINE = Regex("""^([0-9]+:[0-9]+:[0-9]+:[0-9]+) (\S+)$""")
     }
 }

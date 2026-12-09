@@ -402,8 +402,8 @@ exist).
   redaction log), then `findings-<model>-<date>.zip` is built in the cache
   with `report.json` (`oneos.findings/1`), `summary.txt`, `redaction.txt`,
   the files, and `installd/table.txt` (format 1) + `host_installd.txt` when
-  the app could derive the table (`:core:safety` `HostInstalldTable`,
-  dexlib2). The preview shows the summary and every file; **Share** uses the
+  the app could derive the table (`:core:safety` `HostInstalldTable`, with
+  its own minimal dex reader). The preview shows the summary and every file; **Share** uses the
   share sheet (SESL core's FileProvider, `cache/findings/` only) and **Save
   to Downloads** the system file picker. The APK still declares no
   permission.
@@ -436,7 +436,7 @@ M2 and later.
 | --- | --- | --- |
 | `:app` | Android app, flavors `full` and `probe` | `src/main` (both): Before you start, Home, Device report, Run tests, Findings, About (`com.fahadali.oneos.ui`); `ProbeSession`, `CarrierProps` (`com.fahadali.oneos.probe`); assets `probe/{probe.sh,commands.list}`. `src/full` (OneOS only): OS image, Prepare, Switch, Gap splash, Last session, `EditionHome`, `Rows`; `StageCheck`, `PrepareJob`, `LaunchJob`, `LogJob`, `ImageCheckJob`, `RootVerbs`, `AppAssets`, `SessionPrefs` (`com.fahadali.oneos.session`); assets `root/{oneos_root.sh,status.list,installd.list}`, `logs/collect.list` and the generated `oneos/{files,sets}`. `src/probe`: its `EditionHome` (empty), home, Before you start, provider paths, icon and strings |
 | `:core:model` | Kotlin/JVM | pure rules and parsers (`com.fahadali.oneos.core.model`): `OneUiVersion`, `ModelFamily`, `FormFactorRules`, `SocRules`, `RootRules`, `ScreenLockRule`, `Getprop`, `CompatEvaluator`, `Profiles`, `Images`/`ImageIdentifier`, `PackageSets`/`ShaList`, `SessionEnv`, `CarrierRules`, `SwitchGates`/`StageMarker`, `SpaceRule`, `CpuInfoParser`/`CpuRules`, `ProbeCommandList`/`ProbeAudit`, `ProbeStreamParser`, `ProbeFindings`, `Redactor`, `InstalldTableFormat`/`InstalldExpected`, `FindingsBuilder`, `Json`; JUnit tests |
-| `:core:safety` | Kotlin/JVM | `HostInstalldTable` (One UI's installd table from its dex, dexlib2 3.0.10, read-only); JUnit tests |
+| `:core:safety` | Kotlin/JVM | `HostInstalldTable` (One UI's installd table from its dex, minimal self-contained dex reader, read-only); JUnit tests |
 | `:core:device` | Android library | `FactProbe`, `PropReader` (read-only fact collection; `com.fahadali.oneos.core.device`) |
 | `:core:root` | Android library | `RootProbe` (manager apps, `su` paths, the old switcher through `<queries>`), `SuProbe` (`su -c id`), `RootProbeRunner` (the read-only lists), `RootScript` (the launcher, verbs and argument rules), `RootShell` (su with a streamed stdin), `StageStatus` (the stage check's output), `LogRules`/`RedactingOutputStream`/`ReturnOutcomes`/`LogBundle` (session logs), `ShellScan`/`StageAudit` (the root script's audit) (`com.fahadali.oneos.core.root`); JVM unit tests, including the root script under dash and busybox ash |
 
@@ -469,8 +469,8 @@ cd app-android
   about 500 MB (estimated from 0.3.6's APK; 0.3.0 with two sets was about
   255 MB).
 - OneOS Probe: `app/build/outputs/apk/probe/{debug,release}/app-probe-{debug,release}.apk`,
-  about 15 MB release and 19 MB debug (SESL, the One UI icons, dexlib2 and Guava for the on-phone
-  installd table). Task `check<Variant>Apk` (`ProbeApkCheckTask`, run by
+  about 15 MB release and 19 MB debug (SESL and the One UI icons; the on-phone
+  installd table uses the minimal dex reader in `:core:safety`). Task `check<Variant>Apk` (`ProbeApkCheckTask`, run by
   every `assembleProbe*`) fails the build when the probe APK carries anything
   of OneOS: assets other than `probe/probe.sh`, `probe/commands.list` and
   library assets, `assets/root`, `assets/logs` or `assets/oneos`, a session
@@ -532,16 +532,19 @@ account that builds releases. Without it `packageFullRelease` and
 new key means every tester uninstalls first (and loses the app's root
 grant), and a debug-signed build could be replaced by anyone holding the
 shared debug key, keeping the root grant. Keep an offline copy of the key.
-R8 is off (`isMinifyEnabled = false`), so the release has the same code as
-the debug build; SESL and dexlib2 use reflection that shrinking could break.
+R8 is on for the release (`isMinifyEnabled = true`, `isShrinkResources = true`,
+`app/proguard-rules.pro` mirroring `:guest`'s, plus a baseline profile in
+`app/src/main/baseline-prof.txt`); the reflective BuildConfig pin lookup that
+used to block shrinking is gone (the generated `SetPins` map), and dexlib2 is
+no longer a dependency.
 
 Versions (`gradle/libs.versions.toml`): Gradle 9.5.0 (wrapper), AGP 9.3.3,
 Kotlin 2.4.21 for every module (AGP's built-in Kotlin picks up the same KGP),
 `compileSdk release(37)`, `targetSdk 36`, `minSdk 31`, JVM target 21. SESL:
 `io.github.oneuiproject.sesl:{core 1.3.0, appcompat 1.4.0, material 1.5.0,
 recyclerview 1.4.1, preference 1.1.0}`, `io.github.oneuiproject:{design 1.2.6,
-icons 1.1.0}`, `com.android.tools.smali:smali-dexlib2 3.0.10` (Google Maven;
-brings Guava 31.1-android).
+icons 1.1.0}`. (dexlib2 and Guava are no longer dependencies: `:core:safety`
+parses the installd stub with its own minimal dex reader.)
 
 `app/build.gradle.kts` excludes the stock `androidx.{core,appcompat,fragment,
 recyclerview,preference,…}` and `com.google.android.material` artifacts (SESL

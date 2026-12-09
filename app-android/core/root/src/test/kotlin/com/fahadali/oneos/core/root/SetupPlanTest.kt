@@ -3,6 +3,7 @@ package com.fahadali.oneos.core.root
 import com.fahadali.oneos.core.model.Images
 import com.fahadali.oneos.core.model.PackageSets
 import com.fahadali.oneos.core.model.Profiles
+import com.fahadali.oneos.core.model.ShaList
 import com.fahadali.oneos.core.root.RootScript.BeginMode
 import com.fahadali.oneos.core.root.StageFixtures.prepared
 import com.fahadali.oneos.core.root.StageFixtures.status
@@ -21,9 +22,11 @@ class SetupPlanTest {
     @Test
     fun selfConsistentOldPayloadsStillRequireTheNewApksUpdate() {
         val st = status(prepared(fold, n6, PackageSets.N6_F8U))
-        assertTrue(st.stageState(fold, st.hashes)!!.filesVerified)
+        // The pinned list the current APK ships, against the stage's recorded files.sha256.
+        val sums = ShaList.parse(st.sumsText!!).entries
+        assertTrue(st.stageState(fold, sums)!!.filesVerified)
         // The old stage's checksums still agree with its own files, but the APK ships a new renderer.
-        val currentApk = st.hashes + ("OneOSBootStatus.dex" to "e".repeat(64))
+        val currentApk = sums + ("OneOSBootStatus.dex" to "e".repeat(64))
         assertFalse(st.stageState(fold, currentApk)!!.filesVerified)
         assertFalse(st.stageState(fold, emptyMap())!!.filesVerified)
     }

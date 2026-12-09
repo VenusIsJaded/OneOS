@@ -117,10 +117,13 @@ val packageSets: Map<String, Pair<File, List<String>>> = linkedMapOf(
     // Pixel 18 with its One UI 8 set (0.5.62 tester APK on the S22s; every build from 0.5.64: Profiles.withPixel18OnA16).
     put("pixel18-a16", File(repoRoot, "out/overlays_pixel18_a16_r6") to listOf("tethering_payload.img", "cellbroadcast_payload.img"))
 }
-// The series downloads (0.4.25): -Poneos.series=<id> packs only the sets that
-// app-android/packages/series.txt lists for it (ApkSeries keeps the same lists,
-// ApkSeriesTest), the full edition's version name ends in "-<id>" and
-// BuildConfig.SERIES names it. Without the property: every set, SERIES "".
+// The series downloads (0.4.25; rewrite 11): -Poneos.series=<id> packs only
+// the set files that app-android/packages/series.txt lists for it (ApkSeries
+// keeps the same lists, ApkSeriesTest), the full edition's version name ends
+// in "-<id>" and BuildConfig.SERIES names it. Without the property: every
+// set, SERIES "". Every set's .sha256 list (with sizes and download sources)
+// is packed into every APK regardless (OneOsFilesTask's universal lists), so
+// AppAssets resolves any set; the series gate is BuildConfig.SERIES alone.
 val seriesId: String? = (findProperty("oneos.series") as String?)?.trim()?.takeIf { it.isNotEmpty() }
 val seriesSets: Map<String, Set<String>> = File(packagesDir, "series.txt").readLines()
     .map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }
@@ -259,6 +262,16 @@ val scriptsList: String = renderShaList(sessionScripts.filterKeys { hasGuestMana
     if (!f.isFile) throw GradleException("session script missing: $f (build the guest APK with scripts/build-guest-manager.sh first)")
     sha256(f)
 })
+// The pins both consumers share (rewrite 10): the BuildConfig SET_*_SHA256
+// fields below (kept for the tests and any other reader) and the generated
+// SetPins map AppAssets reads instead of reflecting over BuildConfig (R8
+// would strip or rename the fields). One computation, two outputs.
+val scriptsPinSha256: String = sha256(scriptsList.toByteArray())
+val setPinShas: Map<String, String> = packageSets.keys.associateWith { id ->
+    val f = File(packagesDir, "$id.sha256")
+    val list = if (f.isFile) renderShaList(readShaList(f)) else ""
+    sha256(list.toByteArray())
+}
 // The root script is the full edition's only (src/full); OneOS Probe has none.
 val rootScriptSource: File = file("src/full/assets/root/oneos_root.sh")
 
@@ -312,6 +325,10 @@ abstract class OneOsFilesTask : DefaultTask() {
     /** set id -> "source dir|omitted,omitted". */
     @get:Input
     abstract val sets: MapProperty<String, String>
+
+    /** Every set id -> "source dir|omitted,omitted" (rewrite 11: the lists are universal, only packed sets' files are copied). */
+    @get:Input
+    abstract val allSets: MapProperty<String, String>
 
     /** name -> source file. */
     @get:Input
@@ -426,6 +443,32 @@ abstract class OneOsFilesTask : DefaultTask() {
             if (problems.isNotEmpty()) throw GradleException("package set $id:\n  " + problems.joinToString("\n  "))
             File(setsDir, "$id.sha256").writeText(render(want))
         }
+        // Universal lists (rewrite 11): every other set's .sha256 list, with its
+        // files' sizes and download sources, goes into every APK whatever
+        // -Poneos.series packed above. The series property now only limits
+        // which set *files* are packed (packSets test builds); AppAssets no
+        // longer refuses another series' set whose list is present.
+        for ((id, spec) in allSets.get()) {
+            if (id in sets.get()) continue
+            val omitted = spec.substringAfter('|').split(',').filter { it.isNotBlank() }.toSet()
+            val listFile = File(packages.get().asFile, "$id.sha256")
+            if (!listFile.isFile) throw GradleException("$id: app-android/packages/$id.sha256 is missing")
+            val want = list(listFile)
+            val problems = mutableListOf<String>()
+            for ((n, sum) in want) {
+                val publishedBytes = publishedSizes[sum]
+                when {
+                    n in omitted -> problems += "$n is listed but left out of $id"
+                    publishedBytes == null -> problems += "$n ($sum) has no published size in packages/sizes.txt"
+                    else -> {
+                        sizes[sum] = publishedBytes
+                        ids[sum]?.let { remote[sum] = it }
+                    }
+                }
+            }
+            if (problems.isNotEmpty()) throw GradleException("package set $id (universal list):\n  " + problems.joinToString("\n  "))
+            File(setsDir, "$id.sha256").writeText(render(want))
+        }
         val scriptSums = linkedMapOf<String, String>()
         for ((n, path) in scripts.get()) {
             val f = File(path)
@@ -471,6 +514,43 @@ abstract class OneOsFilesTask : DefaultTask() {
     }
 }
 
+/**
+ * SetPins.kt: the generated pin map AppAssets reads instead of looking
+ * BuildConfig fields up reflectively (rewrite 10 — R8 strips/renames those
+ * fields). Same data as the BuildConfig SET_*_SHA256 fields: [setPinShas]
+ * plus the scripts list under "scripts".
+ */
+abstract class SetPinsTask : DefaultTask() {
+    @get:Input
+    abstract val pins: MapProperty<String, String>
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun run() {
+        val dir = outputDir.get().asFile
+        val file = File(dir, "com/fahadali/oneos/session/SetPins.kt")
+        file.parentFile.mkdirs()
+        val entries = pins.get().entries.sortedBy { it.key }
+            .joinToString("") { "        \"${it.key}\" to \"${it.value}\",\n" }
+        file.writeText(
+            "package com.fahadali.oneos.session\n\n" +
+                "/** Generated by app/build.gradle.kts (SetPinsTask): set id (and \"scripts\") to the SHA-256 of its pinned list. Do not edit. */\n" +
+                "object SetPins {\n    val bySet: Map<String, String> = mapOf(\n" +
+                entries +
+                "    )\n}\n",
+        )
+    }
+}
+
+val generateSetPins = tasks.register<SetPinsTask>("generateSetPins") {
+    group = "build"
+    description = "Generates the SetPins map (set id to pinned list SHA-256) from the BuildConfig pin data."
+    pins.set(setPinShas + ("scripts" to scriptsPinSha256))
+    outputDir.set(layout.buildDirectory.dir("generated/source/setpins/kotlin"))
+}
+
 val oneosFiles = tasks.register<OneOsFilesTask>("oneosFiles") {
     group = "build"
     description = "Packs the OneOS package sets and session scripts into the APK's assets, checked against app-android/packages."
@@ -479,6 +559,7 @@ val oneosFiles = tasks.register<OneOsFilesTask>("oneosFiles") {
     sources.from(rootScript)
     sources.from(fileTree(File(repoRoot, "switcher/assets")))
     sets.set(packageSets.filterKeys { it in packedSets }.mapValues { (_, v) -> "${v.first.path}|${v.second.joinToString(",")}" })
+    allSets.set(packageSets.mapValues { (_, v) -> "${v.first.path}|${v.second.joinToString(",")}" })
     scripts.set(sessionScripts.mapValues { it.value.path })
     notShipped.set(switcherNotShipped)
     packSets.set(packSetsInApk)
@@ -652,7 +733,7 @@ android {
             val rootBytes = rootScript.readBytes()
             buildConfigField("String", "ROOT_SCRIPT_SHA256", "\"${sha256(rootBytes)}\"")
             buildConfigField("long", "ROOT_SCRIPT_BYTES", "${rootBytes.size}L")
-            buildConfigField("String", "SCRIPTS_SHA256", "\"${sha256(scriptsList.toByteArray())}\"")
+            buildConfigField("String", "SCRIPTS_SHA256", "\"$scriptsPinSha256\"")
             buildConfigField("String", "SERIES", "\"${seriesId.orEmpty()}\"")
             // One UI 9.5 on One UI 8 (above; on unless -Poneos.a17OnA16=false): read by OneOsApplication before anything else.
             buildConfigField("boolean", "A17_ON_A16", "$a17OnA16")
@@ -660,10 +741,8 @@ android {
             buildConfigField("boolean", "AOSP_ON_A16", "$aospOnA16")
             val suffix = (seriesId?.let { "-$it" } ?: "") + (if (a17OnA16 && a17OnA16Suffix != null) "-$a17OnA16Suffix" else "")
             if (suffix.isNotEmpty()) versionNameSuffix = suffix
-            for ((id, _) in packageSets) {
-                val f = File(packagesDir, "$id.sha256")
-                val list = if (f.isFile) renderShaList(readShaList(f)) else ""
-                buildConfigField("String", "SET_${id.uppercase().replace('-', '_')}_SHA256", "\"${sha256(list.toByteArray())}\"")
+            for ((id, pin) in setPinShas) {
+                buildConfigField("String", "SET_${id.uppercase().replace('-', '_')}_SHA256", "\"$pin\"")
             }
         }
         create("probe") {
@@ -690,7 +769,13 @@ android {
     buildTypes {
         release {
             // What friends get: not debuggable, signed with the OneOS release key.
-            isMinifyEnabled = false
+            // Rewrite 10: R8 full mode + resource shrinking (proguard-rules.pro
+            // mirrors :guest's, plus the keeps this app's reflection needs);
+            // the reflective BuildConfig pin lookup that blocked it is gone
+            // (generated SetPins). AGP 9.4.1's optimised shrinking then applies.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = signingConfigs.findByName("release")
         }
     }
@@ -822,6 +907,7 @@ androidComponents {
             // Only OneOS carries the package sets and the session scripts.
             "full" -> {
                 variant.sources.assets?.addGeneratedSourceDirectory(oneosFiles, OneOsFilesTask::outputDir)
+                variant.sources.kotlin?.addGeneratedSourceDirectory(generateSetPins, SetPinsTask::outputDir)
                 val name = variant.name.replaceFirstChar { it.uppercase() }
                 val apkDir = variant.artifacts.get(com.android.build.api.artifact.SingleArtifact.APK)
                 val loader = variant.artifacts.getBuiltArtifactsLoader()
@@ -859,8 +945,8 @@ androidComponents {
                     // The session scripts, the root script and its lists, and every file of the package sets.
                     val setNames = packageSets.keys.flatMap { id -> File(packagesDir, "$id.sha256").takeIf { it.isFile }?.let { readShaList(it).keys }.orEmpty() }
                     forbiddenNames.set(sessionScripts.keys + setOf("oneos_root.sh", "status.list", "installd.list", "collect.list") + setNames)
-                    // SESL9 unshrunk debug libraries are ~48 MB. Release is not shrunk either (R8 off):
-                    // 0.4.38's release Probe is 38 MB, all of it code (no asset beyond probe/).
+                    // SESL9 unshrunk debug libraries are ~48 MB. Release minifies since
+                    // rewrite 10 (R8 on; it was 38 MB unshrunk at 0.4.38, all code).
                     maxBytes.set((if (variant.buildType == "debug") 60L else 50L) * 1000 * 1000)
                     report.set(layout.buildDirectory.file("reports/probe-apk/${variant.name}.txt"))
                 }

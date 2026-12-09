@@ -109,8 +109,10 @@ object SetDownloader {
                 try {
                     // 30 s without a byte is a stalled mirror: the next one resumes from the same .part (0.5.57).
                     val stall = if (DownloadSources.kind(source) != null) 30_000 else 150_000
-                    download(part, url(source, f.sha256), f.bytes, f.name, cancelled, connections, stall, progress)
-                    verify(part, f.bytes, f.sha256, f.name)
+                    val digest = download(part, url(source, f.sha256), f.bytes, f.name, cancelled, connections, stall, progress)
+                    // Single pass (rewrite 3): download() hashed while writing, so a matching
+                    // digest needs no re-read; verify()'s full re-read is only the fallback.
+                    if (digest != f.sha256) verify(part, f.bytes, f.sha256, f.name)
                     if (!part.renameTo(File(dir(ctx), f.sha256))) throw Failed(AppText.get(R.string.job_dl_keep_failed, f.name))
                     return
                 } catch (e: Refused) {
@@ -136,13 +138,30 @@ object SetDownloader {
      * Downloads [from] into [part], appending to what [part] already holds when the
      * server takes a Range; [bytes] is the size the file must have. Also the app's
      * own update (AppUpdater).
+     *
+     * Returns the SHA-256 hex of the whole file, computed in the write loop
+     * (rewrite 3, single pass): callers compare it with the expected hash instead
+     * of re-reading the file in [verify]. On a Range resume the existing `.part`
+     * prefix is hashed first, so the digest always covers the whole file; when
+     * [part] is already whole that prefix hash is the only read there is.
      */
     internal fun download(
         part: File, from: String, bytes: Long, name: String, cancelled: () -> Boolean,
         connections: MutableSet<HttpURLConnection>? = null, readTimeoutMs: Int = 150_000, progress: (Long) -> Unit,
-    ) {
+    ): String {
         val have = part.length()
-        if (have == bytes) return
+        if (have == bytes) {
+            val md = MessageDigest.getInstance("SHA-256")
+            part.inputStream().use { input ->
+                val buf = ByteArray(1 shl 16)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    md.update(buf, 0, n)
+                }
+            }
+            return Hashes.hex(md.digest())
+        }
         val c = URL(from).openConnection() as HttpURLConnection
         c.connectTimeout = 30_000
         // Drive took up to 80 s before the first byte of some files (0.4.41 on the Fold, and from the server).
@@ -166,6 +185,21 @@ object SetDownloader {
             // a late answer truncated the .part a newer run was writing).
             if (cancelled()) throw Failed("stopped")
             var done = if (append) have else 0L
+            val md = MessageDigest.getInstance("SHA-256")
+            if (append) {
+                // Range resume: hash the bytes already in .part first, so the
+                // returned digest covers the whole file, not only this leg.
+                part.inputStream().use { input ->
+                    val buf = ByteArray(1 shl 16)
+                    var left = have
+                    while (left > 0) {
+                        val n = input.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
+                        if (n < 0) break
+                        md.update(buf, 0, n)
+                        left -= n
+                    }
+                }
+            }
             FileOutputStream(part, append).use { out ->
                 c.inputStream.use { input ->
                     val buf = ByteArray(1 shl 16)
@@ -177,19 +211,26 @@ object SetDownloader {
                         if (n < 0) break
                         if (done + n > bytes) throw Failed(AppText.get(R.string.job_dl_too_large, name))
                         out.write(buf, 0, n)
+                        md.update(buf, 0, n)
                         done += n
                         progress(done)
                     }
                 }
             }
             if (done != bytes) throw IOException("$name: $done of $bytes bytes")
+            return Hashes.hex(md.digest())
         } finally {
             connections?.remove(c)
             c.disconnect()
         }
     }
 
-    /** Deletes [part] and fails unless it is [bytes] long with SHA-256 [sha256]. */
+    /**
+     * Deletes [part] and fails unless it is [bytes] long with SHA-256 [sha256].
+     * Fallback only (rewrite 3): files downloaded through [download] already
+     * carry their digest, so this full re-read runs for pre-existing files
+     * (the app's own update) or when no digest was recorded.
+     */
     internal fun verify(part: File, bytes: Long, sha256: String, name: String) {
         if (part.length() != bytes) {
             part.delete()

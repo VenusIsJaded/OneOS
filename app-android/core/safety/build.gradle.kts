@@ -1,7 +1,8 @@
 // Kotlin/JVM: safety-critical reads that need a library. HostInstalldTable
 // derives One UI's installd transaction table from its framework dex files
-// with smali-dexlib2 (read-only), so the same code runs on the phone and in
-// the JVM tests (and later on the server).
+// with the minimal self-contained dex reader in that file (read-only, no
+// dexlib2), so the same code runs on the phone and in the JVM tests (and
+// later on the server).
 plugins {
     alias(libs.plugins.kotlin.jvm)
 }
@@ -12,7 +13,6 @@ kotlin {
 
 dependencies {
     api(project(":core:model"))
-    implementation(libs.smali.dexlib2)
     testImplementation(libs.junit)
 }
 

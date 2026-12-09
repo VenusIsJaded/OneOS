@@ -127,6 +127,15 @@ class StageScriptTest {
         assertTrue(sums.problems.isEmpty())
         assertEquals((RootScript.SCRIPTS + s.set.names).toSet(), sums.entries.keys)
         for ((n, b) in s.files) assertEquals(n, Hashes.sha256(b), sums.entries[n])
+        // stage.identity: finish's stat-identity record for every prepared file
+        // plus the root script, written after check_files verified the hashes.
+        val identity = File(stage, "stage.identity").readLines().map { it.split(' ', limit = 2) }
+        assertEquals((RootScript.SCRIPTS + s.set.names + "bin/oneos_root.sh").toSet(), identity.map { it[1] }.toSet())
+        for ((ident, n) in identity) {
+            val parts = ident.split(':')
+            assertEquals("$n identity is <dev>:<ino>:<size>:<mtime>", 4, parts.size)
+            assertEquals("$n identity size is the file's size", File(stage, n).length().toString(), parts[2])
+        }
         // The marker is exactly what the app parses.
         val m = StageMarker.parse(File(stage, StageMarker.FILE_NAME).readText())
         assertNotNull(m)

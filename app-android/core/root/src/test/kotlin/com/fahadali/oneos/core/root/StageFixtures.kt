@@ -36,6 +36,9 @@ object StageFixtures {
     ): Map<String, String> {
         val names = RootScript.SCRIPTS + set.names
         val shas = names.associateWith { Hashes.sha256(it) }
+        // Stat identities (stage.hashes now, stage.identity as finish recorded them).
+        val identities = names.mapIndexed { i, n -> n to "64773:${2000 + i}:10:1792000000" }
+        val rootIdentity = "64773:9999:30000:1792000000"
         val id = if (rawVerified) "64773:1234:${image.rawBytes}:1792000000" else "64773:9999:${image.rawBytes}:1"
         return mapOf(
             "stage.dir" to "dir 0 0 755\n",
@@ -43,7 +46,8 @@ object StageFixtures {
                 .joinToString("\n", postfix = "\n"),
             "stage.marker" to StageMarker(versionCode, profile.id, image.id, set.id, 1_792_000_000).toJson(),
             "stage.sums" to ShaList.render(shas),
-            "stage.hashes" to (shas.entries.joinToString("") { "${it.value}  $s/${it.key}\n" } + "${"c".repeat(64)}  $s/bin/oneos_root.sh\n"),
+            "stage.hashes" to (identities.joinToString("") { "${it.second} $s/${it.first}\n" } + "$rootIdentity $s/bin/oneos_root.sh\n"),
+            "stage.identity" to (identities.joinToString("") { "${it.second} ${it.first}\n" } + "$rootIdentity bin/oneos_root.sh\n"),
             "stage.raw" to "now ${image.rawBytes} 64773:1234:${image.rawBytes}:1792000000\nid ${image.rawBytes} ${image.rawSha256} $id\n",
             "stage.env" to SessionEnv.generate(profile),
             "stage.table" to "${"d".repeat(64)}  $s/host_installd.table\n",
