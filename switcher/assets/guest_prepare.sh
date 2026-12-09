@@ -690,6 +690,75 @@ if ! mount | grep -q "$ROOTFS/dev "; then
     $BB mount --make-rprivate "$ROOTFS/dev"
 fi
 
+# OneOS: the private property domain (rewrite 2). A tmpfs copy of the host's
+# property areas, bound over the guest's /dev/__properties__: guest writes
+# then land in the guest's areas (property_broker, started by guest_start.sh)
+# and One UI's shared area is never touched — guest_props.sh seeds it
+# (--prop-seed) instead of its copy/override/restore machinery, and the
+# return has no prop restoration to do. Probe: an older guest_root answers
+# --prop-seed with its usage error (exit 2); any failure here leaves the
+# shared-area way intact. ONEOS_PROP_DOMAIN=0 keeps the shared area.
+rm -f "$STAGE/prop_domain.active"
+if [ "${ONEOS_PROP_DOMAIN:-1}" = 1 ] && [ -x "$STAGE/guest_root" ]; then
+    mkdir -p "$STAGE/prop_areas" 2>/dev/null || true
+    _pd_probe="$STAGE/.prop_seed_probe.$$"
+    _pd_rc=2
+    if : > "$_pd_probe" 2>/dev/null; then
+        "$STAGE/guest_root" --prop-seed "$STAGE/prop_areas" "$_pd_probe" >/dev/null 2>&1; _pd_rc=$?
+    fi
+    rm -f "$_pd_probe"
+    if [ "$_pd_rc" != 2 ]; then
+        $BB umount -l "$STAGE/prop_areas" 2>/dev/null || true
+        if { $BB mount -t tmpfs -o size=128m,mode=755,context=u:object_r:property_data_file:s0 tmpfs "$STAGE/prop_areas" 2>/dev/null ||
+             $BB mount -t tmpfs -o size=128m,mode=755 tmpfs "$STAGE/prop_areas"; } &&
+           cp -a /dev/__properties__/. "$STAGE/prop_areas/" &&
+           : > "$STAGE/prop_areas/.oneos_domain" &&
+           $BB mount --bind "$STAGE/prop_areas" "$ROOTFS/dev/__properties__" &&
+           $BB mount --make-private "$ROOTFS/dev/__properties__" 2>/dev/null; then
+            # The host's property-service socket, saved under a side name
+            # for the broker's ctl.* forwarding (guest_start binds the
+            # broker's own socket over property_service in the namespace).
+            : > "$ROOTFS/dev/socket/.oneos_host_property_service" 2>/dev/null || true
+            mount --bind /dev/socket/property_service "$ROOTFS/dev/socket/.oneos_host_property_service" 2>/dev/null || true
+            : > "$STAGE/prop_domain.active"
+            echo "Property domain: private property areas bound (guest_props seeds them; ONEOS_PROP_DOMAIN=0 keeps the shared area)"
+        else
+            echo "WARNING: property domain setup failed; guest props use the shared area as before"
+            $BB umount -l "$STAGE/prop_areas" 2>/dev/null || true
+        fi
+    else
+        rm -f "$_pd_probe"
+    fi
+fi
+
+# OneOS: the guest's own binder domain (docs/guest-binder-domain.md, rewrite
+# 2), opt-in ONEOS_BINDER_DOMAIN=1: a second binder device in the host's
+# binderfs (BINDER_CTL_ADD via guest_root --binderfs-add; created once and
+# reused) bound over the guest's /dev/binder and /dev/binderfs/binder in
+# this namespace only. /dev/hwbinder and /dev/vndbinder stay the host's, so
+# vendor HALs remain reachable; guest_start starts the guest's own
+# servicemanager on the private device. Default off: the freeze-based
+# return it enables is not wired yet, and a guest servicemanager changes
+# which services guest processes discover (see the doc's next steps).
+if [ "${ONEOS_BINDER_DOMAIN:-0}" = 1 ] && [ -d /dev/binderfs ] && [ -x "$STAGE/guest_root" ]; then
+    if [ ! -e /dev/binderfs/binder2 ]; then
+        "$STAGE/guest_root" --binderfs-add /dev/binderfs binder2 >/dev/null 2>&1 || true
+    fi
+    if [ -e /dev/binderfs/binder2 ]; then
+        chmod 666 /dev/binderfs/binder2 2>/dev/null || true
+        if $BB mount --bind /dev/binderfs/binder2 "$ROOTFS/dev/binder" &&
+           $BB mount --bind /dev/binderfs/binder2 "$ROOTFS/dev/binderfs/binder" &&
+           $BB mount --make-private "$ROOTFS/dev/binder" 2>/dev/null; then
+            : > "$ROOTFS/dev/.oneos_binder_domain"
+            echo "Binder domain: guest /dev/binder is the private binder2 device (hwbinder/vndbinder stay shared)"
+        else
+            echo "WARNING: binder domain binds failed; guest shares the host binder as before"
+        fi
+    else
+        echo "WARNING: no private binder device (binderfs_add unavailable); guest shares the host binder as before"
+    fi
+fi
+
 # OneOS: each bind is made rslave right after it is created, like /dev and /sys
 # above. These are peers of the host's shared /mnt, /linkerconfig, /vendor, ...
 # mounts; the final --make-rprivate "$ROOTFS" is reached only on the success
@@ -2247,7 +2316,7 @@ if [ -f "$STAGE/nothing_product_media.tar" ] && [ "${ONEOS_GUEST_NT_RINGTONES:-1
     if mount | grep -q " $(readlink -f "$GUEST_PRODUCT/media") type overlay"; then
         echo "Nothing sounds: overlay on product/media already there"
     else
-        mkdir -p "$NPM" && { mount | grep -q " $NPM " || $BB mount -t tmpfs -o size=16m,mode=755 tmpfs "$NPM"; } &&
+        mkdir -p "$NPM" && { mount | grep -q " $NPM " || $BB mount -t tmpfs -o size=128m,mode=755 tmpfs "$NPM"; } &&
             $BB mount --make-private "$NPM" 2>/dev/null
         rm -rf "$NPM/up" && mkdir -p "$NPM/up" &&
             $BB tar -xf "$STAGE/nothing_product_media.tar" -C "$NPM/up" &&
@@ -10737,6 +10806,13 @@ if ! mount | grep -q "$ROOTFS/system/xbin "; then
         [ -x "$ROOTFS/system/xbin/su" ] || exit 3
     else
         [ -f "$SU_SRC" ] && cp "$SU_SRC" "$ROOTFS/system/xbin/su" && chmod 755 "$ROOTFS/system/xbin/su"
+    fi
+    # The property broker binary, when the private property domain is bound
+    # (section 4): guest_start.sh starts guest_root in this mode, under its
+    # own name so the su dispatch is never in the way.
+    if [ -f "$STAGE/prop_domain.active" ] && [ -f "$STAGE/guest_root" ]; then
+        cp "$STAGE/guest_root" "$ROOTFS/system/xbin/oneos_prop_broker" &&
+            chmod 755 "$ROOTFS/system/xbin/oneos_prop_broker" || true
     fi
 fi
 

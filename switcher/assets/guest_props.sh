@@ -75,6 +75,44 @@ set_aside() {
 # session drops the copy with it. ONEOS_PROPS_SESSION_STORE=0 keeps the old way.
 STORE_MARK="$STAGE/property_session.active"
 PD=/data/property
+# Private property domain (rewrite 2 of docs/performance-rewrites.md):
+# guest_prepare.sh bound a tmpfs copy of the host's property areas over the
+# guest's /dev/__properties__ and left prop_domain.active in the stage; the
+# guest's property service is then property_broker (guest_start.sh), and
+# this script seeds the private areas (--prop-seed) instead of writing the
+# shared host area: nothing to blank/delete/restore on return, and One UI's
+# areas keep their slots. The marker is a stage file, not inside the tmpfs:
+# the return unmounts the stage before `remove` runs. ONEOS_PROP_DOMAIN=0
+# (prepare then leaves no marker) keeps the shared-area way below.
+PROP_DOMAIN=0
+PROP_AREAS="$STAGE/prop_areas"
+PROP_SEED_QUEUE="$STAGE/guest_props.seed"
+[ "${ONEOS_PROP_DOMAIN:-1}" = 1 ] && [ -f "$STAGE/prop_domain.active" ] && PROP_DOMAIN=1
+if [ "$PROP_DOMAIN" = 1 ]; then
+    # Many add sites call "$RP" -n directly. Point $RP at a wrapper that
+    # queues those writes exactly like rp_set_mem (and passes everything
+    # else to the real resetprop), so no site can write the shared area
+    # behind the domain's back. PROP_DOMAIN_LIVE=0 (the batch fallback
+    # below) makes the wrapper transparent again.
+    RP_REAL=$RP
+    PROP_DOMAIN_LIVE=1
+    export PROP_DOMAIN_LIVE PROP_SEED_QUEUE RP_REAL
+    RP="$STAGE/.prop_domain_rp.sh"
+    cat > "$RP" <<'RPWRAP'
+#!/system/bin/sh
+[ "${PROP_DOMAIN_LIVE:-0}" = 1 ] || exec "$RP_REAL" "$@"
+if [ "$1" = "-n" ] && [ $# -eq 3 ]; then
+    case "$2" in
+        -*) exec "$RP_REAL" "$@" ;;
+        ctl.*) exit 1 ;;
+    esac
+    printf '%s=%s\n' "$2" "$3" >> "$PROP_SEED_QUEUE" && exit 0
+    exit 1
+fi
+exec "$RP_REAL" "$@"
+RPWRAP
+    chmod 755 "$RP" 2>/dev/null || { PROP_DOMAIN=0; RP=$RP_REAL; }
+fi
 pd_mounted() { awk -v d="$PD" '$5 == d' /proc/self/mountinfo | grep -q .; }
 store_off() {
     pd_mounted || return 0
@@ -110,6 +148,14 @@ ps_set() {
     return 1
 }
 rp_set_mem() {
+    if [ "$PROP_DOMAIN" = 1 ]; then
+        # Queue for the one --prop-seed at the batch below (session
+        # overrides win over build.prop defaults: seeded after them).
+        # ctl.* is the broker's to forward at runtime, never seeded.
+        case "$1" in ctl.*) return 1 ;; esac
+        printf '%s=%s\n' "$1" "$2" >> "$PROP_SEED_QUEUE"
+        return 0
+    fi
     _rk="$1"; _rv="$2"
     if "$RP" -n "$_rk" "$_rv" 2>/dev/null && [ "$(getprop "$_rk")" = "$_rv" ]; then
         return 0
@@ -195,6 +241,7 @@ add)
     # values back first, so they are what gets saved again. Only lists from
     # this boot (see drop_stale_memory_lists).
     drop_stale_memory_lists
+    [ "$PROP_DOMAIN" = 1 ] && : > "$PROP_SEED_QUEUE"
     if [ -f "$OVR" ]; then
         while IFS= read -r line; do rp_set_mem "${line%%=*}" "${line#*=}"; done < "$OVR"
         rm -f "$OVR"
@@ -2223,6 +2270,30 @@ ro.miui.backdrop_sampling_enabled=true"
         fi
     fi
     echo "guest_props add: batch $(date +%T)"
+    if [ "$PROP_DOMAIN" = 1 ]; then
+        # Private domain: seed build.prop defaults ($NEW) then the queued
+        # session overrides into the private areas in one run. On any
+        # failure fall through to the shared-area batch (PROP_DOMAIN off
+        # from here, so the legacy verify/retry below applies $NEW).
+        cat "$PROP_SEED_QUEUE" >> "$NEW" 2>/dev/null
+        _pd_ctx=""
+        for _pd_f in "$ROOTFS/system/etc/selinux/plat_property_contexts" "$ROOTFS/vendor/etc/selinux/vendor_property_contexts" "$ROOTFS/product/etc/selinux/product_property_contexts" "$ROOTFS/system_ext/etc/selinux/system_ext_property_contexts"; do
+            [ -f "$_pd_f" ] && _pd_ctx="$_pd_ctx $_pd_f"
+        done
+        # shellcheck disable=SC2086
+        if "$STAGE/guest_root" --prop-seed "$PROP_AREAS" "$NEW" $_pd_ctx; then
+            cut -d= -f1 "$NEW" | sort -u > "$ADDED"
+            rm -f "$PROP_SEED_QUEUE"
+            echo "guest_props add: private property domain seeded ($(wc -l < "$ADDED") props)"
+            echo "guest_props add: batch done $(date +%T)"
+            # Skip the shared-area batch below: jump over it by flagging the
+            # legacy block off (it re-checks PROP_DOMAIN itself).
+        else
+            echo "guest_props add: WARNING: seeding the private areas failed; applying to the shared area instead"
+            PROP_DOMAIN=0; PROP_DOMAIN_LIVE=0
+        fi
+    fi
+    if [ "$PROP_DOMAIN" = 0 ]; then
     # Apply the whole file in one resetprop call, exactly as before (no extra
     # marker property: a new name has to be allocated in default_prop, and a
     # miss on that one slot made the previous probe-based check declare a
@@ -2271,6 +2342,7 @@ ro.miui.backdrop_sampling_enabled=true"
     rm -f "$VERIFY_NOW" "$VERIFY_KEYS" "$VERIFY_MISS"
     echo "guest_props add: batch done $(date +%T)"
     echo "guest_props: added $(wc -l < "$ADDED") props from the guest's build.prop files"
+    fi
     # Props whose absence breaks a ColorOS system app outright (not just a
     # feature). ro.build.version.oplus.api: BlurService's CaptureLayerUtils
     # takes the screen-capture API from it (>= 40 ScreenCaptureInternal, below
@@ -2810,12 +2882,34 @@ ro.miui.backdrop_sampling_enabled=true"
             echo "guest_props: $key=false for the session (the guest never drives One UI's composd)"
         fi
     fi
+    if [ "$PROP_DOMAIN" = 1 ] && [ -s "$PROP_SEED_QUEUE" ]; then
+        # Props set after the batch (queued by rp_set_mem and the $RP
+        # wrapper): seed them too, or the guest never sees them.
+        _pd_ctx=""
+        for _pd_f in "$ROOTFS/system/etc/selinux/plat_property_contexts" "$ROOTFS/vendor/etc/selinux/vendor_property_contexts" "$ROOTFS/product/etc/selinux/product_property_contexts" "$ROOTFS/system_ext/etc/selinux/system_ext_property_contexts"; do
+            [ -f "$_pd_f" ] && _pd_ctx="$_pd_ctx $_pd_f"
+        done
+        # shellcheck disable=SC2086
+        "$STAGE/guest_root" --prop-seed "$PROP_AREAS" "$PROP_SEED_QUEUE" $_pd_ctx ||
+            echo "guest_props: WARNING: seeding the late session props failed"
+        cut -d= -f1 "$PROP_SEED_QUEUE" | sort -u >> "$ADDED" 2>/dev/null
+        rm -f "$PROP_SEED_QUEUE"
+    fi
     ;;
 remove)
     # Host values add overrode for the session (blur, sound names, audio HAL
     # extension, isolated compilation).
     # The guest's FRP node (add): its loop is detached with the stage's others by return_to_oneui.sh.
     rm -f /dev/block/oneos_frp 2>/dev/null
+    if [ "$PROP_DOMAIN" = 1 ]; then
+        # Private domain: add never wrote the shared area (queued+seeded
+        # instead), so there is nothing to blank or restore. The persist
+        # snapshot restore is skipped for the same reason (restore-persist
+        # guards itself too, for the recover path).
+        rm -f "$OVR" "$ADDED" "$PROP_SEED_QUEUE" "$STAGE/guest_props.boot" "$STAGE/prop_domain.active"
+        echo "guest_props: private property domain: the host's props were never touched, nothing to restore"
+        exit 0
+    fi
     if [ -f "$OVR" ]; then
         while IFS= read -r line; do
             rp_set_mem "${line%%=*}" "${line#*=}" && echo "guest_props: restored host ${line%%=*}=${line#*=}"
@@ -2955,6 +3049,13 @@ store-on)
     # nearly full": Galaxy A56 e0f70626, S24 Ultra 425a0ee1).
     # ONEOS_PROPS_SESSION_STORE=0 keeps One UI's store in use (the old way).
     [ "${ONEOS_PROPS_SESSION_STORE:-1}" = 1 ] || { echo "guest_props: session property store off (ONEOS_PROPS_SESSION_STORE=$ONEOS_PROPS_SESSION_STORE)"; exit 0; }
+    if [ "$PROP_DOMAIN" = 1 ]; then
+        # Private domain: guest persist.* writes go to the broker's areas
+        # and the guest's own stage /data/property, never to One UI's
+        # store through the shared property service. No copy needed.
+        echo "guest_props: private property domain: session property store not used"
+        exit 0
+    fi
     snapshot_trusted || { echo "guest_props: no persist snapshot of this session, session property store not used"; exit 0; }
     [ -d "$PD" ] && [ ! -L "$PD" ] || { echo "guest_props: $PD is not a plain folder, session property store not used"; exit 0; }
     pd_mounted && { echo "guest_props: $PD is already a mount point, session property store not used"; exit 0; }
@@ -2986,6 +3087,10 @@ store-on)
     rm -rf "$T"
     ;;
 restore-persist)
+    if [ "$PROP_DOMAIN" = 1 ]; then
+        echo "guest_props: private property domain: One UI's persist props were never changed, nothing to restore"
+        exit 0
+    fi
     SNAP="$SNAP_FILE"
     # One UI's own store back first (store-on): the guest's persist settings were
     # never written to it. Fail closed: the callers fail safe (reboot), which

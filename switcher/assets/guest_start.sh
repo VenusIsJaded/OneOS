@@ -163,6 +163,54 @@ echo "[Pivoted Root] Rootfs successfully activated as /"
 mkdir -p /data/local/tmp 2>/dev/null
 export TMPDIR=/data/local/tmp
 
+# OneOS: the private property domain's broker (rewrite 2), when
+# guest_prepare.sh bound the private areas (marker inside them). Started
+# before anything sets a property: its socket is bind-mounted over
+# /dev/socket/property_service in this namespace only (the staging socket
+# path avoids unlinking the host init's socket name in the shared /dev
+# tmpfs), ctl.* forwards to the saved host socket, and every guest write
+# lands in the private areas guest_props.sh seeded. If it does not come
+# up, the host socket stays bound and the guest uses the shared area, as
+# before (props then behave exactly like a legacy session).
+if [ -e /dev/__properties__/.oneos_domain ] && [ -x /system/xbin/oneos_prop_broker ]; then
+    _prop_ctx=""
+    for _prop_f in /system/etc/selinux/plat_property_contexts /vendor/etc/selinux/vendor_property_contexts /product/etc/selinux/product_property_contexts /system_ext/etc/selinux/system_ext_property_contexts; do
+        [ -f "$_prop_f" ] && _prop_ctx="$_prop_ctx $_prop_f"
+    done
+    rm -f /dev/socket/.oneos_prop_broker.sock
+    # shellcheck disable=SC2086
+    if [ -x /system/bin/setsid ]; then
+        setsid /system/xbin/oneos_prop_broker --prop-broker /dev/socket/.oneos_prop_broker.sock /dev/__properties__ /dev/socket/.oneos_host_property_service $_prop_ctx \
+            </dev/null >>/data/oneos_prop_broker.log 2>&1 &
+    else
+        /system/xbin/oneos_prop_broker --prop-broker /dev/socket/.oneos_prop_broker.sock /dev/__properties__ /dev/socket/.oneos_host_property_service $_prop_ctx \
+            </dev/null >>/data/oneos_prop_broker.log 2>&1 &
+    fi
+    _prop_i=0
+    while [ "$_prop_i" -lt 20 ] && [ ! -S /dev/socket/.oneos_prop_broker.sock ]; do
+        _prop_i=$((_prop_i + 1)); sleep 0.1
+    done
+    if [ -S /dev/socket/.oneos_prop_broker.sock ] &&
+       $BB mount --bind /dev/socket/.oneos_prop_broker.sock /dev/socket/property_service 2>/dev/null; then
+        echo "[Pivoted Root] Property broker: private property domain live (log /data/oneos_prop_broker.log)"
+    else
+        echo "[Pivoted Root] WARNING: property broker did not come up; the guest uses the shared property area (log /data/oneos_prop_broker.log)"
+    fi
+fi
+
+# OneOS: the guest's own servicemanager on the private binder device
+# (rewrite 2, ONEOS_BINDER_DOMAIN=1, bound by guest_prepare.sh): the guest
+# framework registers its services in its own domain instead of One UI's.
+if [ -e /dev/.oneos_binder_domain ] && [ -x /system/bin/servicemanager ]; then
+    if [ -x /system/bin/setsid ]; then
+        setsid /system/bin/servicemanager </dev/null >>/data/servicemanager.log 2>&1 &
+    else
+        /system/bin/servicemanager </dev/null >>/data/servicemanager.log 2>&1 &
+    fi
+    sleep 0.3
+    echo "[Pivoted Root] servicemanager: the guest's own, on the private binder device (log /data/servicemanager.log)"
+fi
+
 # Class paths. This shell inherits the HOST's BOOTCLASSPATH and
 # SYSTEMSERVERCLASSPATH (One UI's, with Samsung jars such as knoxanalyticssdk
 # and semwifi-service). init normally runs derive_classpath and load_exports

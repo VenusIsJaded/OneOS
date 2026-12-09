@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""Private property domain wiring (rewrite 2): prepare binds the seeded
+areas, guest_props queues+seeds instead of writing the shared area, and
+guest_start serves the broker socket bind-mounted in-namespace."""
+from pathlib import Path
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+PREPARE = (ROOT / 'switcher/assets/guest_prepare.sh').read_text()
+PROPS = (ROOT / 'switcher/assets/guest_props.sh').read_text()
+START = (ROOT / 'switcher/assets/guest_start.sh').read_text()
+
+
+class PropDomainWiring(unittest.TestCase):
+    def test_prepare_binds_private_areas_and_saved_host_socket(self):
+        self.assertIn('mount -t tmpfs -o size=128m,mode=755', PREPARE)
+        self.assertIn('cp -a /dev/__properties__/. "$STAGE/prop_areas/"', PREPARE)
+        self.assertIn('mount --bind "$STAGE/prop_areas" "$ROOTFS/dev/__properties__"', PREPARE)
+        self.assertIn('mount --bind /dev/socket/property_service "$ROOTFS/dev/socket/.oneos_host_property_service"', PREPARE)
+        self.assertIn(': > "$STAGE/prop_domain.active"', PREPARE)
+        self.assertIn('ONEOS_PROP_DOMAIN:-1', PREPARE)
+        # The guest-side broker binary is staged next to su.
+        self.assertIn('oneos_prop_broker', PREPARE)
+
+    def test_props_queues_and_seeds_in_domain_mode(self):
+        self.assertIn('PROP_SEED_QUEUE="$STAGE/guest_props.seed"', PROPS)
+        self.assertIn('printf \'%s=%s\\n\' "$1" "$2" >> "$PROP_SEED_QUEUE"', PROPS)
+        self.assertIn('"$STAGE/guest_root" --prop-seed "$PROP_AREAS" "$NEW"', PROPS)
+        self.assertIn('.prop_domain_rp.sh', PROPS)
+        self.assertIn('PROP_DOMAIN_LIVE=1', PROPS)
+
+    def test_props_domain_guards_skip_shared_area_work(self):
+        self.assertIn('private property domain: the host\'s props were never touched, nothing to restore', PROPS)
+        self.assertIn('private property domain: session property store not used', PROPS)
+        self.assertIn('private property domain: One UI\'s persist props were never changed, nothing to restore', PROPS)
+
+    def test_start_binds_broker_socket_in_namespace_only(self):
+        self.assertIn('--prop-broker /dev/socket/.oneos_prop_broker.sock /dev/__properties__', START)
+        self.assertIn('/dev/socket/.oneos_host_property_service', START)
+        self.assertIn('mount --bind /dev/socket/.oneos_prop_broker.sock /dev/socket/property_service', START)
+        # The bind comes from busybox mount (toybox tries a loop device for sockets).
+        self.assertIn('$BB mount --bind /dev/socket/.oneos_prop_broker.sock', START)
+
+    def test_binder_domain_wiring_is_opt_in(self):
+        self.assertIn('ONEOS_BINDER_DOMAIN:-0', PREPARE)
+        self.assertIn('--binderfs-add /dev/binderfs binder2', PREPARE)
+        self.assertIn('.oneos_binder_domain', PREPARE)
+        self.assertIn('.oneos_binder_domain', START)
+        self.assertIn('/system/bin/servicemanager', START)
+
+
+if __name__ == '__main__':
+    unittest.main()
