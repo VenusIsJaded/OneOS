@@ -177,6 +177,16 @@ if [ -e /dev/__properties__/.oneos_domain ] && [ -x /system/xbin/oneos_prop_brok
     for _prop_f in /system/etc/selinux/plat_property_contexts /vendor/etc/selinux/vendor_property_contexts /product/etc/selinux/product_property_contexts /system_ext/etc/selinux/system_ext_property_contexts; do
         [ -f "$_prop_f" ] && _prop_ctx="$_prop_ctx $_prop_f"
     done
+    # The host property-service socket under its side name, bound in THIS
+    # namespace: prepare's bind (guest_prepare.sh) lives in its own mount
+    # namespace and never reaches here (only its placeholder file does,
+    # through the shared /dev tmpfs; connecting to that regular file gets
+    # ECONNREFUSED, which silently dropped every ctl.* forward below:
+    # host netd then never restarted, so the guest's ConnectivityService
+    # died on the already-claimed dnsresolver). Best effort: without it
+    # the broker serves the areas only, as before.
+    : > /dev/socket/.oneos_host_property_service 2>/dev/null || true
+    $BB mount --bind /dev/socket/property_service /dev/socket/.oneos_host_property_service 2>/dev/null || true
     rm -f /dev/socket/.oneos_prop_broker.sock
     # shellcheck disable=SC2086
     if [ -x /system/bin/setsid ]; then
