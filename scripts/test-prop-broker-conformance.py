@@ -158,10 +158,14 @@ class BrokerConformance(unittest.TestCase):
         r = cls.seeded([f"{AVX}=true", "persist.test.seed=seeded", "persist.test.value=hello"])
         assert r.returncode == 0, r.stderr
         cls.broker_err = open(cls.base / "broker.err", "wb")
+        # guest_root splices --prop-broker; the standalone binary doesn't.
+        broker_argv = [str(GUEST_ROOT)]
+        if GUEST_ROOT.name == "guest_root":
+            broker_argv.append("--prop-broker")
+        broker_argv += ["/dev/socket/property_service",
+                        str(cls.areas), "/dev/socket/propconf-fakehost", str(cls.ctx)]
         cls.broker = subprocess.Popen(
-            [str(GUEST_ROOT), "/dev/socket/property_service",
-             str(cls.areas), "/dev/socket/propconf-fakehost", str(cls.ctx)],
-            stdout=subprocess.DEVNULL, stderr=cls.broker_err)
+            broker_argv, stdout=subprocess.DEVNULL, stderr=cls.broker_err)
         # Readiness probe = one real (harmless) persist write: a bare
         # connect/close pins the single-threaded serve loop on the
         # connection (unknown command, then a long read wait).
