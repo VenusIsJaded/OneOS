@@ -260,6 +260,34 @@ class BrokerConformance(unittest.TestCase):
         # Forwarded, never stored.
         self.assertEqual(self.getprop("ctl.test.service"), "")
 
+    def test_legacy_setprop_frame(self):
+        # Legacy PROP_MSG_SETPROP (fixed 32B name + 92B value): forwarded
+        # for ctl.*, stored otherwise, and the connection closes (the
+        # client waits for POLLHUP, not a reply).
+        def legacy(name, value):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(10)
+            s.connect("/dev/socket/property_service")
+            frame = struct.pack("<I", 1) + name.encode().ljust(32, b"\0")[:32] + value.encode().ljust(92, b"\0")[:92]
+            s.sendall(frame)
+            got = b""
+            while True:
+                chunk = s.recv(1024)
+                if not chunk:
+                    break
+                got += chunk
+            s.close()
+            return got
+
+        self.assertEqual(legacy("ctl.test.legacy", "abc"), b"")
+        deadline = time.time() + 5
+        while time.time() < deadline and not self.fake.seen("ctl.test.legacy"):
+            time.sleep(0.05)
+        seen = self.fake.seen("ctl.test.legacy")
+        self.assertTrue(seen and all(v == "abc" for v in seen), seen)
+        self.assertEqual(legacy("persist.test.legacy", "lv"), b"")
+        self.assertEqual(self.getprop("persist.test.legacy"), "lv")
+
     def test_long_ro_new_prop_allowed(self):
         longv = "x" * 200
         r = self.setprop("ro.test.long", longv)

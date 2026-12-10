@@ -749,7 +749,11 @@ static void pb_serve_conn(struct pb_broker *b, int fd) {
             memcpy(lname, raw + 4, 32); lname[32] = '\0';
             memcpy(lvalue, raw + 36, 92); lvalue[92] = '\0';
             size_t ln = strlen(lname);
-            if (ln && pb_valid_name(lname, ln) && !memchr(lvalue, '\0', 92)) {
+            size_t lv = strlen(lvalue);
+            /* Value must be NUL-terminated within its slot with no
+             * embedded NUL before the terminator (the padding itself
+             * is NULs, so test only up to the first terminator). */
+            if (ln && pb_valid_name(lname, ln) && lv < 92 && !memchr(lvalue, '\0', lv)) {
                 /* Verbatim forward for ctl.* needs the SETPROP2 framing
                  * the broker uses internally; synthesize it. */
                 unsigned char fwd[8 + PB_MAX_NAME + 4 + PB_MAX_VALUE];
@@ -761,8 +765,10 @@ static void pb_serve_conn(struct pb_broker *b, int fd) {
                 memcpy(fwd + 12 + ln, lvalue, fl);
                 (void)pb_handle_write(b, lname, lvalue, (uint32_t)fl, fwd, 12 + ln + fl);
             }
-            handled++;
-            continue;
+            /* Legacy clients wait for POLLHUP (server closes after the
+             * write), capped at 250 ms: close now, as init does, instead
+             * of holding the connection in the reuse loop. */
+            return;
         }
         if (cmd != PB_PROP_MSG_SETPROP2) {
             /* init parity: reply PROP_ERROR_INVALID_CMD (2) and keep the
