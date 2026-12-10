@@ -77,6 +77,7 @@
 #define FUTEX_WAKE 1
 #endif
 
+#define PB_PROP_MSG_SETPROP 1u /* legacy: fixed 32B name + 92B value, no reply */
 #define PB_PROP_MSG_SETPROP2 0x00020001u
 #define PB_PROP_VALUE_MAX 92u
 #define PB_PA_SIZE (128u * 1024u)
@@ -179,6 +180,28 @@ static int pb_write_all(int fd, const void *buf, size_t n) {
 static int pb_read_full(int fd, void *buf, size_t n) {
     char *p = (char *)buf;
     while (n > 0) {
+        ssize_t r = read(fd, p, n);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) return -1;
+        p += r;
+        n -= (size_t)r;
+    }
+    return 0;
+}
+/* pb_read_full with an overall poll deadline: the forward path must not
+ * wedge the single-threaded serve loop (and with it every guest
+ * property read/write) if the host property service stops answering. */
+static int pb_read_full_timed(int fd, void *buf, size_t n, int timeout_ms) {
+    char *p = (char *)buf;
+    while (n > 0) {
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int pr;
+        do { pr = poll(&pfd, 1, timeout_ms); } while (pr < 0 && errno == EINTR);
+        if (pr <= 0) return -1;
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
         ssize_t r = read(fd, p, n);
         if (r < 0) {
             if (errno == EINTR) continue;
@@ -668,7 +691,7 @@ static uint32_t pb_handle_write(struct pb_broker *b, const char *name, const cha
             return 1;
         }
         uint32_t reply = 1;
-        if (pb_read_full(b->forward_fd, &reply, sizeof(reply)) != 0) {
+        if (pb_read_full_timed(b->forward_fd, &reply, sizeof(reply), 5000) != 0) {
             close(b->forward_fd);
             b->forward_fd = -1;
             return 1;
@@ -676,11 +699,14 @@ static uint32_t pb_handle_write(struct pb_broker *b, const char *name, const cha
         return reply;
     }
     int ro = pb_is_ro(name);
+    /* Validate before touching any area: a refused update must leave the
+     * existing value intact (init parity; a failed >=92-byte update used
+     * to erase the short value it could not replace). */
+    if (!ro && valuelen >= PB_PROP_VALUE_MAX) return 1;
     struct pb_area *area = NULL;
     struct pb_prop_info *pi = pb_find_existing(b, name, &area);
     if (pi) {
         if (ro) return 1; /* write-once, init parity */
-        if (valuelen >= PB_PROP_VALUE_MAX) return 1;
         return pb_update(b, area, pi, value, valuelen) == 0 ? 0 : 1;
     }
     if (valuelen >= PB_PROP_VALUE_MAX && !ro) return 1;
@@ -714,9 +740,37 @@ static void pb_serve_conn(struct pb_broker *b, int fd) {
         if (pb_read_full(fd, raw, 4) != 0) return;
         uint32_t cmd, nl, vl;
         memcpy(&cmd, raw, 4);
+        if (cmd == PB_PROP_MSG_SETPROP) {
+            /* Legacy fixed-size frame (toybox setprop): 32-byte name and
+             * 92-byte value slots, NUL-padded, and NO reply (init parity:
+             * the client does not read one). */
+            if (pb_read_full(fd, raw + 4, 32 + 92) != 0) return;
+            char lname[33], lvalue[93];
+            memcpy(lname, raw + 4, 32); lname[32] = '\0';
+            memcpy(lvalue, raw + 36, 92); lvalue[92] = '\0';
+            size_t ln = strlen(lname);
+            if (ln && pb_valid_name(lname, ln) && !memchr(lvalue, '\0', 92)) {
+                /* Verbatim forward for ctl.* needs the SETPROP2 framing
+                 * the broker uses internally; synthesize it. */
+                unsigned char fwd[8 + PB_MAX_NAME + 4 + PB_MAX_VALUE];
+                size_t fl = strlen(lvalue);
+                memcpy(fwd, &cmd, 0); /* placeholder overwritten below */
+                uint32_t c2 = PB_PROP_MSG_SETPROP2, n2 = (uint32_t)ln, v2 = (uint32_t)fl;
+                memcpy(fwd, &c2, 4); memcpy(fwd + 4, &n2, 4);
+                memcpy(fwd + 8, lname, ln); memcpy(fwd + 8 + ln, &v2, 4);
+                memcpy(fwd + 12 + ln, lvalue, fl);
+                (void)pb_handle_write(b, lname, lvalue, (uint32_t)fl, fwd, 12 + ln + fl);
+            }
+            handled++;
+            continue;
+        }
         if (cmd != PB_PROP_MSG_SETPROP2) {
-            fprintf(stderr, "property_broker: unknown command %u\n", cmd);
-            return;
+            /* init parity: reply PROP_ERROR_INVALID_CMD (2) and keep the
+             * connection/loop alive instead of dropping the client. */
+            uint32_t err = 2;
+            if (pb_write_all(fd, &err, 4) != 0) return;
+            handled++;
+            continue;
         }
         if (pb_read_full(fd, raw + 4, 4) != 0) return;
         memcpy(&nl, raw + 4, 4);
