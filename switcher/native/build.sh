@@ -13,6 +13,15 @@
 # ONEOS_CC overrides the compiler entirely (ONEOS_STRIP/ONEOS_CXX likewise);
 # note the override must be able to static-link for guest_root (Termux's
 # aarch64-linux-android-clang cannot, so it can only build the dynamic helpers).
+# On an ARM64 host (no linux-x86_64 NDK toolchain can run there) the two
+# static binaries build directly with zig's musl target instead, no bionic
+# link needed and no linker required at runtime:
+#   zig cc -target aarch64-linux-musl -static -Os -flto -pthread \
+#       -Wl,-z,max-page-size=16384 -o ../assets/guest_root guest_root.c
+#   zig cc -target aarch64-linux-musl -static -Os -flto \
+#       -Wl,-z,max-page-size=16384 -o ../assets/oneos_essential_key \
+#       oneos_essential_key.c
+# (then llvm-strip --strip-all; dynamic helpers stay NDK-built)
 set -eu
 DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$DIR/../.." && pwd)"

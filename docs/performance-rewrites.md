@@ -455,6 +455,16 @@ Done and device/test verified where noted:
     single-quoted body cannot contain a bare quote), indented local
     definitions count, and generation-time `\$` escapes are undone one
     level before parsing. Suite green; simulated pre-fix keeper flags.
+17. Static `guest_root` + `oneos_essential_key` rebuilt natively on this
+    ARM64 host with `zig cc -target aarch64-linux-musl -static` (the
+    pinned NDK toolchain is linux-x86_64 only and cannot run here):
+    both are true static EXECs needing no linker in odd contexts,
+    110 KB / 35 KB after `-Os -flto` + strip (was 57 KB dynamic PIE /
+    873 KB bionic-static). Broker conformance passes 8/8 against the
+    exact staged `guest_root` (splice, seed, ctl forward); dynamic
+    helpers unchanged (NDK-built, already committed). Commands are in
+    `switcher/native/build.sh`; the release-time NDK rebuild of item 9
+    is no longer required for these two.
 
 Pre-existing test failures on this machine, verified identical on a
 clean tree: `test-coloros-vrr-auto-config` (4F),
