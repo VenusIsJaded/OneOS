@@ -2269,6 +2269,33 @@ ro.miui.backdrop_sampling_enabled=true"
             echo "guest_props: dropped $key for the session (no physical Snap Key on Samsung)"
         fi
     fi
+    # First-boot 100 s cppreopt wait: on first boot PMS polls sys.cppreopt
+    # for up to 100 s when ro.cp_system_other_odex==1 (DexOptHelper
+    # requestCopyPreoptedFiles), expecting guest init to run cppreopts.sh
+    # from a mounted system_other partition and set sys.cppreopt=finished.
+    # Here the value is the host's (copied areas in domain mode, the shared
+    # area otherwise; the guest image does not define it), there is no
+    # guest init and no system_other mount, and the preopted oat files ship
+    # in the primary partitions where ART uses them directly. Seed/override
+    # 0 so PMS skips the poll. ONEOS_GUEST_CPPREOPT=0 leaves it.
+    if [ "${ONEOS_GUEST_CPPREOPT:-1}" = 1 ]; then
+        sed -i '/^ro\.cp_system_other_odex=/d' "$NEW"
+        if [ "$PROP_DOMAIN" = 1 ]; then
+            rp_set_mem ro.cp_system_other_odex 0 &&
+                echo "guest_props: ro.cp_system_other_odex=0 seeded for the session (the host's copied 1 made first-boot PMS poll sys.cppreopt for 100 s with no cppreopts to answer)"
+        else
+            hv=$(getprop ro.cp_system_other_odex)
+            case "$hv" in
+                ''|0) ;;
+                *) if rp_set_mem ro.cp_system_other_odex 0; then
+                       echo "ro.cp_system_other_odex=$hv" >> "$OVR"
+                       echo "guest_props: ro.cp_system_other_odex=$hv overridden to 0 for the session (first-boot PMS would poll sys.cppreopt for 100 s)"
+                   else
+                       echo "guest_props: WARNING: ro.cp_system_other_odex stays '$hv' (first boot will poll sys.cppreopt for 100 s)"
+                   fi ;;
+            esac
+        fi
+    fi
     echo "guest_props add: batch $(date +%T)"
     if [ "$PROP_DOMAIN" = 1 ]; then
         # Private domain: seed build.prop defaults ($NEW) then the queued

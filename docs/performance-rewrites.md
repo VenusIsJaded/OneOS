@@ -410,6 +410,18 @@ Done and device/test verified where noted:
     this kernel. `dumpsys display` duplicate removed. `oneos_btaudio`
     notification-driven registration: code path exists upstream-side;
     not flipped here (needs per-phone verification).
+13. First-boot `cppreopt` wait removed: the guest saw the host's
+    `ro.cp_system_other_odex=1` (property-domain areas are a copy of the
+    host's; the guest image does not define it), so on a wiped-data boot
+    PMS polled `sys.cppreopt` for the full 100 s (`cppreopts took
+    100010 ms`) awaiting a guest init/`cppreopts.sh` that does not exist
+    in the container. `guest_props.sh add` now strips any image value
+    from the batch and forces 0 (seeded in domain mode, overridden with
+    the host value recorded in legacy mode; `ONEOS_GUEST_CPPREOPT=0`
+    leaves it). Preopted oat files ship in the primary partitions and
+    need no copy. Verified: prop-domain wiring test + broker conformance
+    seed/write-once test. Next wiped-data boot should lose the 100 s gap
+    (scan itself was 1.7 s; first-boot dexopt is separate, normal AOSP).
 
 Pre-existing test failures on this machine, verified identical on a
 clean tree: `test-coloros-vrr-auto-config` (4F),

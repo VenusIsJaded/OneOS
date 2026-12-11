@@ -34,6 +34,16 @@ class PropDomainWiring(unittest.TestCase):
         self.assertIn('private property domain: session property store not used', PROPS)
         self.assertIn('private property domain: One UI\'s persist props were never changed, nothing to restore', PROPS)
 
+    def test_cppreopt_first_boot_wait_disabled(self):
+        # ro.cp_system_other_odex must reach the guest as 0 in both modes:
+        # any image value is stripped from the batch, domain mode seeds 0
+        # (over the host's copied 1), legacy mode overrides and records
+        # One UI's value for the return.
+        self.assertIn('ONEOS_GUEST_CPPREOPT:-1', PROPS)
+        self.assertIn('rp_set_mem ro.cp_system_other_odex 0', PROPS)
+        self.assertIn(r"/^ro\.cp_system_other_odex=/d", PROPS)
+        self.assertIn('echo "ro.cp_system_other_odex=$hv" >> "$OVR"', PROPS)
+
     def test_start_binds_broker_socket_in_namespace_only(self):
         self.assertIn('--prop-broker /dev/socket/.oneos_prop_broker.sock /dev/__properties__', START)
         # ctl.* forwards reach the host socket through init's root: the

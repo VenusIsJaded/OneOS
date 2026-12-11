@@ -155,7 +155,8 @@ class BrokerConformance(unittest.TestCase):
         cls.fake.start()
         # Seed before the broker starts (the prepare-time path).
         seed = cls.base / "seed0.txt"
-        r = cls.seeded([f"{AVX}=true", "persist.test.seed=seeded", "persist.test.value=hello"])
+        r = cls.seeded([f"{AVX}=true", "persist.test.seed=seeded", "persist.test.value=hello",
+                        "ro.cp_system_other_odex=0"])
         assert r.returncode == 0, r.stderr
         cls.broker_err = open(cls.base / "broker.err", "wb")
         # guest_root splices --prop-broker; the standalone binary doesn't.
@@ -246,6 +247,15 @@ class BrokerConformance(unittest.TestCase):
         self.assertEqual(self.getprop(AVX), "false")
         # Restore for other tests' sake (order-independent-ish).
         self.seeded([f"{AVX}=true"])
+
+    def test_cppreopt_prop_seeded_zero_write_once(self):
+        # The areas copied at setup carry the host's ro.cp_system_other_odex=1
+        # (Samsung); the seed must read 0 in the guest areas (first-boot PMS
+        # then skips its 100 s sys.cppreopt poll) and stay write-once live.
+        self.assertEqual(self.getprop("ro.cp_system_other_odex"), "0")
+        r = self.setprop("ro.cp_system_other_odex", "1")
+        self.assertNotEqual(r.returncode, 0, "seeded ro.* must stay write-once for guest writes")
+        self.assertEqual(self.getprop("ro.cp_system_other_odex"), "0")
 
     def test_ctl_forwarded_verbatim_and_reply_relayed(self):
         r = self.setprop("ctl.test.service", "xyz")
