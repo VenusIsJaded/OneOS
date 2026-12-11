@@ -231,26 +231,6 @@ if [ -e /dev/__properties__/.oneos_domain ] && [ -x /system/xbin/oneos_prop_brok
     fi
 fi
 
-# OneOS: light guest su daemon (guest_root --daemon, client at
-# /system/xbin/su staged by guest_prepare.sh section 6) when
-# data/oneos_su/enabled exists on the stage: Termux/OpenCode root in the
-# guest without the full guest-runtime boot path (oneos_root/enabled).
-# Grants are re-asserted every boot (edit_grant rewrites idempotently);
-# revoke with su --oneos-revoke <package> as root, or delete the flag
-# file on the host stage to turn it off next boot.
-if [ -f /data/oneos_su/enabled ] && [ -x /system/xbin/su ]; then
-    mkdir -p /data/adb/oneos/run
-    /system/xbin/su --daemon </dev/null >>/data/oneos_su.log 2>&1 &
-    _su_i=0
-    while [ "$_su_i" -lt 20 ] && [ ! -S /data/adb/oneos/run/su.sock ]; do
-        _su_i=$((_su_i + 1)); sleep 0.1
-    done
-    for _suPKG in com.termux ai.opencode.mobilecode; do
-        /system/xbin/su --oneos-grant "$_suPKG" >/dev/null 2>&1 || true
-    done
-    echo "[Pivoted Root] guest su daemon: live (/data/oneos_su.log)"
-fi
-
 # OneOS: the guest's own servicemanager on the private binder device
 # (rewrite 2, ONEOS_BINDER_DOMAIN=1, bound by guest_prepare.sh): the guest
 # framework registers its services in its own domain instead of One UI's.

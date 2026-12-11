@@ -11072,11 +11072,9 @@ if ! mount | grep -q "$ROOTFS/system/xbin "; then
     fi
     # The guest's ksud copy (section 5d) when there is one: as su, its -M
     # (mount master) enters pid 1's namespace too, One UI's with the plain copy.
-    if [ -f "$STAGE/data/oneos_root/enabled" ] || [ -f "$STAGE/data/oneos_su/enabled" ]; then
+    if [ -f "$STAGE/data/oneos_root/enabled" ]; then
         # The isolated broker is the guest's su. A host provider can expose su
         # virtually through its kernel, leaving no regular host file to copy.
-        # (oneos_su/enabled is the light standalone su daemon path in
-        # guest_start.sh, without the full guest-runtime boot path above.)
         SU_SRC="$STAGE/guest_root"
     else
         SU_SRC="$STAGE/data/oneos_ksu/ksud.guest"

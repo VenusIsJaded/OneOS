@@ -523,17 +523,18 @@ Done and device/test verified where noted:
     Sim extended with stale-owner scenario (cap + stability asserted).
     Whole-file parse added to generated-scripts (an apostrophe in a
     keeper comment briefly broke the sh -c quoting; caught by parse).
-22. Termux + OpenCode pre-installed into the staged Lineage data and
-    light guest su: APKs placed in /data/app, host PM entries cloned
-    into guest packages.xml (certs parsed from the APK signing blocks,
-    verified against apksigner digests; backup
-    packages.xml.pre-inject.bak), packages.list appended, data dirs
-    chowned to the new appIds. Guest root without the full runtime
-    boot path: data/oneos_su/enabled makes prepare stage guest_root as
-    /system/xbin/su and guest_start launch its daemon + grant
-    com.termux/ai.opencode.mobilecode (upstream guest_root su client/
-    daemon, proven offline in test-guestsu-sim: root, grant, revoke).
-    Termux's own su wrapper already searches /system/xbin/su.
+22. Termux/OpenCode-in-guest experiment reverted (owner decision after
+    the 2026-12-11 overnight attempt): scheduled agent ticks and the
+    1-min monitor both stopped logging at ~01:01 — with the host
+    frozen/idle overnight nothing executed during any guest window,
+    and the cached-apps-freezer exemption showed transient freeze=1
+    samples, so live in-guest agent execution from the host session
+    is not reliable on this firmware. The light su-daemon wiring
+    (item from 88daa54) and the staged Termux/OpenCode pre-install
+    (PM injection + data copies) are removed/reverted; guest package
+    databases restored from pre-inject backups. The full upstream
+    guest-runtime path (oneos_root/enabled) remains for anyone who
+    enables it deliberately.
 
 Pre-existing test failures on this machine, verified identical on a
 clean tree: `test-coloros-vrr-auto-config` (4F),
