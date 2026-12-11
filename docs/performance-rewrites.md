@@ -422,6 +422,18 @@ Done and device/test verified where noted:
     need no copy. Verified: prop-domain wiring test + broker conformance
     seed/write-once test. Next wiped-data boot should lose the 100 s gap
     (scan itself was 1.7 s; first-boot dexopt is separate, normal AOSP).
+14. Screen-enable 30 s `BOOT TIMEOUT` on the same wiped boot: WMS polls
+    `init.svc.bootanim` every 50 ms before enabling the screen, but the
+    guest areas had copied the host's `running` (host gap-splash
+    bootanimation was up during prepare's area copy) and no guest init
+    ever cleared it — the shell-launched bootanimation exited cleanly at
+    18:03:52 while screen-enable waited until the 18:04:16 timeout.
+    Subsequent boots copied `stopped` and enabled in ~2 s. `guest_start.sh`
+    now emulates init's bookkeeping in domain mode: sets
+    `init.svc.bootanim=running` at launch and `stopped` from a `wait`
+    watcher at exit. Verified by code/log reconstruction against AOSP 17
+    WMS + offline tests (no guest boot); next affected boot's log should
+    show `wm_boot_animation_done` with no `BOOT TIMEOUT` line.
 
 Pre-existing test failures on this machine, verified identical on a
 clean tree: `test-coloros-vrr-auto-config` (4F),

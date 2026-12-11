@@ -53,6 +53,16 @@ class PropDomainWiring(unittest.TestCase):
         # The bind comes from busybox mount (toybox tries a loop device for sockets).
         self.assertIn('$BB mount --bind /dev/socket/.oneos_prop_broker.sock', START)
 
+    def test_bootanim_init_svc_prop_emulated(self):
+        # WMS polls init.svc.bootanim (SystemService.isRunning) before
+        # enabling the screen; the shell-launched bootanimation must set it
+        # running at launch and stopped at exit in domain mode, or a stale
+        # copied "running" strands boot at the 30 s BOOT TIMEOUT.
+        self.assertIn('setprop init.svc.bootanim running', START)
+        self.assertIn('setprop init.svc.bootanim stopped', START)
+        self.assertIn('wait $ANIM_PID', START)
+        self.assertIn('[ -e /dev/__properties__/.oneos_domain ]', START)
+
     def test_binder_domain_wiring_is_opt_in(self):
         self.assertIn('ONEOS_BINDER_DOMAIN:-0', PREPARE)
         self.assertIn('--binderfs-add /dev/binderfs binder2', PREPARE)

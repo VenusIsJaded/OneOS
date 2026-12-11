@@ -972,6 +972,19 @@ setprop service.bootanim.exit 0
 /system/bin/bootanimation > /data/anim.log 2>&1 &
 ANIM_PID=$!
 echo "[Pivoted Root] BootAnimation PID: $ANIM_PID"
+# Emulate init's bookkeeping for this shell-launched bootanimation: WMS
+# polls init.svc.bootanim every 50 ms before enabling the screen
+# (SystemService.isRunning), and the private areas may carry a stale
+# "running" copied from the host at prepare time (host gap-splash
+# bootanimation up during the copy). With no guest init to clear it, that
+# alone stranded screen-enable until the 30 s BOOT TIMEOUT on the
+# 2026-12-10 wiped boot (bootanim exited cleanly 18:03:52, display enabled
+# 18:04:16). Domain only: legacy mode shares the host area, where host
+# init owns init.svc.bootanim.
+if [ -e /dev/__properties__/.oneos_domain ]; then
+    setprop init.svc.bootanim running
+    ( wait $ANIM_PID 2>/dev/null; setprop init.svc.bootanim stopped ) </dev/null >/dev/null 2>&1 &
+fi
 # 0.5.62 (A55 report, 0.5.61 ColorOS: kernel panic "BUG: workqueue lockup", BootAnimation at real-time priority
 # taking 99 % of CPU0 for 40 s while the first start's odrefresh ran dex2oat on every core): the boot animation is
 # turned back into an ordinary task, every thread of it, twice (it may raise new ones), so CPU0's kernel workers
