@@ -523,6 +523,17 @@ Done and device/test verified where noted:
     Sim extended with stale-owner scenario (cap + stability asserted).
     Whole-file parse added to generated-scripts (an apostrophe in a
     keeper comment briefly broke the sh -c quoting; caught by parse).
+22. Termux + OpenCode pre-installed into the staged Lineage data and
+    light guest su: APKs placed in /data/app, host PM entries cloned
+    into guest packages.xml (certs parsed from the APK signing blocks,
+    verified against apksigner digests; backup
+    packages.xml.pre-inject.bak), packages.list appended, data dirs
+    chowned to the new appIds. Guest root without the full runtime
+    boot path: data/oneos_su/enabled makes prepare stage guest_root as
+    /system/xbin/su and guest_start launch its daemon + grant
+    com.termux/ai.opencode.mobilecode (upstream guest_root su client/
+    daemon, proven offline in test-guestsu-sim: root, grant, revoke).
+    Termux's own su wrapper already searches /system/xbin/su.
 
 Pre-existing test failures on this machine, verified identical on a
 clean tree: `test-coloros-vrr-auto-config` (4F),
