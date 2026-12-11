@@ -75,6 +75,16 @@ class PropDomainWiring(unittest.TestCase):
         self.assertLess(seg.index("host_ctl() {"), seg.index("host_ctl stop"))
         self.assertIn("$bb nsenter -t 1 -m /system/bin/setprop ctl.start audioserver", seg)
 
+    def test_keeper_policy_taken_skips_hal_bounce(self):
+        # A policy-taken recovery must not bounce the HALs: ctl.start on
+        # the HAL makes host init restart its audioserver (onrestart),
+        # which retakes media.audio_policy seconds later -- the bounce
+        # itself sustained a 12-round restart loop once host_ctl worked.
+        seg = START.split("$BB sh -c 'as=$1", 1)[1].split("done' sh", 1)[0]
+        self.assertIn('case "$why" in "media.audio_policy taken") hs="" ;; esac', seg)
+        # Empty appops parse (binder churn) must not re-trigger hotword_off.
+        self.assertIn('[ -n "$hop" ] && ! echo "$hop" | grep -q ignore', seg)
+
     def test_binder_domain_wiring_is_opt_in(self):
         self.assertIn('ONEOS_BINDER_DOMAIN:-0', PREPARE)
         self.assertIn('--binderfs-add /dev/binderfs binder2', PREPARE)

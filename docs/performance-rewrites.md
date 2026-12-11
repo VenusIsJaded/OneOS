@@ -476,6 +476,19 @@ Done and device/test verified where noted:
     writes (simulation-verified byte-identical). Version 0.5.68
     (211) auto-merged. All suites green (837 unit tests, prop-domain,
     generated-scripts, service-existence, 5G NR patch, gueststart-sim).
+19. Post-merge boot (0.5.68) log audit: all three prior fixes verified
+    in vivo (no cppreopt line, scan 1.43 s; phase 600 → bootanim done
+    2.2 s, no `BOOT TIMEOUT`; keeper stops actually execute). New
+    issue: the keeper's HAL bounce on policy-taken rounds is
+    self-sustaining — `ctl.start` on the HAL makes host init restart
+    its audioserver (onrestart), retaking `media.audio_policy` seconds
+    after every round (12 rounds; AudioFX/Recorder crash casualties,
+    Aperture/Settings/system input ANRs during the churn). Policy-taken
+    rounds now skip the HAL bounce (guest alive, HAL healthy; bounce
+    kept for died/no-APM). Also guard the hotword re-check against an
+    empty appops parse re-triggering every 30 s. Bootwatch/odrefresh/
+    kernel logs otherwise clean; SystemUI/phone `DeadSystemException`
+    at 23:34:04 is return-teardown noise.
 
 Pre-existing test failures on this machine, verified identical on a
 clean tree: `test-coloros-vrr-auto-config` (4F),

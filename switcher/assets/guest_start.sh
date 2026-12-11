@@ -2113,7 +2113,7 @@ if [ -f /data/guest_audio.flag ]; then
                 # once per session, never again.
                 rdrift=0
                 [ ! -e /system/framework/oplus-services.jar ] && echo "$ast" | grep -q googlequicksearchbox && [ "${HW_ROLE_TRIED:-0}" = 0 ] && rdrift=1
-                if { [ -n "$vis" ] && [ "$vis" != null ]; } || ! echo "$hop" | grep -q ignore || [ $rdrift = 1 ]; then
+                if { [ -n "$vis" ] && [ "$vis" != null ]; } || { [ -n "$hop" ] && ! echo "$hop" | grep -q ignore; } || [ $rdrift = 1 ]; then
                     [ $rdrift = 1 ] && HW_ROLE_TRIED=1
                     hotword_off
                     echo "$(date +%T) voice wake-up was set up again (voice_interaction_service [$vis], assistant [$ast], $(echo "$hop" | head -c 60)): off again" | tee -a /data/oneos_hotword_off.log
@@ -2147,6 +2147,15 @@ if [ -f /data/guest_audio.flag ]; then
             # the running HAL services are stopped first (init runs no onrestart for a stopped service), then ours
             # is killed and the One UI one stopped; the HAL comes back below, before the new guest audioserver.
             hs=$(getprop | sed -n "s/^\[init\.svc\.\(vendor\.audio-hal[^]]*\)\]: \[running\]\$/\1/p" | tr "\n" " ")
+            # Policy taken only (ours alive, HAL healthy): do not bounce the HALs.
+            # Starting the HAL again makes host init restart its audioserver
+            # (onrestart), which retakes media.audio_policy seconds after every
+            # round: a self-sustaining loop (12 rounds on 2026-12-10 once
+            # host_ctl actually worked; with it broken the HAL never bounced
+            # and the loop could not sustain). Stopping the host audioserver
+            # below and restarting ours is enough here; the HAL bounce stays
+            # for the died/no-APM rounds (stale streams, 0.5.07).
+            case "$why" in "media.audio_policy taken") hs="" ;; esac
             for s in $hs; do host_ctl stop $s; done
             kill -9 $as 2>/dev/null
             ho=$(getprop init.svc.audioserver)
