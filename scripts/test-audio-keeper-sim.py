@@ -110,7 +110,7 @@ class KeeperSim(unittest.TestCase):
         S = "/mnt/state"
         write_stub(st / "dumpsys", f"""
 case "$*" in
-  *"--pid media.audio_policy"*) cat {S}/owner 2>/dev/null ;;
+  *"--pid media.audio_policy"*) if [ -f {S}/policy_owner ]; then cat {S}/policy_owner; else cat {S}/owner 2>/dev/null; fi ;;
   *"IModule/default"*) echo 4242 ;;
   *"IHalAdapterVendorExtension"*) cat {S}/guest_as_pid 2>/dev/null ;;
   *"media.audio_policy"*) if [ "$(cat {S}/nopol 2>/dev/null)" = 1 ]; then echo "AudioPolicyManager: 0x0"; else echo "AudioPolicyManager: 0x1234"; fi ;;
@@ -136,6 +136,7 @@ esac
         write_stub(cls.base / "audioserver_stub", f"""
 echo $$ > {S}/owner
 echo $$ > {S}/guest_as_pid
+[ "$(cat {S}/allow_register 2>/dev/null)" != 0 ] && echo $$ > {S}/policy_owner
 while :; do sleep 2; done
 """)
 
@@ -191,7 +192,7 @@ while :; do sleep 2; done
 
         # --- A: policy taken by the host audioserver ---
         hostfake = self._spawn([f"{SYS}/sleep", "300"])
-        self._state("owner", str(hostfake.pid))
+        self._state("policy_owner", str(hostfake.pid))
         self._state("host_as", "running")
         mark = len(self._fakebb())
         deadline = time.time() + 60
@@ -249,6 +250,26 @@ while :; do sleep 2; done
                 break
             time.sleep(0.5)
         self.assertIsNotNone(final, "guest audioserver never re-registered after died round")
+
+        # --- A2: stale registration (owner pid dead, registration never
+        # takes effect): keeper must stop the restart churn after a few
+        # rounds and leave the guest audioserver running. ---
+        self._state("allow_register", "0")
+        self._state("policy_owner", "999999")
+        deadline = time.time() + 120
+        stale_logged = False
+        while time.time() < deadline:
+            keeper_log.flush()
+            if "registration stale" in Path(self.state / "keeper.log").read_text(errors="replace"):
+                stale_logged = True
+                break
+            time.sleep(1)
+        self.assertTrue(stale_logged, "keeper never gave up on stale registration")
+        stable_pid = self._state("guest_as_pid")
+        time.sleep(20)
+        self.assertEqual(self._state("guest_as_pid"), stable_pid,
+                         "keeper kept restarting guest audioserver despite stale cap")
+        os.kill(int(stable_pid), 0)  # still alive
 
         keeper_log.flush()
         log = Path(self.state / "keeper.log").read_text(errors="replace")

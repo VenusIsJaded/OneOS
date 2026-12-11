@@ -4170,7 +4170,7 @@ while true; do
                 echo \"[UI Activator] wallpaper AOD: \$(tr '\\n' ' ' < \"$STAGE/panoramic_aod.log\" 2>/dev/null | cut -c1-200)\"
             fi
             setprop service.bootanim.exit 1
-            : > \"$STAGE/guest_boot_done\"
+            mkdir -p \"$STAGE\" 2>/dev/null; : > \"$STAGE/guest_boot_done\"
             kill -9 \$(pidof bootanimation) 2>/dev/null
             sleep 0.2
             # The screen's own timeout and the user's stay-awake choice: up to

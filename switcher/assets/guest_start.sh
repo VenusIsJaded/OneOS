@@ -2140,6 +2140,23 @@ if [ -f /data/guest_audio.flag ]; then
             elif [ $nopol = 1 ]; then why="up without an audio policy manager (no outputs)"; npr=$((${npr:-0} + 1)); miss=1
             else miss=0; continue; fi
             miss=$((miss + 1)); [ $miss -lt 2 ] && continue
+            # Stale registration: servicemanager still points media.audio_policy
+            # at a dead owner (the host audioserver that died at the first HAL
+            # bounce) and the registration of each new guest audioserver does
+            # not take effect (its own getService IAudioPolicyService: 0x0).
+            # Restarting ours cannot clear a stale entry owned by another, so
+            # after a few rounds leave ours running instead of churning
+            # binder/CPU (the 2026-12-11 ANR storm). A live owner resets this.
+            if [ "$why" = "media.audio_policy taken" ]; then
+                o=$(owner)
+                if [ -n "$o" ] && ! kill -0 "$o" 2>/dev/null; then
+                    sc=$((${sc:-0} + 1))
+                    if [ $sc -gt 3 ]; then
+                        echo "$(date +%T) media.audio_policy registration stale (owner $o dead) after $sc rounds; leaving guest audioserver $as running"
+                        miss=0; continue
+                    fi
+                else sc=0; fi
+            fi
             # 0.5.63 (A36 ColorOS pr456test5): the QTI audio HAL service has "onrestart restart audioserver". A HAL
             # that ended by itself (a crash, a restart) made init start the One UI audioserver in the session; it took
             # media.audio_policy, ours was killed and restarted with the HAL, and the next round did the same: 16
@@ -2212,6 +2229,9 @@ if [ -f /data/guest_audio.flag ]; then
                 sleep 1
                 echo "$(date +%T) audio HAL services restarted for the new audioserver: $hs"
             fi
+            # Taken rounds: give servicemanager a beat to clear the dead
+            # registration before the new audioserver registers its own.
+            case "$why" in "media.audio_policy taken") sleep 2 ;; esac
             ([ -f /data/oneos_audio_rt ] && ulimit -r 99 2>/dev/null; exec /system/bin/audioserver) > /dev/null 2>&1 & as=$!; miss=0; r=$((r + 1))
             echo "$(date +%T) guest audioserver $why, restarted as $as"
             ( n=0; while [ $n -lt 30 ] && [ "$(owner)" != "$as" ]; do sleep 2; n=$((n + 1)); done; unsusp; rechal ) &

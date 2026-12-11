@@ -82,6 +82,17 @@ class GeneratedScripts(unittest.TestCase):
                     bad.append(f"{f}:{line}: {err[:120]}")
         self.assertEqual(bad, [], "\n".join(bad))
 
+    def test_whole_scripts_parse(self):
+        # An apostrophe inside a single-quoted sh -c body terminates the
+        # string early; body extraction then sees a truncated (parseable)
+        # body, so only a whole-file parse catches the class.
+        bad = []
+        for f, text in self.texts.items():
+            ok, err = parse_ok(text)
+            if not ok:
+                bad.append(f"{f}: {err[:160]}")
+        self.assertEqual(bad, [], "\n".join(bad))
+
     def test_heredocs_parse(self):
         bad = []
         for f, text in self.texts.items():

@@ -505,6 +505,24 @@ Done and device/test verified where noted:
     ctl framing, tmpfs /data: policy-taken round stops host
     audioserver without HAL bounce, died round keeps it, hotword
     re-check quiet on empty parses; teardown verified clean).
+21. Next boot (00:01) audit: boot timeline clean again (scan 1.21 s,
+    anim done 2.3 s after phase 600), hotword churn gone. Two issues
+    remained: (a) activator died anew at its guest_boot_done write —
+    after re-prepare the guest-side `.../local/tmp/oneos` directory no
+    longer exists and `:` is a special builtin, so the redirect
+    failure is fatal (EDM stub launch after it never ran again);
+    `mkdir -p` first. (b) Keeper loop persisted without HAL bounce:
+    servicemanager's `media.audio_policy` entry is stale-dead (host
+    audioserver died at the first HAL bounce; new guest audioservers'
+    registrations never take effect, their own policy lookup returns
+    0x0), so keeper detection fires forever. Taken rounds now detect
+    dead owner pid, restart at most 3 times, then leave the guest
+    audioserver running (sleep 2 before re-exec for the registration
+    race). ANR traces confirm the casualties: Settings/Dialer main
+    threads blocked in `getService<IAudioPolicyService>` during flap.
+    Sim extended with stale-owner scenario (cap + stability asserted).
+    Whole-file parse added to generated-scripts (an apostrophe in a
+    keeper comment briefly broke the sh -c quoting; caught by parse).
 
 Pre-existing test failures on this machine, verified identical on a
 clean tree: `test-coloros-vrr-auto-config` (4F),
