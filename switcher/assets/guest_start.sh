@@ -1893,10 +1893,12 @@ if [ -f /data/guest_audio.flag ]; then
     echo "[Pivoted Root] guest audioserver PID: $AS_PID (registers once the guest framework is up)"
     echo "=== $(date '+%F %T') session: guest audioserver $AS_PID" >> /data/audio_keeper.log
     $BB sh -c 'as=$1
+        bb=$2
+        host_ctl() { $bb nsenter -t 1 -m /system/bin/setprop "ctl.$1" "$2" 2>/dev/null || setprop "ctl.$1" "$2"; }
         owner() { dumpsys --pid media.audio_policy 2>/dev/null | tr -dc 0-9; }
         handover() {
             kill -9 $as 2>/dev/null; rm -f /data/guest_audio.flag
-            $2 nsenter -t 1 -m /system/bin/setprop ctl.start audioserver
+            $bb nsenter -t 1 -m /system/bin/setprop ctl.start audioserver
             echo "$(date +%T) $1; handed over to the host audioserver"
         }
         # The guest audioserver registers 1 to 3 s after the guest system_server

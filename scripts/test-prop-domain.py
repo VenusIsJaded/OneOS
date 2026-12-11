@@ -63,6 +63,18 @@ class PropDomainWiring(unittest.TestCase):
         self.assertIn('wait $ANIM_PID', START)
         self.assertIn('[ -e /dev/__properties__/.oneos_domain ]', START)
 
+    def test_audio_keeper_defines_own_host_ctl(self):
+        # The keeper is a separate sh -c body: parent-shell functions do
+        # not exist there. Its recovery block calls host_ctl, so the body
+        # must define it (from its own $2 busybox arg) before first use;
+        # bare calls logged "host_ctl: not found" and silently skipped the
+        # HAL/audioserver stops on 2026-12-10.
+        seg = START.split("$BB sh -c 'as=$1", 1)[1].split("done' sh", 1)[0]
+        self.assertIn("bb=$2", seg)
+        self.assertIn('host_ctl() { $bb nsenter', seg)
+        self.assertLess(seg.index("host_ctl() {"), seg.index("host_ctl stop"))
+        self.assertIn("$bb nsenter -t 1 -m /system/bin/setprop ctl.start audioserver", seg)
+
     def test_binder_domain_wiring_is_opt_in(self):
         self.assertIn('ONEOS_BINDER_DOMAIN:-0', PREPARE)
         self.assertIn('--binderfs-add /dev/binderfs binder2', PREPARE)

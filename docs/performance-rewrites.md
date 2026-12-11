@@ -434,6 +434,19 @@ Done and device/test verified where noted:
     watcher at exit. Verified by code/log reconstruction against AOSP 17
     WMS + offline tests (no guest boot); next affected boot's log should
     show `wm_boot_animation_done` with no `BOOT TIMEOUT` line.
+15. Audio keeper `host_ctl: not found`: the keeper is a separate `sh -c`
+    body in `guest_start.sh`; its audioserver-recovery block called the
+    parent shell's `host_ctl` at four sites (HAL stop/start, host
+    audioserver stop), all silently no-oping on the 2026-12-10 boot
+    (audioserver restarted twice with no outputs while the log claimed
+    the HAL/host services were stopped and restarted). The body now
+    defines its own `host_ctl` from its busybox argument (and `handover`
+    uses it too; its `$2` was the function's empty second arg). Verified
+    with a fake busybox (correct `ctl.*` frames, nothing sent to the
+    device) + prop-domain/generated-scripts suites. Also re-checked from
+    the same log: slowest service phase 217 ms, slowest slow-operation
+    264 ms, odrefresh's 25 s first-boot compile fully overlapped with
+    service bring-up (wait sits after it) — nothing else boot-blocking.
 
 Pre-existing test failures on this machine, verified identical on a
 clean tree: `test-coloros-vrr-auto-config` (4F),
