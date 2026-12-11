@@ -32,7 +32,7 @@ def sh_single_bodies(text):
     Bodies containing a nested single quote cannot be lifted reliably by
     regex (the span would end early); they are skipped here and covered
     by the in-situ parse of the parent script."""
-    for m in re.finditer(r"sh -c '(.*?)'\s*(?:\n|$)", text, re.S):
+    for m in re.finditer(r"sh -c '(.*?)'(?=[\s&;|)<>]|$)", text, re.S):
         body = m.group(1)
         if "'" in body:
             continue
@@ -45,8 +45,8 @@ def heredocs(text):
 
 
 def defined_functions(text):
-    return set(re.findall(r"(?m)^([A-Za-z_][A-Za-z0-9_]*)\s*\(\)\s*\{", text)) | \
-           set(re.findall(r"(?m)^function ([A-Za-z_][A-Za-z0-9_]*)", text))
+    return set(re.findall(r"(?m)^[ \t]*([A-Za-z_][A-Za-z0-9_]*)\s*\(\)\s*\{", text)) | \
+           set(re.findall(r"(?m)^[ \t]*function ([A-Za-z_][A-Za-z0-9_]*)", text))
 
 
 def parse_ok(body):
@@ -73,6 +73,10 @@ class GeneratedScripts(unittest.TestCase):
         bad = []
         for f, text in self.texts.items():
             for line, body in sh_single_bodies(text):
+                # Bodies nested inside a double-quoted generation carry
+                # \$ / \" escapes for the outer level; undo one level so
+                # the body parses as the inner sh receives it.
+                body = body.replace("\\$", "$").replace('\\"', '"')
                 ok, err = parse_ok(body)
                 if not ok:
                     bad.append(f"{f}:{line}: {err[:120]}")
@@ -96,7 +100,7 @@ class GeneratedScripts(unittest.TestCase):
                 body = re.sub(r"[ \t]+#.*$", "", body, flags=re.M)  # trailing comments
                 local_defs = defined_functions(body)
                 for fn in funcs - local_defs:
-                    pat = rf"(?:^|[;|&(\n]|\bthen\s+|\bdo\s+|\belse\s+){re.escape(fn)}(?:\s|$|[;)])"
+                    pat = rf"(?:^[ \t]*|[;|&(\n][ \t]*|\bthen[ \t]+|\bdo[ \t]+|\belse[ \t]+){re.escape(fn)}(?:\s|$|[;)])"
                     if re.search(pat, body, re.M):
                         bad.append(f"{f}:{line}: subshell calls parent-only function {fn}")
         self.assertEqual(bad, [], "\n".join(bad))

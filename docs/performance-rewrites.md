@@ -447,6 +447,14 @@ Done and device/test verified where noted:
     the same log: slowest service phase 217 ms, slowest slow-operation
     264 ms, odrefresh's 25 s first-boot compile fully overlapped with
     service bring-up (wait sits after it) — nothing else boot-blocking.
+16. `test-generated-scripts` extractor hardened: bodies ending
+    `' <name> ...` (custom `$0`) or `' redirects` were swallowed into
+    55 KB mega-bodies by the newline-only terminator, diluting the
+    parent-function check that should have caught item 15. Bodies now
+    end at the first quote followed by whitespace/operator (a
+    single-quoted body cannot contain a bare quote), indented local
+    definitions count, and generation-time `\$` escapes are undone one
+    level before parsing. Suite green; simulated pre-fix keeper flags.
 
 Pre-existing test failures on this machine, verified identical on a
 clean tree: `test-coloros-vrr-auto-config` (4F),
