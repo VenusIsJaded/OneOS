@@ -694,6 +694,28 @@ mkdir -p "$ROOTFS/postinstall" "$ROOTFS/dev" "$ROOTFS/proc" "$ROOTFS/sys" \
 
 echo "=== 4. $(date +%T) Setting up Core System Bind Mounts ==="
 mount | grep -q "$ROOTFS/proc " || $BB mount -t proc proc "$ROOTFS/proc"
+# Pull request #482 (Galaxy Tab A9, OxygenOS 17 Pad): some images' /system/etc/preloaded-classes list classes that
+# live on the system server classpath (services.jar and family), not the zygote boot classpath, and the guest zygote
+# died preloading them (NoClassDefFoundError). The image is read-only and SHA-pinned, so a scrubbed copy is bound over
+# it for the session; system_server still loads those classes itself. Tab A9 only; nothing when no line matches.
+case "${ONEOS_PROFILE:-}" in gta9|gta9wifi)
+    pc="$ROOTFS/system/etc/preloaded-classes"
+    if [ -f "$pc" ] && ! grep -q " $pc " /proc/self/mountinfo 2>/dev/null; then
+        before=$(wc -l < "$pc")
+        $BB grep -vE \
+            '^android\.app\.SystemServiceRegistry|^android\.telecom\.TelecomFrameworkInitializer|^android\.telephony\.TelephonyFrameworkInitializer|^android\.telephony\.TelephonyServicesInitializer|^android\.npumanager\.NpuManagerFrameworkInitializer|^android\.content\.pm\.webapp\.WebAppFrameworkInitializer|^android\.nfc\.NfcFrameworkInitializer' \
+            "$pc" > "$STAGE/preloaded-classes.clean" 2>/dev/null
+        after=$(wc -l < "$STAGE/preloaded-classes.clean" 2>/dev/null)
+        if [ -n "$after" ] && [ "$after" != "$before" ]; then
+            chmod 0644 "$STAGE/preloaded-classes.clean"; chown root:root "$STAGE/preloaded-classes.clean" 2>/dev/null
+            chcon u:object_r:system_file:s0 "$STAGE/preloaded-classes.clean" 2>/dev/null
+            $BB mount --bind "$STAGE/preloaded-classes.clean" "$pc" &&
+                echo "preloaded-classes: $before -> $after lines (system server classes the zygote cannot preload left out)"
+        else
+            rm -f "$STAGE/preloaded-classes.clean"
+        fi
+    fi
+;; esac
 # The host's /sys with everything mounted under it (not a fresh sysfs): the
 # guest needs the cgroup2 hierarchy at /sys/fs/cgroup, or zygote cannot put
 # system_server in a process group ("createProcessGroup(1000, 0) failed: No
@@ -1259,6 +1281,35 @@ sec_ims_stage() {
 # the overlay below) a file at a time, rather than adding $SECIMS as a second
 # overlay lower layer: some kernels (Galaxy S24 Ultra, report 8fe87c0c9064a2a2)
 # reject an overlay with more than one lower dir (mount ... : Invalid argument).
+# Samsung IMS on a system_ext without overlayfs (the android12-5.10 kernels refuse both overlay forms): its
+# mount points, each in a bound copy of its folder (only names the image lacks), then sec_ims_bind.
+sec_ims_farm_bind() {
+        secims_farm_ok=1
+        if [ ! -e "$GUEST_SYSTEM_EXT/priv-app/OneOSSecIms" ]; then
+            farm_dir "$GUEST_SYSTEM_EXT/priv-app" "$STAGE/sysext_secims_privapp_farm" OneOSSecIms/ || secims_farm_ok=0
+        fi
+        for d in framework lib64 etc etc/permissions; do
+            [ $secims_farm_ok = 1 ] && [ -d "$SECIMS/$d" ] || continue
+            [ -d "$GUEST_SYSTEM_EXT/$d" ] || continue
+            pts=""
+            for f in "$SECIMS/$d"/*; do
+                [ -f "$f" ] || continue
+                bn=${f##*/}
+                [ -e "$GUEST_SYSTEM_EXT/$d/$bn" ] || pts="$pts $bn"
+            done
+            if [ -n "$pts" ]; then
+                dn=$(echo "$d" | tr '/' '_')
+                # shellcheck disable=SC2086
+                farm_dir "$GUEST_SYSTEM_EXT/$d" "$STAGE/sysext_secims_${dn}_farm" $pts || { secims_farm_ok=0; break; }
+            fi
+        done
+        if [ $secims_farm_ok = 1 ] && sec_ims_bind; then
+            SECIMS_BOUND=1
+        else
+            SEC_IMS=0; rm -f "$STAGE/data/oneos_sec_ims"
+            echo "Samsung IMS in the guest: off (system_ext without overlayfs: its bound copies failed)"
+        fi
+}
 # Only empty mount points are created in the overlay's tmpfs upper; the content
 # stays on the staged copy. The return path unmounts every mount under the stage.
 sec_ims_bind() {
@@ -2578,6 +2629,18 @@ if { [ -d /system_ext/apex ] && [ -d "$GUEST_SYSTEM_EXT" ]; } || [ $INJ = 1 ] ||
             elif [ $SEC_IMS = 1 ] && [ $NT_A16 = 1 ]; then
                 # Nothing OS 5 on One UI 8 (pull request #416): bound copies without overlayfs below instead.
                 echo "Samsung IMS in the guest: overlay on $GUEST_SYSTEM_EXT refused (bound copies without overlayfs next)"
+            elif [ $SEC_IMS = 1 ] && [ -d "$GUEST_SYSTEM_EXT/apex" ]; then
+                # 0.5.66 (S23 FE ColorOS 17 R2619, Australia: LTE only, no 3G): both overlay forms refused and
+                # the image has its own apex mount point, so no copy of system_ext's top level follows below; Samsung
+                # IMS was off and every call failed at once (VoLTE never registered). Its bound copies, as for
+                # Nothing OS 5 on One UI 8.
+                echo "Samsung IMS in the guest: overlay on $GUEST_SYSTEM_EXT refused (bound copies without overlayfs)"
+                sec_ims_farm_bind
+            elif [ $SEC_IMS = 1 ] && [ -d /system_ext/apex ]; then
+                # 0.5.68 (S23 FE ColorOS 17 R2707, Finy0, 0.5.67: calls still failed): the Find X9 Ultra IN image has
+                # no apex folder in system_ext, so the branch above never ran and IMS was turned off here. The copy
+                # of system_ext's top level below makes the apex mount point; IMS's bound copies follow it there.
+                echo "Samsung IMS in the guest: overlay on $GUEST_SYSTEM_EXT refused (bound copies after the top-level copy)"
             elif [ $SEC_IMS = 1 ]; then
                 SEC_IMS=0; rm -f "$STAGE/data/oneos_sec_ims"
                 echo "Samsung IMS in the guest: off (overlay on $GUEST_SYSTEM_EXT refused)"
@@ -2652,33 +2715,9 @@ if { [ -d /system_ext/apex ] && [ -d "$GUEST_SYSTEM_EXT" ]; } || [ $INJ = 1 ] ||
                 fi
                 # Nothing OS 5 on One UI 8 (pull request #416, ItsJustJoshDev, tested on the S22 S901E): Samsung IMS's
                 # mount points the same way, each in a bound copy of its folder (only names the image lacks), then
-                # sec_ims_bind. Every other system keeps IMS off on these kernels, as before.
-                if [ $NT_A16 = 1 ] && [ $SEC_IMS = 1 ] && [ $SECIMS_BOUND = 0 ]; then
-                    secims_farm_ok=1
-                    if [ ! -e "$GUEST_SYSTEM_EXT/priv-app/OneOSSecIms" ]; then
-                        farm_dir "$GUEST_SYSTEM_EXT/priv-app" "$STAGE/sysext_secims_privapp_farm" OneOSSecIms/ || secims_farm_ok=0
-                    fi
-                    for d in framework lib64 etc etc/permissions; do
-                        [ $secims_farm_ok = 1 ] && [ -d "$SECIMS/$d" ] || continue
-                        [ -d "$GUEST_SYSTEM_EXT/$d" ] || continue
-                        pts=""
-                        for f in "$SECIMS/$d"/*; do
-                            [ -f "$f" ] || continue
-                            bn=${f##*/}
-                            [ -e "$GUEST_SYSTEM_EXT/$d/$bn" ] || pts="$pts $bn"
-                        done
-                        if [ -n "$pts" ]; then
-                            dn=$(echo "$d" | tr '/' '_')
-                            # shellcheck disable=SC2086
-                            farm_dir "$GUEST_SYSTEM_EXT/$d" "$STAGE/sysext_secims_${dn}_farm" $pts || { secims_farm_ok=0; break; }
-                        fi
-                    done
-                    if [ $secims_farm_ok = 1 ] && sec_ims_bind; then
-                        SECIMS_BOUND=1
-                    else
-                        SEC_IMS=0; rm -f "$STAGE/data/oneos_sec_ims"
-                        echo "Samsung IMS in the guest: off (system_ext without overlayfs: its bound copies failed)"
-                    fi
+                # sec_ims_bind. 0.5.68: every system the same (ColorOS 17 on the S23 FE, R2707); a failure turns IMS off.
+                if [ $SEC_IMS = 1 ] && [ $SECIMS_BOUND = 0 ]; then
+                    sec_ims_farm_bind
                 fi
                 # 0.5.51: Samsung Camera's system_ext entries (priv-app/SamsungCamera, its jars and permission
                 # files) the same way, from a layer of their own: only the camera's mount points, nothing else of
@@ -6503,14 +6542,116 @@ fi
 # the modem's AT form). Only built for sets that already bind a patched
 # framework.jar, so the boot image is not given up for it alone. Listed in
 # guards.txt and checked above.
+# The same jar gets the RILUtils NR capability patch (scripts/coloros-telephony-nr-patch.py
+# --telephony-common-pins): ColorOS and the AOSP-based sets (Pixel, Evolution X, Infinity-X,
+# LineageOS, PixelOS, Nothing OS, HyperOS, OxygenOS pad) whose shipped jar hash is pinned
+# below. Samsung rild answers GET_RADIO_CAPABILITY without NR for every guest. Anything
+# not pinned stays as the set shipped it. ONEOS_GUEST_5G=0 or a host without ril.5g_rf keeps it off.
 coloros_telephony_nr_expected() (
     case "$1" in
+        001e30da48c615bbff4f9053ee56d3cf1c46bbfef450c65c7f4ae60a76aaa557) echo 90be8523e7c4a135d760c4a41e5a76828f8f20b9905bf9ece0d051f6369226cc ;;
+        02c58d0373e70193e3fcddc412b2f22bbdaa3512317ac0333fcdc497353e6fdf) echo eb4aae5f25473d557b22482c4d24c34d30be7e2af008ec680e44e37d01ecf2e8 ;;
+        02f551487ab656a540140b27ae87d68044f97db4279c115358ae04d9c9f97062) echo 97685b0d5daa29b984a47846874d705e44fe99bd09de29dbd723cd1fbd564d1b ;;
+        0967030df0a29ee0f1c1c92e5a89c0c4a1cc2952c6d9ba721007adad8999ea97) echo cca82b4ce1e4a0c5514befc64d7ab6f76c21164ff3042d0d4cd20de766397881 ;;
+        0b319b0350e3d787976b298b7d642c2838ac84c241622fe72f77c421e8e76b22) echo 4a1301a465cbd09bae3f1a0c2eb136edb80480fdf8a515c7c09768f3c5499f79 ;;
+        19e921d368fafc456472795fbffc8f306734344549bf70fa83bc31c8f011a901) echo 6a40b3ae6a328bff81a767ad320f5dc03bb556d8779949ed7c3754ef664c845c ;;
+        1ec65792c8d21a5f8e6124df6bfcf85e6c107120ca306cb229a54ad7b1e7c730) echo b879e7f49ed7c1489ac3246c9bbad687aa01c7a5500f331de5f49585bb65e12c ;;
+        34bec0671259777da74a17bad23a4499c623887082e2c08118451020feffa877) echo 09bba7e45e1b83c70a15da1fd82ab88f4978a9fde3518ae281582fddc0059e97 ;;
         48f1c98d6bdd26249419047cc58aaa6683d270c65c30de83dd4e01dbbeed5bd1) echo 4bae1b1adab4f748b3efbd6cf8ccdad44a0c17886d871b2ba2d5a8525cd4fe5b ;;
+        5c6ab0096ec94cdbb20c40aec9b3fef91dd7c26e81537db7f8e540294656285c) echo e136070c63e1c9a85ca27cea4778cd412947d133e5bef97d71c5570c438db664 ;;
+        728899fa4aad11e3bae3b268ed0ef123ec2d70d6b123b39ee0659c7d7cb5de18) echo 4acc6bddf4259a87e853a1e7dd74fe0e732039cca43790089c7719b4a2f023ea ;;
+        7b3d3be02077319a6adfe402d6c08e1ce8418ec4cb41a96b21d46021cf1d870e) echo 64cac914979e7ee4506d1a122c4c7e3be1dc24d7ffbcd006879bb248c2b9efbb ;;
+        a743c5cb3463ca107338032fff71e75b784e17325338c045b4de84c2b80467d9) echo 6b246570dbbb124c14c98d039c61495c57586b92140c8146e0f7e24f36a5372a ;;
+        a7d347f9df7669929bec0ea6ac5cfccf5b0518f268f3456f8985599347234c65) echo 11ca5e339335b82d57e4823a645c104ce392a94f7e3e66ef12c3e99cccf3b907 ;;
+        ba8a2d9e0bb930e84eb9e2a3d4fb8e97788f70e6e4fa317f7512d39a1de6fed0) echo c89718daa73a44c76600f5cf4a2712db65390cc338b3f2a8517b29a5beb205ab ;;
+        c5b50fd7fefe21988c8f920aa68dcd81e7b826cd0abe5b7509c999d6d8f0cdf2) echo 34c975a3128e4b3792dcf630b6bbf46e560e26e43c12c497030ad66ca6a90f98 ;;
+        d866a4fa828d99d9964390d41a27147cc506069e3ccea0125792656f318e5d05) echo 65c129a98604f43b96e5708a587da1c528bc96017909bc1aaf26029c83c79509 ;;
+        f91a0e15d5d21c7476258b058264b24cf5dc1788b555a43c64629f50bcfd0038) echo 6b3165639612fec06f2ffe5c88d0067a73d24da3ddda1487c227bb29cb33ff21 ;;
         *) return 1 ;;
     esac
 )
 coloros_telephony_nr_patch() ( # <pinned jar> <temporary JAR>
     case "$($BB sha256sum "$1" | cut -d' ' -f1)" in
+    001e30da48c615bbff4f9053ee56d3cf1c46bbfef450c65c7f4ae60a76aaa557)
+    expected=90be8523e7c4a135d760c4a41e5a76828f8f20b9905bf9ece0d051f6369226cc
+    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+6f - 2b4a644e
+ae - 2ff241b0a914469ef2a63b6e25a7ff54596036038c3badec
+2f1b1a - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+2f1bd6 - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+552c84 - 2b4a644e
+HUNKS
+        ;;
+    02c58d0373e70193e3fcddc412b2f22bbdaa3512317ac0333fcdc497353e6fdf)
+    expected=eb4aae5f25473d557b22482c4d24c34d30be7e2af008ec680e44e37d01ecf2e8
+    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+6f - 57001bfa
+ae - 5c57aa04b1addc1d8e52b9c2c921715fa744a98dcad34e49
+2f15c6 - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+2f1682 - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+5526a8 - 57001bfa
+HUNKS
+        ;;
+    02f551487ab656a540140b27ae87d68044f97db4279c115358ae04d9c9f97062)
+    expected=97685b0d5daa29b984a47846874d705e44fe99bd09de29dbd723cd1fbd564d1b
+    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+6f - f22290d8
+ae - 59300f8581f3eb15ebd70b1954b95f9dcc5a54be211424ca
+2f09f6 - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+2f0ab2 - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+551378 - f22290d8
+HUNKS
+        ;;
+    0967030df0a29ee0f1c1c92e5a89c0c4a1cc2952c6d9ba721007adad8999ea97)
+    expected=cca82b4ce1e4a0c5514befc64d7ab6f76c21164ff3042d0d4cd20de766397881
+    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+6f - c6929233
+ae - c78c023052e369c672a2c40abda49848d885dfc68af07dbc
+2fc6f6 - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+2fc7b2 - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+563430 - c6929233
+HUNKS
+        ;;
+    0b319b0350e3d787976b298b7d642c2838ac84c241622fe72f77c421e8e76b22)
+    expected=4a1301a465cbd09bae3f1a0c2eb136edb80480fdf8a515c7c09768f3c5499f79
+    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+6f - 01bba9c7
+ae - 073e3a3bc7442a02d3611a0af541d5417db1bfa2b1111d4c
+34736a - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+347426 - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+5838c9 - 01bba9c7
+HUNKS
+        ;;
+    19e921d368fafc456472795fbffc8f306734344549bf70fa83bc31c8f011a901)
+    expected=6a40b3ae6a328bff81a767ad320f5dc03bb556d8779949ed7c3754ef664c845c
+    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+6f - 1de197f0
+ae - cd2979375852b32d029353eb3d1c0d16d9c5ddf6495dd5e0
+3330be - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+33317a - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+5b0c12 - 1de197f0
+HUNKS
+        ;;
+    1ec65792c8d21a5f8e6124df6bfcf85e6c107120ca306cb229a54ad7b1e7c730)
+    expected=b879e7f49ed7c1489ac3246c9bbad687aa01c7a5500f331de5f49585bb65e12c
+    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+6f - 9100a6dc
+ae - cd840a30b1a685a65d9fd8236f0f90519fb10fc2b6b212bb
+2f24a2 - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+2f255e - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+5545fc - 9100a6dc
+HUNKS
+        ;;
+    34bec0671259777da74a17bad23a4499c623887082e2c08118451020feffa877)
+    expected=09bba7e45e1b83c70a15da1fd82ab88f4978a9fde3518ae281582fddc0059e97
+    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+6f - e539495f
+ae - 3295cc4fa57947eb881e5a4f3ee94671893e57f463ad8f9b
+2ff692 - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+2ff74e - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+569f32 - e539495f
+HUNKS
+        ;;
     48f1c98d6bdd26249419047cc58aaa6683d270c65c30de83dd4e01dbbeed5bd1)
     expected=4bae1b1adab4f748b3efbd6cf8ccdad44a0c17886d871b2ba2d5a8525cd4fe5b
     bin_patch "$1" "$2" "$expected" <<'HUNKS'
@@ -6519,6 +6660,96 @@ ae - d5fe41eaef8c6e813cb0a5d5a07f07917893e98567cc2e42
 3345d6 - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
 334692 - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
 5b2736 - e129007b
+HUNKS
+        ;;
+    5c6ab0096ec94cdbb20c40aec9b3fef91dd7c26e81537db7f8e540294656285c)
+    expected=e136070c63e1c9a85ca27cea4778cd412947d133e5bef97d71c5570c438db664
+    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+6f - becf9ae4
+ae - c995752a0928e5ff9ffdcd38f2d5692533b3d7e0bba2a50b
+332b86 - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+332c42 - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+5c40b4 - becf9ae4
+HUNKS
+        ;;
+    728899fa4aad11e3bae3b268ed0ef123ec2d70d6b123b39ee0659c7d7cb5de18)
+    expected=4acc6bddf4259a87e853a1e7dd74fe0e732039cca43790089c7719b4a2f023ea
+    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+6f - 1e29f5c2
+ae - 099220cc784776b15fb6cf5f4105de7c9dd69d1faabfbe0b
+33436a - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+334426 - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+5c6248 - 1e29f5c2
+HUNKS
+        ;;
+    7b3d3be02077319a6adfe402d6c08e1ce8418ec4cb41a96b21d46021cf1d870e)
+    expected=64cac914979e7ee4506d1a122c4c7e3be1dc24d7ffbcd006879bb248c2b9efbb
+    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+6f - 9100a6dc
+ae - cd840a30b1a685a65d9fd8236f0f90519fb10fc2b6b212bb
+2f24a2 - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+2f255e - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+5545fc - 9100a6dc
+HUNKS
+        ;;
+    a743c5cb3463ca107338032fff71e75b784e17325338c045b4de84c2b80467d9)
+    expected=6b246570dbbb124c14c98d039c61495c57586b92140c8146e0f7e24f36a5372a
+    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+6f - 32df58be
+ae - e60c2cf716a923aed7032e6399aa44d6efbf9ed0f7a223ef
+2fc742 - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+2fc7fe - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+5634b4 - 32df58be
+HUNKS
+        ;;
+    a7d347f9df7669929bec0ea6ac5cfccf5b0518f268f3456f8985599347234c65)
+    expected=11ca5e339335b82d57e4823a645c104ce392a94f7e3e66ef12c3e99cccf3b907
+    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+6f - 01bba9c7
+ae - 073e3a3bc7442a02d3611a0af541d5417db1bfa2b1111d4c
+34736a - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+347426 - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+5838c9 - 01bba9c7
+HUNKS
+        ;;
+    ba8a2d9e0bb930e84eb9e2a3d4fb8e97788f70e6e4fa317f7512d39a1de6fed0)
+    expected=c89718daa73a44c76600f5cf4a2712db65390cc338b3f2a8517b29a5beb205ab
+    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+6f - 80fb77be
+ae - 9b8274ed25d6e9d6f7a03b460d09718bd20a3830e0a157f5
+2f0faa - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+2f1066 - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+5519f8 - 80fb77be
+HUNKS
+        ;;
+    c5b50fd7fefe21988c8f920aa68dcd81e7b826cd0abe5b7509c999d6d8f0cdf2)
+    expected=34c975a3128e4b3792dcf630b6bbf46e560e26e43c12c497030ad66ca6a90f98
+    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+6f - 79a9d81c
+ae - dcc02c64a5a44e5fd062e638451f53511599856eba472e5c
+3478ba - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+347976 - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+583ea1 - 79a9d81c
+HUNKS
+        ;;
+    d866a4fa828d99d9964390d41a27147cc506069e3ccea0125792656f318e5d05)
+    expected=65c129a98604f43b96e5708a587da1c528bc96017909bc1aaf26029c83c79509
+    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+6f - 9100a6dc
+ae - cd840a30b1a685a65d9fd8236f0f90519fb10fc2b6b212bb
+2f24a2 - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+2f255e - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+5545fc - 9100a6dc
+HUNKS
+        ;;
+    f91a0e15d5d21c7476258b058264b24cf5dc1788b555a43c64629f50bcfd0038)
+    expected=6b3165639612fec06f2ffe5c88d0067a73d24da3ddda1487c227bb29cb33ff21
+    bin_patch "$1" "$2" "$expected" <<'HUNKS'
+50a - c0e64d79
+549 - a07037e0124a0fb23b531583a696e0f68b510b75c9d77716
+2f1951 - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+2f1a0d - 3804050015000800b604000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+54e798 - c0e64d79
 HUNKS
         ;;
         *) return 1 ;;
@@ -6539,6 +6770,7 @@ if [ -f "$STAGE/telephony-common_patched.jar" ] && [ -f "$ROOTFS/system/framewor
     if [ "$HOST_5G" = 1 ] && [ ! -L "$TC_SRC" ]; then
         TC_SRC_SHA=$($BB sha256sum "$TC_SRC" 2>/dev/null | cut -d' ' -f1)
         TC_EXP_SHA=$(coloros_telephony_nr_expected "$TC_SRC_SHA" 2>/dev/null || true)
+        [ -n "$TC_EXP_SHA" ] || echo "Telephony NR patch: telephony-common_patched.jar $(echo "$TC_SRC_SHA" | cut -c1-12) is not pinned, left as shipped (no NR in allowed network types)"
         if [ -n "$TC_EXP_SHA" ]; then
             TC_FRESH=0
             if [ ! -f "$TC_OUT" ] || [ -L "$TC_OUT" ] ||
@@ -6576,7 +6808,9 @@ if [ -f "$STAGE/telephony-common_patched.jar" ] && [ -f "$ROOTFS/system/framewor
     $BB mount --bind "$TC_BIND" "$ROOTFS/system/framework/telephony-common.jar"
     if [ "$TC_BIND" = "$TC_OUT" ]; then
         echo "Bound oneos_telephony_common_patched.jar -> $ROOTFS/system/framework/telephony-common.jar (RILUtils NR capability)"
+        echo "Telephony NR patch: on (RILUtils.convertHalRadioCapability ORs NR 0x80000 into the radio capability)"
     else
+        [ "$HOST_5G" = 1 ] || echo "Telephony NR patch: off (ONEOS_GUEST_5G=0 or the host has no ril.5g_rf / ril.enabled_5g_rf)"
         echo "Bound telephony-common_patched.jar -> $ROOTFS/system/framework/telephony-common.jar"
     fi
 else
@@ -6979,24 +7213,43 @@ fi
 # takes the stack down. One instruction: the shadow-stack push after its BTI landing pad becomes RET, before
 # the return address is signed, so it is safe on every CPU. Made here from the image's own file, only when
 # both hashes match (before and after); anything else is left as it is. ONEOS_GUEST_BT_BQR_PATCH=0: off.
+# OnePlus Pad 4 on OxygenOS 17 (the OPD2514 build's library, BuildId aba6967c; 0.5.65, Galaxy Tab S11 Ultra report
+# 8237b690daaa7ff2: Bluetooth aborted 6 times in 40 s, then off): OPPO's controller start sends its HDT vendor
+# command (0xfc5b) when a persist.vendor.bluetooth.support*hdt property says yes; the Galaxy's controller answers
+# UNKNOWN_HCI_COMMAND and the IsValid assertion in read_local_hdt_features_handler takes the stack down. The
+# function that queues the HDT commands (0xce3490, its caller ignores x0) returns at once, and BTM_IsOPPHDTSupported
+# (0xab30e8) returns false, so no later HDT command goes to a peer either. The library has BTI + PAC: BTI C
+# replaces PACIASP before RET. Same hash pins and fallback as above. ONEOS_GUEST_BT_HDT_PATCH=0: off.
 BTJ="$ROOTFS/system/lib64/libbluetooth_jni.so"
-BTJ_OLD=a82e3a5a6396a2338d8889404ebfeb2976247550291a3c5fb07a358657036621
-BTJ_NEW=c7a41a6f64e09204c3d1833c0abf631e889c62a8a9c8fbb8f8855eaf17e6abf3
-if [ "${ONEOS_GUEST_BT_BQR_PATCH:-1}" = 1 ] && [ -f "$BTJ" ] && [ ! -L "$BTJ" ] &&
-   [ "$($BB sha256sum "$BTJ" 2>/dev/null | cut -c1-64)" = "$BTJ_OLD" ]; then
+BTJ_NEW=; BTJ_WHAT=
+if [ -f "$BTJ" ] && [ ! -L "$BTJ" ]; then
+    case "$($BB sha256sum "$BTJ" 2>/dev/null | cut -c1-64)" in
+        a82e3a5a6396a2338d8889404ebfeb2976247550291a3c5fb07a358657036621)
+            [ "${ONEOS_GUEST_BT_BQR_PATCH:-1}" = 1 ] &&
+                BTJ_NEW=c7a41a6f64e09204c3d1833c0abf631e889c62a8a9c8fbb8f8855eaf17e6abf3 BTJ_WHAT="no BQR vendor-event callback" ;;
+        61b7da95fd9f0973a44f83bd8bb6c42bb750463812f66c95b5c392934cc4a051)
+            [ "${ONEOS_GUEST_BT_HDT_PATCH:-1}" = 1 ] &&
+                BTJ_NEW=4ae3d0634d8651daaaf37defb93a5a702b85d081102bb884f76e2b26b98af590 BTJ_WHAT="no OPPO HDT vendor command" ;;
+    esac
+fi
+if [ -n "$BTJ_NEW" ]; then
     BTP="$STAGE/libbluetooth_jni_patched.so"
     if [ "$($BB sha256sum "$BTP" 2>/dev/null | cut -c1-64)" != "$BTJ_NEW" ]; then
         rm -f "$BTP.tmp"
         cp -f "$BTJ" "$BTP.tmp" &&
-            $BB printf '\300\003\137\326' | $BB dd of="$BTP.tmp" bs=1 seek=8231888 count=4 conv=notrunc 2>/dev/null &&
+            case "$BTJ_NEW" in
+                c7a41a6f*) $BB printf '\300\003\137\326' | $BB dd of="$BTP.tmp" bs=1 seek=8231888 count=4 conv=notrunc 2>/dev/null ;;
+                4ae3d063*) $BB printf '\137\044\003\325\300\003\137\326' | $BB dd of="$BTP.tmp" bs=1 seek=13513872 count=8 conv=notrunc 2>/dev/null &&
+                    $BB printf '\137\044\003\325\000\000\200\122\300\003\137\326' | $BB dd of="$BTP.tmp" bs=1 seek=11219176 count=12 conv=notrunc 2>/dev/null ;;
+            esac &&
             [ "$($BB sha256sum "$BTP.tmp" 2>/dev/null | cut -c1-64)" = "$BTJ_NEW" ] && mv -f "$BTP.tmp" "$BTP" ||
-            { rm -f "$BTP.tmp"; echo "Bluetooth BQR patch: not made (hash after the change did not match); the image's own library stays"; }
+            { rm -f "$BTP.tmp"; echo "Bluetooth library patch ($BTJ_WHAT): not made (hash after the change did not match); the image's own library stays"; }
     fi
     if [ "$($BB sha256sum "$BTP" 2>/dev/null | cut -c1-64)" = "$BTJ_NEW" ]; then
         chmod 644 "$BTP"
         $BB chcon u:object_r:system_lib_file:s0 "$BTP" 2>/dev/null || true
         $BB umount -l "$BTJ" 2>/dev/null || true
-        $BB mount --bind "$BTP" "$BTJ" && echo "Bound libbluetooth_jni_patched.so -> $BTJ (no BQR vendor-event callback)"
+        $BB mount --bind "$BTP" "$BTJ" && echo "Bound libbluetooth_jni_patched.so -> $BTJ ($BTJ_WHAT)"
     fi
 fi
 # Short-circuit uncached blocking binder lookups for absent QTI Perf/IOP and OPPO URCC HALs
@@ -10757,14 +11010,16 @@ while true; do
     # guest's apps ran status=verify (no compiled code: the image's own odex does not hold with OneOS's patched
     # framework.jar), the launcher among them; "cmd package compile -m speed -f com.android.launcher" (43 s) made
     # home "about 50 % better". Not the full compile above (owner 11-18: off): only the apps of these folders and
-    # the keyboard in use, once per framework.jar, a minute after boot. ColorOS only for now (owner: ColorOS first).
-    # A guest file /data/oneos_dexopt_ui.disable turns it off.
-    if [ $up -eq 6 ] && [ -e /system/framework/oplus-services.jar ] && [ ! -f /data/oneos_dexopt_ui.disable ] &&
+    # the keyboard in use, once per framework.jar, a minute after boot. A guest file /data/oneos_dexopt_ui.disable
+    # turns it off. 0.5.66 (owner: ColorOS's smoothness for Pixel 18 and the other AOSP systems): every guest, with
+    # the AOSP UI apps' folders too (A36 PixelOS 17 12-10: the Pixel launcher and Settings ran status=verify; "cmd
+    # package compile -m speed" made both speed).
+    if [ $up -eq 6 ] && [ ! -f /data/oneos_dexopt_ui.disable ] &&
         [ ! -f /data/oneos_dexopt.enable ]; then
         uikey=$(cat /system/framework/framework.jar 2>/dev/null | md5sum | cut -d' ' -f1)
         if [ -n "$uikey" ] && [ "$(cat /data/oneos_dexopt_ui.done 2>/dev/null)" != "$uikey" ]; then
             ( ime=$(settings get secure default_input_method 2>/dev/null | cut -d/ -f1)
-              uipkgs=$(pm list packages -f 2>/dev/null | grep -E '/(OplusLauncher|SystemUI|ColorPanoramicSystemUI|Settings|WirelessSettings|OplusGestureUI|Aod|AssistantScreen|SmartSideBar|VariUIEngine|OplusSecurityKeyboard|KeKeThemeSpace|Wallpapers)/[^/=]*\.apk=' | sed 's/.*=//')
+              uipkgs=$(pm list packages -f 2>/dev/null | grep -E '/(OplusLauncher|SystemUI|ColorPanoramicSystemUI|Settings|WirelessSettings|OplusGestureUI|Aod|AssistantScreen|SmartSideBar|VariUIEngine|OplusSecurityKeyboard|KeKeThemeSpace|Wallpapers|SystemUIGoogle|SettingsGoogle|NexusLauncherRelease|Launcher3QuickStep|Launcher3|TrebuchetQuickStep|Trebuchet|Lawnchair|ParanoidLauncher|WallpaperPickerGoogleRelease|ThemePicker)/[^/=]*\.apk=' | sed 's/.*=//')
               case "$ime" in ''|null) ;; *) uipkgs="$uipkgs $ime" ;; esac
               echo "$(date) dexopt-ui: compiling the UI apps:" $uipkgs >> /data/app_storage.log
               for p in $uipkgs; do

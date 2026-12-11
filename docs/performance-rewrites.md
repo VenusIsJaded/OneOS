@@ -465,6 +465,17 @@ Done and device/test verified where noted:
     helpers unchanged (NDK-built, already committed). Commands are in
     `switcher/native/build.sh`; the release-time NDK rebuild of item 9
     is no longer required for these two.
+18. Upstream sync to 0.5.68 (4 commits, 31 files; 12 overlapped ours,
+    4 conflicted). Resolutions: Profiles `TABLETS` combined (upstream
+    Tab A9 entries + our `TABLET_IDS`; dropped upstream's duplicated
+    `TAB_S11_ULTRA_5G`); guest_props `sdk_full` combined (upstream's
+    Tab A9 major-match condition + our verified `rp_set_mem`);
+    oneos_switch blur default taken from upstream 0.5.66 (blur on);
+    telephony NR patcher kept in `bin_patch` form for the original pin
+    and upstream's 17 new pins converted mechanically from their `dd`
+    writes (simulation-verified byte-identical). Version 0.5.68
+    (211) auto-merged. All suites green (837 unit tests, prop-domain,
+    generated-scripts, service-existence, 5G NR patch, gueststart-sim).
 
 Pre-existing test failures on this machine, verified identical on a
 clean tree: `test-coloros-vrr-auto-config` (4F),

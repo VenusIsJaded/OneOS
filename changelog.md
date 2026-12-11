@@ -1322,3 +1322,37 @@ and Pixel 18 on every phone still on One UI 8/8.5**, and Bluetooth in One UI 9.5
 - **Mobile data** follows One UI's data SIM on two-SIM phones.
 - **Back to One UI** no longer restarts the phone after an audio restart in the other system.
 
+New in 0.5.65: **the Galaxy Tab A9 and Tab A9 Wi-Fi** (shantanunautiyal's PR #482), Samsung Camera on the Galaxy
+Tabs, and voice wake-up off by default in every system.
+- **Galaxy Tab A9 (SM-X115) and Tab A9 Wi-Fi (SM-X110)** on One UI 8: Pixel 18, ColorOS 17 Pad and One UI 9.5, with
+  the tablet layout, Bluetooth audio and full-speed CPU/GPU. Pixel 18 tested by a tester; the others untested.
+- **Samsung Camera on the Galaxy Tabs** in ColorOS 17 Pad; Bluetooth no longer crashes on the Tab S11 Ultra 5G.
+- **"Hey Google" voice wake-up is off by default** in every system: on several phones (S22 Ultra, Pixel 18 and One UI
+  9.5) it crashed the audio chip and the sound was gone until a restart.
+- **ColorOS on the Galaxy S24 Ultra**: the control center, notification shade and PIN pad should no longer be see-through.
+- **Full session logs record again on the Galaxy S24 FE** (a root tool covered the system's log reader).
+- **Reports**: when the other system dies, the report keeps the line that names the cause.
+
+New in 0.5.66: **a hotfix for 0.5.65's voice wake-up check**, and calls on ColorOS on One UI 8 phones.
+- **Pixel 18 and the other systems with Google's app no longer restart it every 30 seconds**: 0.5.65's voice wake-up
+  check stopped the Google app twice a minute, because the system gave the assistant role straight back (heat, battery
+  and jank, and Google Assistant gone). "Hey Google" stays off.
+- **Calls on ColorOS 17 on the Galaxy S23 FE, S22s, A25, A33 and A53 (One UI 8)**: Samsung's calling service is added
+  again on these phones, so VoLTE registers; where there is no 3G or 2G (Australia), every call failed at once.
+
+New in 0.5.67: **a hotfix for 0.5.66: systems stuck on the boot logo.** A note added to the audio keeper in
+0.5.66 had an apostrophe in it, inside the keeper's own quoted script, which ended that script early: the
+keeper's loop then ran in the guest's start script and the guest never started its framework (S23 FE and A34
+ColorOS reports). Every guest with the audio keeper was affected; nothing else changes.
+
+New in 0.5.68: **calls on ColorOS and Pixel 18 on the Galaxy S23 FE, S22s, A25, A33 and A53 (One UI 8)**: 0.5.66's
+Samsung IMS fix only ran for images with their own apex folder in system_ext, so on the Find X9 Ultra IN ColorOS
+build and Pixel 18 IMS stayed off, VoLTE never registered and calls failed where there is no 3G (S23 FE R2707).
+IMS now follows the copy of system_ext's top level on these kernels, for every system. **5G for the AOSP-based
+systems** (Pixel, Evolution X, Infinity-X, LineageOS, PixelOS, Nothing OS, HyperOS, OxygenOS Pad): Samsung's
+radio reported no NR to them; telephony now adds it where One UI has 5G (confirmed on the Galaxy A26). **The Galaxy
+A37 5G** (SM-A376, Exynos 1480) with the A55's systems, untested. HyperOS no longer shows "Can't get a valid
+device ID" (Xiaomi Cloud Backup's config job). ColorOS turns its fingerprint unlock switch on for every phone with
+carried prints (S23 FE). For the AOSP systems: low-latency drawing threads on Qualcomm phones, system_server fully
+compiled, window blur on Galaxy A and M phones, and Pixel 18's 60 Hz brightness zone only on the always-on
+display (the awake screen at the lowest auto brightness was held at 60 Hz).

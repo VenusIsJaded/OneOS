@@ -777,6 +777,32 @@ add)
     }
     GUEST_OPLUS=0
     [ -f "$ROOTFS/system/framework/oplus-services.jar" ] && GUEST_OPLUS=1
+    # 0.5.65 (S24 Ultra ColorOS R2476, 0.5.64: control center, shade and PIN pad see-through): com.oplus.blur
+    # crashed 82 times in 32 min; its CaptureLayerUtils picks the Android 17 screen capture classes only when
+    # ro.build.version.oplus.api >= 40, and the session had less, although the image's system_ext build.prop says 40
+    # (the A56 with the same image is fine). The image's own value now wins when the session's is missing or lower.
+    if [ "$GUEST_OPLUS" = 1 ]; then
+        key=ro.build.version.oplus.api
+        iv=$(cat "$ROOTFS/system/system_ext/etc/build.prop" "$ROOTFS/system_ext/etc/build.prop" 2>/dev/null | sed -n "s/^$key=\([0-9][0-9]*\)\$/\1/p" | sort -n | tail -n 1)
+        nv=$(sed -n "s/^$key=//p" "$NEW" | tail -n 1)
+        hv=$(getprop "$key")
+        if [ -n "$iv" ]; then
+            if grep -qxF "$key" "$HOST"; then
+                ho=$hv; case "$hv" in ''|*[!0-9]*) hv=0 ;; esac
+                if [ "$hv" -lt "$iv" ] && "$RP" -n "$key" "$iv" 2>/dev/null; then
+                    echo "$key=$ho" >> "$OVR"
+                    echo "guest_props: $key was $hv in One UI, $iv for the session (the image's system_ext value)"
+                fi
+            else
+                case "$nv" in ''|*[!0-9]*) nv=0 ;; esac
+                if [ "$nv" -lt "$iv" ]; then
+                    drop_new "$key" || true
+                    echo "$key=$iv" >> "$NEW"
+                    echo "guest_props: $key=$iv for the session (was ${nv}; the image's system_ext value)"
+                fi
+            fi
+        fi
+    fi
     # 0.5.57, OxygenOS Pad on a Galaxy Tab (Tab S10 FE 811c9c0e: icons, home screen and Recents about twice too
     # big): OPPO's code sizes its own screens by ro.oplus.density.qhd_default / .fhd_default, 640 and 480 when they
     # are unset, and the guest shares One UI's property area, where they never are. The launcher pinned its
@@ -902,6 +928,18 @@ add)
     # codecs both sides know, so it opens the hardware-offload session One UI uses.
     # Guest property file only; One UI's own are not touched. Qualcomm phones have
     # their own path above. ONEOS_GUEST_BT_OFFLOAD=1 leaves it out.
+    # MediaTek AIDL split-module A2DP (gta9/gta9wifi, MT8781, 0.5.65):
+    # Write a marker to $STAGE/data/oneos_guest_bt_sw (readable as /data/oneos_guest_bt_sw
+    # inside the pivoted root) so guest_start.sh can arm the proactive A2dpSuspended=false
+    # watch without needing $STAGE (which is undefined after the pivot).
+    rm -f "$STAGE/data/oneos_guest_bt_sw"
+    if [ "${ONEOS_GUEST_BT_OFFLOAD:-0}" = 0 ] && \
+       case "${ONEOS_PROFILE:-}" in gta9|gta9wifi) true ;; *) false ;; esac && \
+       [ "$(getprop ro.soc.manufacturer)" = Mediatek ] && \
+       service check android.hardware.audio.core.IModule/bluetooth 2>/dev/null | grep -q ": found"; then
+        : > "$STAGE/data/oneos_guest_bt_sw"
+        echo "guest_props: MTK AIDL A2DP: IModule/bluetooth present; proactive A2dpSuspended=false arm marker written"
+    fi
     SAMCAP=$(getprop persist.bluetooth.samsung.a2dp_offload.cap)
     case "$(getprop ro.soc.manufacturer)" in Samsung|S.LSI) _sam_soc=1 ;; *) _sam_soc=0 ;; esac
     if [ "${ONEOS_GUEST_BT_OFFLOAD:-0}" = 0 ] && [ "$_sam_soc" = 1 ] &&
@@ -2098,8 +2136,8 @@ ro.miui.backdrop_sampling_enabled=true"
     # device requested composition type change: Client (1) --> Device (2)" and "advanceFrame: no
     # buffer, bailing out (-12)", and 0 frames reached the recorder). Set debug.sf.enable_hwc_vds=0
     # so SurfaceFlinger uses GPU composition for VirtualDisplays. ONEOS_GUEST_HWC_VDS=1 keeps HWC VDS.
-    # ColorOS/OxygenOS guests only (their screen recorder; 0.5.37 review of pull request #355).
-    if [ "${ONEOS_GUEST_HWC_VDS:-0}" != 1 ] && [ "$(getprop ro.soc.manufacturer)" != QTI ] && { [ -d "$ROOTFS/my_product" ] || [ -e "$ROOTFS/system/framework/oplus-services.jar" ]; }; then
+    # ColorOS/OxygenOS guests, and Pixel 18 on the Galaxy Tab A9 (pull request #482; captures only, not primary-display Mapper 7).
+    if [ "${ONEOS_GUEST_HWC_VDS:-0}" != 1 ] && [ "$(getprop ro.soc.manufacturer)" != QTI ] && { [ -d "$ROOTFS/my_product" ] || [ -e "$ROOTFS/system/framework/oplus-services.jar" ] || { case "${ONEOS_PROFILE:-}" in gta9|gta9wifi) true ;; *) false ;; esac && grep -q '^  "image": "pixel18-panther",$' "$STAGE/.oneos_stage" 2>/dev/null; }; }; then
         key=debug.sf.enable_hwc_vds
         if grep -qxF "$key" "$HOST"; then
             hv=$(getprop "$key")
@@ -2113,6 +2151,26 @@ ro.miui.backdrop_sampling_enabled=true"
             echo "guest_props: $key=0 for the session (GPU VirtualDisplay on non-QTI HWC)"
         fi
     fi
+    # GTA9/gta9wifi (MT8781, Samsung ARM gralloc): the guest SurfaceFlinger calls
+    # IMapper4::getMetadata(PlaneLayouts) on Samsung's ARM gralloc, which returns
+    # BAD_VALUE (error 7) for AFBC-compressed buffers because plane layout is
+    # undefined for compressed formats. This floods the log at 60 fps but does
+    # not crash the guest. Set debug.sf.gralloc_metadata_query_mode=0 so the
+    # guest SF skips unsupported metadata queries against the Samsung vendor gralloc.
+    case "${ONEOS_PROFILE:-}" in gta9|gta9wifi)
+        key=debug.sf.gralloc_metadata_query_mode
+        if grep -qxF "$key" "$HOST"; then
+            hv=$(getprop "$key")
+            if [ "$hv" != 0 ] && "$RP" -n "$key" 0 2>/dev/null; then
+                echo "$key=$hv" >> "$OVR"
+                echo "guest_props: $key=$hv overridden to 0 for the session (suppress ARM gralloc Mapper error 7 on MT8781)"
+            fi
+        else
+            drop_new "$key" || true
+            echo "$key=0" >> "$NEW"
+            echo "guest_props: $key=0 for the session (suppress ARM gralloc Mapper error 7 on MT8781)"
+        fi
+    ;; esac
     # Disable ColorOS UniRender compose-uni before SurfaceFlinger boots on non-Qualcomm phones
     # (guest_prepare.sh disables sys_global_uni_render_list.xml, which only flips persist after SF
     # already booted with sys.unirender.composeuni.boot=1 and attached UniRenderSurface to Display 1
@@ -2140,8 +2198,8 @@ ro.miui.backdrop_sampling_enabled=true"
     # first-frame thumbnail for ScreenRecorder MP4s in ColorOS Gallery even though frame 0 itself is valid.
     # Setting prefer_hw_codecs=false makes FrameDecoder use CPU buffer mode (c2.android.avc.decoder) for
     # thumbnails only (video playback still uses c2.exynos.* hardware codecs). ONEOS_GUEST_THUMB_SW=0 leaves it.
-    # ColorOS/OxygenOS guests only (their Gallery; 0.5.37 review of pull request #355).
-    if [ "${ONEOS_GUEST_THUMB_SW:-1}" = 1 ] && [ "$(getprop ro.soc.manufacturer)" != QTI ] && { [ -d "$ROOTFS/my_product" ] || [ -e "$ROOTFS/system/framework/oplus-services.jar" ]; }; then
+    # ColorOS/OxygenOS guests, and Pixel 18 on the Galaxy Tab A9 (pull request #482; thumbnails only, playback keeps hardware decode).
+    if [ "${ONEOS_GUEST_THUMB_SW:-1}" = 1 ] && [ "$(getprop ro.soc.manufacturer)" != QTI ] && { [ -d "$ROOTFS/my_product" ] || [ -e "$ROOTFS/system/framework/oplus-services.jar" ] || { case "${ONEOS_PROFILE:-}" in gta9|gta9wifi) true ;; *) false ;; esac && grep -q '^  "image": "pixel18-panther",$' "$STAGE/.oneos_stage" 2>/dev/null; }; }; then
         key=media.stagefright.thumbnail.prefer_hw_codecs
         if grep -qxF "$key" "$HOST"; then
             hv=$(getprop "$key")
@@ -2545,6 +2603,9 @@ ro.miui.backdrop_sampling_enabled=true"
     # Phones with a 120 Hz mode only (60/90 Hz panels skipped).
     # 0.5.62 (owner, A36 ColorOS): Qualcomm phones too; the 0.5.37 QTI skip kept the A36 on its 60 Hz-sized
     # 13.7/10.5 ms durations and OPPO's per-frame display trace.
+    # ColorOS only: tried on every guest (b8d90ff8), Pixel 18 on the A36 then missed 11,296 frames in 45 min (HWC
+    # 11,292, GPU 8,798), its blurred shade not composed within the 6 ms SF duration: quick settings at a 34 ms
+    # median (owner 12-10: "unsmooth swiping qs tiles"). The image's own durations for the others.
     if [ "${ONEOS_GUEST_SF_LOW_LATENCY:-1}" = 1 ] &&
        grep -qE 'fps=1(19|20)\.' "$STAGE/display_host.txt" 2>/dev/null &&
        { [ -e "$ROOTFS/system/framework/oplus-services.jar" ] || [ -L "$ROOTFS/system/framework/oplus-services.jar" ]; }; then
@@ -2613,8 +2674,10 @@ ro.miui.backdrop_sampling_enabled=true"
     # 31 MB vdex, services.jar 3.7 MB, ColorOS's whole system_server half interpreted or JIT. With speed:
     # 66 MB and 85 MB (A36 12-07, odrefresh --compile at the next start, once per framework).
     # ONEOS_GUEST_SYSTEMSERVER_SPEED=0 keeps the image's filter.
-    if [ "${ONEOS_GUEST_SYSTEMSERVER_SPEED:-1}" = 1 ] &&
-       { [ -e "$ROOTFS/system/framework/oplus-services.jar" ] || [ -L "$ROOTFS/system/framework/oplus-services.jar" ]; }; then
+    # 0.5.66 (owner: ColorOS's smoothness for Pixel 18 and the other AOSP systems): every guest. OneOS patches
+    # services.jar in the others too, and PixelOS 17 on the A36 ran the image's filter (shade and quick settings at
+    # a 14-15 ms median frame with blur, 12-10).
+    if [ "${ONEOS_GUEST_SYSTEMSERVER_SPEED:-1}" = 1 ]; then
         key=dalvik.vm.systemservercompilerfilter
         h=$(getprop "$key")
         if [ "$h" != speed ]; then
@@ -2668,6 +2731,7 @@ ro.miui.backdrop_sampling_enabled=true"
         for key in ro.build.version.codename ro.build.version.all_codenames ro.build.version.release_or_codename \
                    ro.build.version.release_or_preview_display ro.build.version.preview_sdk ro.build.version.preview_sdk_fingerprint \
                    ro.build.version.sdk_full ro.build.version.known_codenames; do
+            [ "$key" = ro.build.version.sdk_full ] && case "${ONEOS_PROFILE:-}" in gta9|gta9wifi) true ;; *) false ;; esac && continue
             g=$(sed -n "s/^$key=//p" "$ROOTFS/system/build.prop" 2>/dev/null | tail -n 1)
             h=$(getprop "$key")
             case "$g" in ""|*[!A-Za-z0-9.,_-]*) continue ;; esac
@@ -2697,6 +2761,7 @@ ro.miui.backdrop_sampling_enabled=true"
        { grep -q '^ro.build.version.oneui=' "$ROOTFS/system/build.prop" 2>/dev/null || [ -f "$STAGE/uprobestats_payload.img" ]; }; then
         for key in ro.build.version.sdk ro.build.version.sdk_full ro.build.version.release \
                    ro.build.version.release_or_codename ro.build.version.release_or_preview_display ro.build.version.codename; do
+            [ "$key" = ro.build.version.sdk_full ] && case "${ONEOS_PROFILE:-}" in gta9|gta9wifi) true ;; *) false ;; esac && continue
             g=$(sed -n "s/^$key=//p" "$ROOTFS/system/build.prop" 2>/dev/null | tail -n 1)
             h=$(getprop "$key")
             case "$g" in ""|*[!A-Za-z0-9._-]*) continue ;; esac
@@ -2808,7 +2873,7 @@ ro.miui.backdrop_sampling_enabled=true"
     case "$g" in
         ""|*[!0-9.]*|.*|*.|*.*.*) ;;
         *)
-            if [ -n "$h" ] && [ "$g" != "$h" ] && [ "${g%%.*}" = "$(getprop ro.build.version.sdk)" ]; then
+            if [ -n "$h" ] && [ "$g" != "$h" ] && { [ "${g%%.*}" = "${h%%.*}" ] || case "${ONEOS_PROFILE:-}" in gta9|gta9wifi) false ;; *) true ;; esac; } && [ "${g%%.*}" = "$(getprop ro.build.version.sdk)" ]; then
                 if rp_set_mem "$key" "$g"; then
                     echo "$key=$h" >> "$OVR"
                     echo "guest_props: $key=$g for the session (One UI: $h; the guest framework has no $h APIs)"
