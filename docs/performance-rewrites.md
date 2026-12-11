@@ -489,6 +489,22 @@ Done and device/test verified where noted:
     empty appops parse re-triggering every 30 s. Bootwatch/odrefresh/
     kernel logs otherwise clean; SystemUI/phone `DeadSystemException`
     at 23:34:04 is return-teardown noise.
+20. UI activator syntax death (same boot): the generated activator
+    script died at its line 311 (`syntax error: unexpected "("`) —
+    upstream 0.5.67/0.5.68 blocks (fingerprint-unlock echo, blur-on
+    echo, Xiaomi cloud-backup echo) use `\"` inside the unquoted
+    `<<UIACT` heredoc, which survives literally into the generated
+    file and is fatal before a bare `(`. Everything after (render
+    intent, blur defaults, cache quotas, EDM multi-stub launch) never
+    ran: `edmnativehelper` stayed absent, so the shared cameraserver
+    ate the full 5 s lookup during Aperture's first open (its ANR).
+    Three echo lines unescaped in source. Offline tests added:
+    `test-activator-generation` (renders the heredoc with stub vars,
+    mksh-parses the result) and `test-audio-keeper-sim` (keeper body
+    verbatim against stubbed dumpsys/getprop/service, fake-busybox
+    ctl framing, tmpfs /data: policy-taken round stops host
+    audioserver without HAL bounce, died round keeps it, hotword
+    re-check quiet on empty parses; teardown verified clean).
 
 Pre-existing test failures on this machine, verified identical on a
 clean tree: `test-coloros-vrr-auto-config` (4F),

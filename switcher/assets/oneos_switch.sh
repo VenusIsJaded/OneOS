@@ -4413,7 +4413,7 @@ while true; do
                     timeout 10 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/settings put secure oplus_customize_fingerprint_unlock_switch 1 >/dev/null 2>&1
                 fi
                 mkdir $STAGE/data/oneos_fp_unlock_default 2>/dev/null
-                echo \"[UI Activator] Fingerprint unlock switch on once (was \${FPUS:-unset})\"
+                echo "[UI Activator] Fingerprint unlock switch on once (was \${FPUS:-unset})"
             fi
             # One UI's screen mode on every panel (0.4.38): the vendor render
             # intent recorded before the switch, as SurfaceFlinger's display color
@@ -4592,7 +4592,7 @@ while true; do
                     # default get blur back once and a later choice in the guest stays. mkdir, never touch: the
                     # guest can write its data and may have left a link there.
                     $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/settings put global disable_window_blurs 0 2>/dev/null &&
-                        mkdir $STAGE/data/oneos_blur_on_default 2>/dev/null && echo \"[UI Activator] window blur on once (mid-range Galaxy, as ColorOS)\"
+                        mkdir $STAGE/data/oneos_blur_on_default 2>/dev/null && echo "[UI Activator] window blur on once (mid-range Galaxy, as ColorOS)"
                 fi ;;
             esac
             # Nothing OS haptics at full strength once per guest data (0.5.15). Nothing hides Android's vibration
@@ -4981,7 +4981,7 @@ while true; do
             if [ $GUEST_MIUI = 1 ] && [ \"${ONEOS_GUEST_MIUI_CLOUDBACKUP_FIX:-1}\" = 1 ] && [ ! -e $STAGE/data/oneos_cloudbackup_job_off ]; then
                 if $BB timeout 15 $BB nsenter -t \$PID -m /system/bin/sh /data/oneos_genv.sh /system/bin/pm disable com.miui.cloudbackup/com.miui.cloudbackup.cloudcontrol.FetchCloudConfigJobService 2>/dev/null | grep -q disabled; then
                     touch $STAGE/data/oneos_cloudbackup_job_off
-                    echo \"[UI Activator] Xiaomi Cloud Backup: its device-id job (FetchCloudConfigJobService) turned off\"
+                    echo "[UI Activator] Xiaomi Cloud Backup: its device-id job (FetchCloudConfigJobService) turned off"
                 fi
             fi
             # Samsung's speaker tuning (experiment, 0.4.58). One UI's audioserver
